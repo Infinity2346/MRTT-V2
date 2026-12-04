@@ -292,14 +292,23 @@ private fun ProfileEditDialog(profile: ConnectionProfile, onDismiss: () -> Unit,
     var hashes by remember { mutableStateOf(link.hashes.joinToString(",")) }
     var maxGroup by remember { mutableStateOf(link.maxGroupId) }
     var jitsiRoom by remember { mutableStateOf(link.jitsiRoom.takeIf { it.isNotBlank() }?.let { "https://$it" }.orEmpty()) }
+    var telemostRoom by remember {
+        mutableStateOf(
+            link.telemostRoom.takeIf { it.isNotBlank() }
+                ?.let(com.mrtt.client.TelemostApi::formatRoomUrl)
+                .orEmpty(),
+        )
+    }
     var transport by remember { mutableStateOf(link.transport) }
     val hashList = com.mrtt.client.ui.common.splitVkHashes(hashes)
     val room = if (jitsiRoom.isBlank()) "" else com.mrtt.client.ui.utils.parseJitsiRoomInput(jitsiRoom)
+    val tmRoom = if (telemostRoom.isBlank()) "" else com.mrtt.client.TelemostApi.parseRoomId(telemostRoom)
     val error = when {
         hashList.size > 6 -> "Не больше 6 хешей"
         hashList.any { it.length < 16 } -> "Хеш короче 16 символов"
         maxGroup.isNotBlank() && !com.mrtt.client.ui.utils.isValidMaxGroupId(maxGroup.trim()) -> "Неверный ID группы MAX"
         room == null -> "Неверная ссылка на комнату Jitsi"
+        tmRoom == null -> "Неверная ссылка на встречу Телемост"
         else -> null
     }
     val rebuilt = if (error == null) {
@@ -315,6 +324,8 @@ private fun ProfileEditDialog(profile: ConnectionProfile, onDismiss: () -> Unit,
                 jitsiRoom = room.orEmpty(),
                 jitsiSeats = if (room == link.jitsiRoom) link.jitsiSeats else 0,
                 transport = transport,
+                telemostRoom = tmRoom.orEmpty(),
+                telemostSeats = if (tmRoom == link.telemostRoom) link.telemostSeats else 0,
             )
         }.getOrNull()
     } else {
@@ -329,13 +340,14 @@ private fun ProfileEditDialog(profile: ConnectionProfile, onDismiss: () -> Unit,
         com.mrtt.client.ui.CompactDropdownSetting(
             title = "Транспорт в ссылке",
             selectedKey = transport,
-            options = listOf("" to "Не задан", "vk" to "VK", "jitsi" to "Jitsi"),
+            options = listOf("" to "Не задан", "vk" to "VK", "jitsi" to "Jitsi", "telemost" to "Телемост"),
             enabled = true,
             onSelected = { transport = it },
         )
         com.mrtt.client.ui.common.VkHashesButton(hashes) { hashes = it }
         FormField(maxGroup, { maxGroup = it.trim() }, "ID группы MAX")
         FormField(jitsiRoom, { jitsiRoom = it }, "Ссылка на комнату Jitsi")
+        FormField(telemostRoom, { telemostRoom = it }, "Ссылка на встречу Телемост")
         Text(
             error ?: "Сервер и пароль не меняются. MAX в ссылку не попадает: его данные приватные.",
             style = MaterialTheme.typography.bodySmall,

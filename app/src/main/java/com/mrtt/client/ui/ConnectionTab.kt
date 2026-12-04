@@ -108,6 +108,7 @@ internal fun ConnectionTab(
     val savedMaxAccessToken by settingsStore.maxAccessToken.collectAsStateWithLifecycle(initialValue = "")
     val transportMode by settingsStore.transportMode.collectAsStateWithLifecycle(initialValue = MrttConstants.Transport.MODE_VK)
     val jitsiRoomOverride by settingsStore.jitsiRoomOverride.collectAsStateWithLifecycle(initialValue = "")
+    val telemostRoomOverride by settingsStore.telemostRoomOverride.collectAsStateWithLifecycle(initialValue = "")
 
     val activeProfileId by settingsStore.activeConnectionProfileId.collectAsStateWithLifecycle(initialValue = "")
     // Старые установки: ссылка из настроек становится профилем, иначе подключение было бы запрещено.
@@ -146,6 +147,9 @@ internal fun ConnectionTab(
         transportMode == MrttConstants.Transport.MODE_MAX -> maxReady
         transportMode == MrttConstants.Transport.MODE_JITSI ->
             jitsiRoomOverride.isNotBlank() || (mrttLinkMode && !parsedLink?.jitsiRoom.isNullOrBlank())
+        transportMode == MrttConstants.Transport.MODE_TELEMOST ->
+            com.mrtt.client.TelemostApi.parseRoomId(telemostRoomOverride) != null ||
+                (mrttLinkMode && !parsedLink?.telemostRoom.isNullOrBlank())
         linkTokenActive -> true
         // Профиль по ссылке: готовые хеши или свой вход в VK достаточны, чтобы начать.
         mrttLinkMode && (linkHashes.isNotEmpty() || manualHashes.isNotEmpty()) -> true
@@ -185,6 +189,8 @@ internal fun ConnectionTab(
             putExtra("max_group_id", source.maxGroupId)
             putExtra("jitsi_room", source.jitsiRoom)
             putExtra("jitsi_seats", source.jitsiSeats)
+            putExtra("telemost_room", source.telemostRoom)
+            putExtra("telemost_seats", source.telemostSeats)
             putExtra("workers_per_hash", workersPerHash)
             putExtra("port", 0)
             putExtra("sni", sni)
@@ -334,6 +340,7 @@ internal fun ConnectionTab(
                     transportLabel = when (transportMode) {
                         MrttConstants.Transport.MODE_MAX -> "MAX"
                         MrttConstants.Transport.MODE_JITSI -> "Jitsi"
+                        MrttConstants.Transport.MODE_TELEMOST -> "Телемост"
                         else -> "VK"
                     },
                     onToggleTunnel = { toggleTunnel() },

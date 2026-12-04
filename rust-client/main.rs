@@ -27,6 +27,9 @@ mod game_mode;
 #[allow(dead_code)]
 #[path = "../shared/jitsi_room.rs"]
 mod jitsi_room;
+#[allow(dead_code)]
+#[path = "../shared/telemost_room.rs"]
+mod telemost_room;
 #[path = "../shared/stun_probe.rs"]
 mod stun_probe;
 mod logging;
@@ -121,6 +124,8 @@ struct Arguments {
     max: String,
     #[arg(long, default_value = "")]
     jitsi: String,
+    #[arg(long, default_value = "")]
+    telemost: String,
     #[arg(long, default_value = "manual")]
     vk_hash_mode: String,
     #[arg(long, default_value = "")]
@@ -230,6 +235,9 @@ fn main() {
         return;
     }
     jitsi_room::set_fallback_resolver(|host| {
+        Box::pin(async move { crate::dns::global().lookup(&host).await.unwrap_or_default() })
+    });
+    telemost_room::set_fallback_resolver(|host| {
         Box::pin(async move { crate::dns::global().lookup(&host).await.unwrap_or_default() })
     });
     std::panic::set_hook(Box::new(|info| {
@@ -468,12 +476,25 @@ async fn run(arguments: Arguments) -> Result<i32> {
         ))
     };
     let jitsi_mode = jitsi_room.is_some();
-    if jitsi_mode
+    let telemost_room = if arguments.telemost.trim().is_empty() {
+        None
+    } else {
+        Some(Arc::new(
+            telemost_room::TelemostTarget::parse(&arguments.telemost)
+                .context("[TELEMOST] Укажите ссылку https://telemost.yandex.ru/j/<id> или ID встречи")?,
+        ))
+    };
+    let telemost_mode = telemost_room.is_some();
+    let room_mode = jitsi_mode || telemost_mode;
+    if jitsi_mode && telemost_mode {
+        bail!("[TELEMOST] Нельзя совмещать Телемост и Jitsi в одном экземпляре клиента");
+    }
+    if room_mode
         && (max_mode || !arguments.vk.trim().is_empty() || arguments.vk_hash_mode == "auto_js")
     {
-        bail!("[JITSI] Режим Jitsi нельзя совмещать с VK или MAX в одном экземпляре клиента");
+        bail!("[КОМНАТА] Режим комнаты нельзя совмещать с VK или MAX в одном экземпляре клиента");
     }
-    let js_hash_mode = !jitsi_mode && (arguments.vk_hash_mode == "auto_js" || max_mode);
+    let js_hash_mode = !room_mode && (arguments.vk_hash_mode == "auto_js" || max_mode);
     let mut vk_auth_mode = arguments.vk_auth_mode.clone();
     let js_auth_mode = if max_mode {
         vk_auth_mode = "auto_js".to_owned();
@@ -487,7 +508,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     } else {
         vk_auth_mode == "auto_js"
     };
-    if arguments.peer.is_empty() || (!js_hash_mode && !jitsi_mode && arguments.vk.is_empty()) {
+    if arguments.peer.is_empty() || (!js_hash_mode && !room_mode && arguments.vk.is_empty()) {
         bail!("[КЛИЕНТ] Нужны -peer и хеши VK");
     }
     let password = std::env::var("MRTT_PASSWORD").unwrap_or_default();
@@ -505,7 +526,10 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let session_profile = profiles::random_profile(&arguments.fingerprint);
     let mut js_calls = None;
     let mut js_credential_broker = None;
-    let hash_source = if jitsi_mode {
+    let hash_source = if telemost_mode {
+        // One pseudo-hash keeps the group machinery: room workers need no credentials.
+        "telemostroom".to_owned()
+    } else if jitsi_mode {
         // One pseudo-hash keeps the group machinery: room workers need no credentials.
         "jitsiroom".to_owned()
     } else if max_mode {
@@ -577,7 +601,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         captcha.clone(),
         js_credential_broker,
     );
-    if jitsi_mode {
+    if room_mode {
         auth = auth.with_jitsi_room();
     }
     let auth = Arc::new(auth);
@@ -739,6 +763,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         workers: params_workers,
         configured_workers: workers,
         jitsi_room,
+        telemost_room,
     });
     print_configuration(
         &arguments,
@@ -947,6 +972,7 @@ const ANDROID_LONG_FLAGS: &[&str] = &[
     "vk",
     "max",
     "jitsi",
+    "telemost",
     "vk-hash-mode",
     "peer",
     "client-ids",
@@ -1523,7 +1549,7 @@ mod worker_count_tests {
         // обязан попасть в ANDROID_LONG_FLAGS. Иначе clap разберёт его как
         // набор коротких ключей и клиент умрёт на старте.
         for flag in [
-            "-turn", "-custom-turn-ips", "-port", "-listen", "-vk", "-max", "-jitsi",
+            "-turn", "-custom-turn-ips", "-port", "-listen", "-vk", "-max", "-jitsi", "-telemost",
             "-vk-hash-mode", "-peer", "-client-ids", "-vk-auth-mode", "-captcha-mode",
             "-fingerprint", "-obfs", "-stealth", "-turn-transport", "-srtp-mode",
             "-gen", "-salt", "-tun-uds", "-protected-ips",

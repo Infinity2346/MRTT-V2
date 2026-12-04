@@ -1063,8 +1063,8 @@ object TunnelManager {
     private fun recoverCredentialsFailure(identity: ProcessIdentity) {
         if (!isCurrent(identity) || !running.value) return
         val params = currentParams ?: return
-        // MAX и Jitsi живут без звонка: там пересоздавать нечего.
-        if (params.maxGroupId.isNotBlank() || params.jitsiRoom.isNotBlank()) return
+        // MAX, Jitsi и Телемост живут без звонка VK: там пересоздавать нечего.
+        if (params.maxGroupId.isNotBlank() || params.jitsiRoom.isNotBlank() || params.telemostRoom.isNotBlank()) return
         val now = System.currentTimeMillis()
         if (callRecoveryWindowStartMs == 0L || now - callRecoveryWindowStartMs > CREDENTIAL_RECOVERY_WINDOW_MS) {
             callRecoveryWindowStartMs = now
@@ -1661,7 +1661,9 @@ object TunnelManager {
         // Полный журнал MAX: в этом режиме нужен каждый шаг транспорта.
         TunnelLogPolicy.maxVerbose = maxMode
         val jitsiMode = params.jitsiRoom.isNotBlank()
-        if (hashList.isEmpty() && !jsHashMode && !maxMode && !jitsiMode) {
+        val telemostMode = params.telemostRoom.isNotBlank()
+        val roomMode = jitsiMode || telemostMode
+        if (hashList.isEmpty() && !jsHashMode && !maxMode && !roomMode) {
             failStartLocked("hash_error", "Ошибка: Хеш не указан")
             return
         }
@@ -1682,7 +1684,7 @@ object TunnelManager {
         // Токен из ссылки означает «аккаунт сервера»: хеши создадутся через
         // calls.start, и требовать вход в VK на клиенте больше не нужно.
         val tokenFromLinkPresent = params.vkAccessToken.isNotBlank()
-        if (jsHashMode && !tokenFromLinkPresent && !maxMode && !jitsiMode &&
+        if (jsHashMode && !tokenFromLinkPresent && !maxMode && !roomMode &&
             SettingsStore.cachedLinkVkToken.isBlank()
         ) {
             failStartLocked("vk_token_error", "Ошибка: VK access token не указан")
@@ -1699,6 +1701,8 @@ object TunnelManager {
         // берём общий потолок, а не лимит «по числу хешей».
         val totalWorkers = if (maxMode) {
             WorkerCountPolicy.normalize(params.workersPerHash)
+        } else if (telemostMode) {
+            clampTelemostWorkers(params.telemostSeats.takeIf { it > 0 } ?: params.telemostWorkers)
         } else if (jitsiMode) {
             // A worker is a room participant: more workers than server seats would only share seats.
             // The link knows the server's seats: as many workers. With an own room the client learns them after joining.
@@ -1713,7 +1717,7 @@ object TunnelManager {
         targetWorkers.value = totalWorkers
         FullLog.add(
             "запуск",
-            "транспорт=${when { jitsiMode -> "Jitsi ${params.jitsiRoom}, мест у сервера ${params.jitsiSeats.takeIf { it > 0 } ?: "?"}"; maxMode -> "MAX"; else -> "VK ${params.vkAuthMode}" }}, " +
+            "транспорт=${when { telemostMode -> "Телемост ${params.telemostRoom}, мест у сервера ${params.telemostSeats.takeIf { it > 0 } ?: "?"}"; jitsiMode -> "Jitsi ${params.jitsiRoom}, мест у сервера ${params.jitsiSeats.takeIf { it > 0 } ?: "?"}"; maxMode -> "MAX"; else -> "VK ${params.vkAuthMode}" }}, " +
                 "воркеров=$totalWorkers, сервер=${params.peer.substringBeforeLast(':')}:***, MTU=${params.mtu}",
         )
         val cmd = mutableListOf(
@@ -1727,19 +1731,22 @@ object TunnelManager {
             "-listen", "${MrttConstants.Network.LOCAL_LISTEN_HOST}:${if (params.hideFingerprint) 0 else params.port}",
             "-tun-uds", "mrtt_tun_uds",
         )
-        if (jitsiMode) {
+        if (telemostMode) {
+            cmd.add("--telemost")
+            cmd.add(params.telemostRoom)
+        } else if (jitsiMode) {
             cmd.add("--jitsi")
             cmd.add(params.jitsiRoom)
         } else if (maxMode) {
             cmd.add("--max")
             cmd.add(params.maxGroupId)
         }
-        if (hashList.isNotEmpty() && !maxMode && !jitsiMode) {
+        if (hashList.isNotEmpty() && !maxMode && !roomMode) {
             cmd.add("-vk")
             cmd.add(hashList.joinToString(","))
         }
         cmd.add("-vk-hash-mode")
-        cmd.add(if (maxMode || jitsiMode) MrttConstants.VkAutoHash.MODE_MANUAL else params.vkHashMode)
+        cmd.add(if (maxMode || roomMode) MrttConstants.VkAutoHash.MODE_MANUAL else params.vkHashMode)
         if (params.fingerprint.isNotEmpty()) {
             cmd.add("-fingerprint")
             cmd.add(params.fingerprint)
@@ -1759,8 +1766,8 @@ object TunnelManager {
         cmd.add(params.turnTransport)
         cmd.add("-srtp-mode")
         cmd.add(params.srtpMode)
-        // Свои TURN-подсети относятся к VK: Jitsi работает через комнату, без TURN
-        if (params.customTurnIps.isNotBlank() && !jitsiMode) {
+        // Свои TURN-подсети относятся к VK: комнатные транспорты работают без TURN
+        if (params.customTurnIps.isNotBlank() && !roomMode) {
             cmd.add("-custom-turn-ips")
             cmd.add(params.customTurnIps)
         }
@@ -2368,6 +2375,11 @@ object TunnelManager {
                             // Room problems are the only clue when Jitsi workers stay at zero: show each distinct one.
                             val failed = lineTrim.contains(":") && !lineTrim.contains("Вход в комнату")
                             val key = if (failed) "jitsi_${lineTrim.substringAfter(':').take(48).hashCode()}" else "jitsi_join"
+                            updateProcessLog(identity, key, lineTrim.take(240), if (failed) 62 else 20, failed, if (failed) LogLevel.ERR else LogLevel.LOG)
+                        }
+                        lineTrim.startsWith("[TELEMOST]") -> {
+                            val failed = lineTrim.contains(":") && !lineTrim.contains("Вход в комнату")
+                            val key = if (failed) "telemost_${lineTrim.substringAfter(':').take(48).hashCode()}" else "telemost_join"
                             updateProcessLog(identity, key, lineTrim.take(240), if (failed) 62 else 20, failed, if (failed) LogLevel.ERR else LogLevel.LOG)
                         }
                         lineTrim.startsWith("[ПОТОКИ]") -> {
@@ -3108,6 +3120,9 @@ data class TunnelParams(
     val jitsiRoom: String = "",
     val jitsiWorkers: Int = MrttConstants.Tunnel.DEFAULT_JITSI_WORKERS,
     val jitsiSeats: Int = 0,
+    val telemostRoom: String = "",
+    val telemostWorkers: Int = MrttConstants.Tunnel.DEFAULT_TELEMOST_WORKERS,
+    val telemostSeats: Int = 0,
     val customTurnIps: String = "",
     val domainRoutingEnabled: Boolean = false,
     val domainIsWhitelist: Boolean = false,

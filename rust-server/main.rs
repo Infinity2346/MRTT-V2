@@ -29,9 +29,13 @@ mod exit_routes;
 #[allow(dead_code)]
 #[path = "../shared/jitsi_room.rs"]
 mod jitsi_room;
+#[allow(dead_code)]
+#[path = "../shared/telemost_room.rs"]
+mod telemost_room;
 #[path = "../shared/stun_probe.rs"]
 mod stun_probe;
 mod jitsi_relay;
+mod telemost_relay;
 #[path = "../shared/dtls.rs"]
 pub mod dtls;
 mod model;
@@ -1153,11 +1157,15 @@ async fn async_main() -> Result<()> {
     let protocol_runtime = protocol::start(app.clone()).await?;
     // Jitsi is always available; the owner sets the room from the app, and the relay follows it live.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let jitsi = {
+    let (jitsi, telemost) = {
         let db = app.db.read().await;
-        jitsi_relay::Config::from_db(&db)
+        (
+            jitsi_relay::Config::from_db(&db),
+            telemost_relay::Config::from_db(&db),
+        )
     };
     jitsi_relay::start(app.clone(), args.listen.port(), jitsi);
+    telemost_relay::start(app.clone(), args.listen.port(), telemost);
     let mut protocol_status = protocol_runtime.status_receiver();
     let mut web_task = tokio::spawn(async move { web_panel::run(web_app).await });
     tokio::spawn(protocol::session_janitor(app.clone()));

@@ -94,6 +94,8 @@ internal data class ServerSettings(
     val vkHashes: String = "",
     val jitsiRoom: String = "",
     val jitsiSeats: Int = 6,
+    val telemostRoom: String = "",
+    val telemostSeats: Int = 2,
     val restartRequired: Boolean = false,
     val exits: List<ServerExit> = emptyList(),
     val defaultExit: String = "",
@@ -291,6 +293,8 @@ internal class ServerControl(context: Context, server: VpsServer) {
             vkHashes = json.optString("vk_hashes"),
             jitsiRoom = json.optString("jitsi_room"),
             jitsiSeats = json.optInt("jitsi_seats", 6),
+            telemostRoom = json.optString("telemost_room"),
+            telemostSeats = json.optInt("telemost_seats", 2),
             restartRequired = json.optBoolean("restart_required"),
             exits = json.optJSONArray("exits").objects().map {
                 ServerExit(it.optString("id"), it.optString("name"), it.optString("host"), it.optInt("table"), it.optString("remote_password"))
@@ -319,6 +323,8 @@ internal class ServerControl(context: Context, server: VpsServer) {
             .put("vk_hashes", settings.vkHashes)
             .put("jitsi_room", settings.jitsiRoom)
             .put("jitsi_seats", settings.jitsiSeats)
+            .put("telemost_room", settings.telemostRoom)
+            .put("telemost_seats", settings.telemostSeats)
         if (settings.dnsProvider == "custom") {
             body.put("dns_primary", settings.dnsPrimary).put("dns_secondary", settings.dnsSecondary)
         }

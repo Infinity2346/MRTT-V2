@@ -60,7 +60,8 @@ fn normalize_link_transport(raw: &str) -> Result<String, &'static str> {
         "" => Ok(String::new()),
         "vk" => Ok("vk".to_owned()),
         "jitsi" => Ok("jitsi".to_owned()),
-        _ => Err("transport must be vk, jitsi or empty"),
+        "telemost" => Ok("telemost".to_owned()),
+        _ => Err("transport must be vk, jitsi, telemost or empty"),
     }
 }
 
@@ -180,6 +181,10 @@ struct SettingsRequest {
     jitsi_room: Option<String>,
     #[serde(default)]
     jitsi_seats: Option<u8>,
+    #[serde(default)]
+    telemost_room: Option<String>,
+    #[serde(default)]
+    telemost_seats: Option<u8>,
     #[serde(default)]
     exits: Option<Vec<model::ExitLink>>,
     #[serde(default)]
@@ -571,7 +576,7 @@ fn make_client_link(
         payload.push_str("&token=");
         payload.push_str(&url_encode(server_token.trim()));
     }
-    if transport == "vk" || transport == "jitsi" {
+    if transport == "vk" || transport == "jitsi" || transport == "telemost" {
         payload.push_str("&transport=");
         payload.push_str(transport);
     }
@@ -581,6 +586,13 @@ fn make_client_link(
         payload.push_str("&jitsi=");
         payload.push_str(&url_encode(&room));
         payload.push_str(&format!("&seats={}", crate::jitsi_relay::current_seats()));
+    }
+    if !link_room_off
+        && let Some(room_id) = crate::telemost_relay::current_room_id()
+    {
+        payload.push_str("&telemost=");
+        payload.push_str(&url_encode(&room_id));
+        payload.push_str(&format!("&tseats={}", crate::telemost_relay::current_seats()));
     }
     encrypt_mrtt_link(&payload)
 }
@@ -973,6 +985,8 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "peer_port": state.app.listen.port(),
         "jitsi_room": db.jitsi_room,
         "jitsi_seats": db.jitsi_seats(),
+        "telemost_room": db.telemost_room,
+        "telemost_seats": db.telemost_seats(),
         "exits": db.exits,
         "default_exit": db.default_exit,
         "exit_priority": db.exit_priority,
@@ -1092,6 +1106,12 @@ async fn settings_post(
         if let Some(seats) = request.jitsi_seats {
             db.jitsi_seats = Some(seats);
         }
+        if let Some(room) = requested_telemost_room {
+            db.telemost_room = room;
+        }
+        if let Some(seats) = request.telemost_seats {
+            db.telemost_seats = Some(seats);
+        }
         if let Some(exits) = request.exits {
             db.exits = exits;
         }
@@ -1103,6 +1123,9 @@ async fn settings_post(
         }
         if jitsi_changed {
             crate::jitsi_relay::configure(crate::jitsi_relay::Config::from_db(&db));
+        }
+        if telemost_changed {
+            crate::telemost_relay::configure(crate::telemost_relay::Config::from_db(&db));
         }
         (
             state.app.db_persistence.submit(db.clone()),

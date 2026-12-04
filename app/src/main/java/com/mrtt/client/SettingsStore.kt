@@ -154,6 +154,10 @@ class SettingsStore(context: Context) {
         private val TRANSPORT_MODE = stringPreferencesKey("transport_mode")
         private val JITSI_ROOM_OVERRIDE = stringPreferencesKey("jitsi_room_override")
         private val JITSI_WORKERS = intPreferencesKey("jitsi_workers")
+        private val TELEMOST_ROOM_OVERRIDE = stringPreferencesKey("telemost_room_override")
+        private val TELEMOST_WORKERS = intPreferencesKey("telemost_workers")
+        private val TELEMOST_COOKIES = stringPreferencesKey("telemost_cookies")
+        private val TELEMOST_COOKIES_ENCRYPTED = stringPreferencesKey("telemost_cookies_encrypted")
         private val PING_URL = stringPreferencesKey("ping_url")
         const val DEFAULT_PING_URL = "https://www.google.com/generate_204"
         private val MAX_ACCESS_TOKEN = stringPreferencesKey("max_access_token")
@@ -645,6 +649,7 @@ class SettingsStore(context: Context) {
         when (prefs[getProfileKey(TRANSPORT_MODE, profile)]) {
             MrttConstants.Transport.MODE_MAX -> MrttConstants.Transport.MODE_MAX
             MrttConstants.Transport.MODE_JITSI -> MrttConstants.Transport.MODE_JITSI
+            MrttConstants.Transport.MODE_TELEMOST -> MrttConstants.Transport.MODE_TELEMOST
             else -> MrttConstants.Transport.MODE_VK
         }
     }.onIo()
@@ -659,6 +664,45 @@ class SettingsStore(context: Context) {
     val jitsiWorkers: Flow<Int> = dataStore.data.map { prefs ->
         clampJitsiWorkers(prefs[JITSI_WORKERS] ?: MrttConstants.Tunnel.DEFAULT_JITSI_WORKERS)
     }.onIo()
+
+    val telemostRoomOverride: Flow<String> = dataStore.data.map { prefs -> prefs[TELEMOST_ROOM_OVERRIDE].orEmpty() }.onIo()
+
+    suspend fun saveTelemostRoomOverride(room: String) {
+        dataStore.edit { prefs -> prefs[TELEMOST_ROOM_OVERRIDE] = room.trim() }
+    }
+
+    val telemostWorkers: Flow<Int> = dataStore.data.map { prefs ->
+        clampTelemostWorkers(prefs[TELEMOST_WORKERS] ?: MrttConstants.Tunnel.DEFAULT_TELEMOST_WORKERS)
+    }.onIo()
+
+    suspend fun saveTelemostWorkers(workers: Int) {
+        dataStore.edit { prefs -> prefs[TELEMOST_WORKERS] = clampTelemostWorkers(workers) }
+    }
+
+    val telemostCookies: Flow<String> = dataStore.data.map { prefs ->
+        val profile = prefs[ACTIVE_PROFILE] ?: 0
+        readSecret(prefs, TELEMOST_COOKIES_ENCRYPTED, TELEMOST_COOKIES, profile)
+    }.onIo()
+
+    suspend fun saveTelemostSession(cookies: String, roomId: String = "") = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs ->
+            val profile = prefs[ACTIVE_PROFILE] ?: 0
+            if (cookies.isNotBlank()) {
+                prefs.putSecret(TELEMOST_COOKIES_ENCRYPTED, TELEMOST_COOKIES, cookies.trim(), profile)
+            }
+            if (roomId.isNotBlank()) {
+                prefs[TELEMOST_ROOM_OVERRIDE] = roomId.trim()
+            }
+        }
+    }
+
+    suspend fun clearTelemostSession() = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs ->
+            val profile = prefs[ACTIVE_PROFILE] ?: 0
+            prefs.remove(getProfileKey(TELEMOST_COOKIES_ENCRYPTED, profile))
+            prefs.remove(getProfileKey(TELEMOST_COOKIES, profile))
+        }
+    }
 
     val pingUrl: Flow<String> = dataStore.data.map { prefs -> prefs[PING_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_PING_URL }.onIo()
 
@@ -1255,7 +1299,9 @@ class SettingsStore(context: Context) {
             val profile = prefs[ACTIVE_PROFILE] ?: 0
             prefs[getProfileKey(TRANSPORT_MODE, profile)] =
                 when (mode) {
-                    MrttConstants.Transport.MODE_MAX, MrttConstants.Transport.MODE_JITSI -> mode
+                    MrttConstants.Transport.MODE_MAX,
+                    MrttConstants.Transport.MODE_JITSI,
+                    MrttConstants.Transport.MODE_TELEMOST -> mode
                     else -> MrttConstants.Transport.MODE_VK
                 }
         }
@@ -2349,3 +2395,6 @@ internal fun linkVkTokenOf(link: String): String =
 
 internal fun clampJitsiWorkers(workers: Int): Int =
     workers.coerceIn(MrttConstants.Tunnel.MIN_JITSI_WORKERS, MrttConstants.Tunnel.MAX_JITSI_WORKERS)
+
+internal fun clampTelemostWorkers(workers: Int): Int =
+    workers.coerceIn(MrttConstants.Tunnel.MIN_TELEMOST_WORKERS, MrttConstants.Tunnel.MAX_TELEMOST_WORKERS)

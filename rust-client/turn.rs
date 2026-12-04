@@ -685,6 +685,108 @@ impl TurnAllocation {
         }))
     }
 
+    pub async fn telemost(
+        room: &crate::telemost_room::TelemostTarget,
+        seat_hint: usize,
+        pool: Arc<PacketPool>,
+    ) -> Result<Arc<Self>> {
+        use crate::telemost_room::{SERVER_PREFIX, peers_in};
+        static JOIN_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+        let gate = JOIN_GATE.get_or_init(|| Arc::new(Semaphore::new(ROOM_PARALLEL_JOINS))).clone();
+        let mut participant = {
+            let _permit = gate.acquire_owned().await.context("join gate closed")?;
+            crate::telemost_room::join(room, None).await?
+        };
+        let mut occupants = participant.occupants();
+        let seats = tokio::time::timeout(ROOM_SEAT_WAIT, async {
+            loop {
+                let seats = peers_in(&occupants.borrow(), SERVER_PREFIX);
+                if !seats.is_empty() {
+                    return Ok::<_, anyhow::Error>(seats);
+                }
+                occupants.changed().await.map_err(|_| anyhow!("комната Телемост закрыта"))?;
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("сервер MRTT не найден в комнате {room}"))??;
+        ROOM_SEATS.store(seats.len(), std::sync::atomic::Ordering::Release);
+        let seat = seats[seat_hint % seats.len()].clone();
+        let (core, shared) = Self::room_core()?;
+        let (mut incoming_tx, incoming_rx) = spsc_ring::channel(ROOM_INCOMING_CAPACITY);
+        let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<PacketBuf>(ROOM_OUTBOUND_CAPACITY);
+        let sender = participant.sender();
+        let writer = {
+            let shared = shared.clone();
+            let seat = seat.clone();
+            tokio::spawn(async move {
+                while !shared.closing.load(Ordering::Acquire) {
+                    let Ok(next) = tokio::time::timeout(ROOM_CLOSE_POLL, outbound_rx.recv()).await else { continue };
+                    let Some(packet) = next else { break };
+                    if let Err(error) = sender.send(&seat, packet.as_slice()).await {
+                        shared.fail(Arc::from(format!("{error:#}")));
+                        break;
+                    }
+                }
+            })
+        };
+        let driver = {
+            let shared = shared.clone();
+            let seat = seat.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        received = participant.recv() => {
+                            let Some((from, data)) = received else {
+                                shared.fail("комната Телемост закрыта");
+                                break;
+                            };
+                            if from != seat {
+                                continue;
+                            }
+                            let Some(mut packet) = pool.try_acquire() else {
+                                shared.pool_deficit_drops.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let area = packet.read_area();
+                            if data.len() > area.len() {
+                                continue;
+                            }
+                            area[..data.len()].copy_from_slice(&data);
+                            if packet.set_read_len(data.len()).is_ok() {
+                                deliver_incoming(&mut incoming_tx, &shared, packet).await;
+                            }
+                        }
+                        changed = occupants.changed() => {
+                            if changed.is_err() || !peers_in(&occupants.borrow(), SERVER_PREFIX).contains(&seat) {
+                                shared.fail("сервер MRTT покинул комнату Телемост");
+                                break;
+                            }
+                        }
+                        _ = shared.wake.notified() => {
+                            if shared.closing.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                participant.leave().await;
+            })
+        };
+        Ok(Arc::new(Self {
+            outbound: TurnOutbound::Room(outbound_tx),
+            core,
+            incoming: Mutex::new(Some(incoming_rx)),
+            shared,
+            relay_address: Mutex::new(SocketAddr::from(([0, 0, 0, 0], 0))),
+            prepare_lock: tokio::sync::Mutex::new(()),
+            driver: Mutex::new(Some(driver)),
+            outbound_queue: None,
+            outbound_writer: Mutex::new(Some(writer)),
+            deallocated: AtomicBool::new(false),
+            verbose: false,
+        }))
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         *self
             .relay_address

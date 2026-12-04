@@ -283,6 +283,8 @@ impl<'de> serde::Deserialize<'de> for LocalProxyState {
 
 pub const DEFAULT_JITSI_SEATS: u8 = 6;
 pub const MAX_JITSI_SEATS: u8 = 16;
+pub const DEFAULT_TELEMOST_SEATS: u8 = 2;
+pub const MAX_TELEMOST_SEATS: u8 = 8;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -341,6 +343,10 @@ pub struct Database {
     pub jitsi_room: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jitsi_seats: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub telemost_room: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemost_seats: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -376,6 +382,12 @@ impl Database {
 
     pub fn jitsi_seats(&self) -> u8 {
         self.jitsi_seats.unwrap_or(DEFAULT_JITSI_SEATS)
+    }
+
+    pub fn telemost_seats(&self) -> u8 {
+        self.telemost_seats
+            .unwrap_or(DEFAULT_TELEMOST_SEATS)
+            .clamp(1, MAX_TELEMOST_SEATS)
     }
 
     pub fn set_auto_restart_interval_hours(&mut self, hours: u8) {
@@ -1293,6 +1305,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         .context("begin database transaction")?;
     let auto_restart_interval_hours = db.auto_restart_interval_hours().to_string();
     let jitsi_seats = db.jitsi_seats().to_string();
+    let telemost_seats = db.telemost_seats().to_string();
     let exits_json = serde_json::to_string(&db.exits).unwrap_or_else(|_| "[]".to_owned());
     for (key, value) in [
         ("main_password", db.main_password.as_str()),
@@ -1315,6 +1328,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("main_routing_rule_id", db.main_routing_rule_id.as_str()),
         ("jitsi_room", db.jitsi_room.as_str()),
         ("jitsi_seats", jitsi_seats.as_str()),
+        ("telemost_room", db.telemost_room.as_str()),
+        ("telemost_seats", telemost_seats.as_str()),
         ("exits_json", exits_json.as_str()),
         ("default_exit", db.default_exit.as_str()),
         ("exit_priority", db.exit_priority.as_str()),
@@ -1645,6 +1660,8 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "main_routing_rule_id" => db.main_routing_rule_id = value,
                 "jitsi_room" => db.jitsi_room = value,
                 "jitsi_seats" => db.jitsi_seats = value.parse().ok(),
+                "telemost_room" => db.telemost_room = value,
+                "telemost_seats" => db.telemost_seats = value.parse().ok(),
                 "exits_json" => db.exits = serde_json::from_str(&value).unwrap_or_default(),
                 "default_exit" => db.default_exit = value,
                 "exit_priority" => db.exit_priority = value,

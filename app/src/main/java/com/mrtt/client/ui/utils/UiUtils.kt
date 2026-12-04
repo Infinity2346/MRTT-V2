@@ -15,6 +15,8 @@ data class MrttLink(
     val jitsiRoom: String = "",
     val jitsiSeats: Int = 0,
     val transport: String = "",
+    val telemostRoom: String = "",
+    val telemostSeats: Int = 0,
 )
 
 private const val MRTT_CIPHER_KEY_SEED = "mrtt-chiper-key"
@@ -137,10 +139,31 @@ private fun parseMrttV2(uri: java.net.URI): MrttLink? {
     if (parameters.containsKey("jitsi") && !isValidJitsiRoom(jitsiRoom)) return null
     val jitsiSeats = parameters["seats"]?.let(::decodeQueryComponent)?.toIntOrNull()
         ?.coerceIn(1, com.mrtt.client.MrttConstants.Tunnel.MAX_JITSI_WORKERS) ?: 0
+    val telemostRoom = parameters["telemost"]?.let(::decodeQueryComponent)?.trim()
+        ?.let(com.mrtt.client.TelemostApi::parseRoomId).orEmpty()
+    if (parameters.containsKey("telemost") && telemostRoom.isEmpty()) return null
+    val telemostSeats = parameters["tseats"]?.let(::decodeQueryComponent)?.toIntOrNull()
+        ?.coerceIn(1, com.mrtt.client.MrttConstants.Tunnel.MAX_TELEMOST_WORKERS) ?: 0
     val transport = parameters["transport"]?.let(::decodeQueryComponent)?.trim()?.lowercase().orEmpty()
-        .takeIf { it == com.mrtt.client.MrttConstants.Transport.MODE_VK || it == com.mrtt.client.MrttConstants.Transport.MODE_JITSI }
+        .takeIf {
+            it == com.mrtt.client.MrttConstants.Transport.MODE_VK ||
+                it == com.mrtt.client.MrttConstants.Transport.MODE_JITSI ||
+                it == com.mrtt.client.MrttConstants.Transport.MODE_TELEMOST
+        }
         .orEmpty()
-    return MrttLink(host, port, password, hashes, vkAccessToken, maxGroupId, jitsiRoom, jitsiSeats, transport)
+    return MrttLink(
+        host,
+        port,
+        password,
+        hashes,
+        vkAccessToken,
+        maxGroupId,
+        jitsiRoom,
+        jitsiSeats,
+        transport,
+        telemostRoom,
+        telemostSeats,
+    )
 }
 
 private val JITSI_ROOM_REGEX = Regex("^[a-z0-9.:-]+/[a-z0-9]{1,64}$")
@@ -177,7 +200,7 @@ private fun parseRawQuery(rawQuery: String): Map<String, String>? {
         }
     }
 
-    val pattern = Regex("(?:^|[&;]|(?<=[a-zA-Z0-9_]))(v|host|peer|password|client|hashes|token|max|jitsi|seats|workers|transport)=([^&?]*?)(?=(?:v|host|peer|password|client|hashes|token|max|jitsi|seats|workers|transport)=|$)", RegexOption.IGNORE_CASE)
+    val pattern = Regex("(?:^|[&;]|(?<=[a-zA-Z0-9_]))(v|host|peer|password|client|hashes|token|max|jitsi|seats|telemost|tseats|workers|transport)=([^&?]*?)(?=(?:v|host|peer|password|client|hashes|token|max|jitsi|seats|telemost|tseats|workers|transport)=|$)", RegexOption.IGNORE_CASE)
     val matches = pattern.findAll(sanitized).toList()
     if (matches.isNotEmpty()) {
         val extracted = linkedMapOf<String, String>()
@@ -277,6 +300,8 @@ fun formatMrttLink(
     jitsiRoom: String = "",
     jitsiSeats: Int = 0,
     transport: String = "",
+    telemostRoom: String = "",
+    telemostSeats: Int = 0,
 ): String {
     val queryParts = mutableListOf("v=2", "host=$host", "peer=$peer", "password=" + java.net.URLEncoder.encode(password, Charsets.UTF_8.name()))
     if (maxGroupId.isNotEmpty()) {
@@ -292,11 +317,33 @@ fun formatMrttLink(
         queryParts.add("jitsi=" + java.net.URLEncoder.encode(jitsiRoom, Charsets.UTF_8.name()))
         if (jitsiSeats > 0) queryParts.add("seats=$jitsiSeats")
     }
-    if (transport == com.mrtt.client.MrttConstants.Transport.MODE_VK || transport == com.mrtt.client.MrttConstants.Transport.MODE_JITSI) {
+    if (telemostRoom.isNotEmpty()) {
+        val parsedTelemost = requireNotNull(com.mrtt.client.TelemostApi.parseRoomId(telemostRoom)) {
+            "Некорректная ссылка на встречу Телемост"
+        }
+        queryParts.add("telemost=$parsedTelemost")
+        if (telemostSeats > 0) queryParts.add("tseats=$telemostSeats")
+    }
+    if (transport == com.mrtt.client.MrttConstants.Transport.MODE_VK ||
+        transport == com.mrtt.client.MrttConstants.Transport.MODE_JITSI ||
+        transport == com.mrtt.client.MrttConstants.Transport.MODE_TELEMOST
+    ) {
         queryParts.add("transport=$transport")
     }
     val plain = "connect?" + queryParts.joinToString("&")
     return MRTT_LINK_SCHEME + encryptMrttPayload(plain)
 }
 
-fun MrttLink.format(): String = formatMrttLink(host, port, password, hashes, vkAccessToken, maxGroupId, jitsiRoom, jitsiSeats, transport)
+fun MrttLink.format(): String = formatMrttLink(
+    host,
+    port,
+    password,
+    hashes,
+    vkAccessToken,
+    maxGroupId,
+    jitsiRoom,
+    jitsiSeats,
+    transport,
+    telemostRoom,
+    telemostSeats,
+)

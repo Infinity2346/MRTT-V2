@@ -484,7 +484,7 @@ class TunnelService : Service() {
                     preferLinkVk = store.vkPreferLinkHashes.first(),
                 )
                 val vkAuthMode = credentialPlan.authMode
-                val vkTransport = source.maxGroupId.isBlank() && source.jitsiRoom.isBlank()
+                val vkTransport = source.maxGroupId.isBlank() && source.jitsiRoom.isBlank() && source.telemostRoom.isBlank()
                 if (vkTransport && !awaitVkNetwork()) {
                     TunnelManager.starting.value = false
                     return@launch
@@ -736,7 +736,7 @@ class TunnelService : Service() {
             var restartScheduled = false
             try {
                 val previous = TunnelManager.getCurrentParams() ?: return@launch
-                if (previous.maxGroupId.isNotBlank() || previous.jitsiRoom.isNotBlank()) return@launch
+                if (previous.maxGroupId.isNotBlank() || previous.jitsiRoom.isNotBlank() || previous.telemostRoom.isNotBlank()) return@launch
                 val store = SettingsStore(applicationContext)
                 val vkHashMode = store.vkHashMode.first()
                 val source = resolveConnectionSource(store) ?: return@launch
@@ -945,6 +945,7 @@ class TunnelService : Service() {
     private fun probeVkThrough(network: Network): Boolean =
         TunnelManager.getCurrentParams().let { params ->
             when {
+                params?.telemostRoom?.isNotBlank() == true -> listOf("https://telemost.yandex.ru/")
                 params?.jitsiRoom?.isNotBlank() == true -> listOf("https://${params.jitsiRoom.substringBefore('/')}/")
                 params?.maxGroupId?.isNotBlank() == true -> MAX_PROBE_URLS
                 else -> VK_PROBE_URLS

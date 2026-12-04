@@ -14,6 +14,8 @@ data class ConnectionSource(
     val maxGroupId: String = "",
     val jitsiRoom: String = "",
     val jitsiSeats: Int = 0,
+    val telemostRoom: String = "",
+    val telemostSeats: Int = 0,
 )
 
 
@@ -23,6 +25,7 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
     val transportMode = store.transportMode.first()
     val maxTransportSelected = transportMode == MrttConstants.Transport.MODE_MAX
     val jitsiSelected = transportMode == MrttConstants.Transport.MODE_JITSI
+    val telemostSelected = transportMode == MrttConstants.Transport.MODE_TELEMOST
     val invalidHashes = VkHashValidationCodec.decode(store.vkHashCheckResults.first())
     fun activeHashes(raw: String): String {
         val rawList = raw.split(Regex("[,\\s\\n]+")).map(String::trim).filter { it.length >= 16 }.distinct()
@@ -54,6 +57,8 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
         )
         val linkHashes = if (useLinkVk) activeHashes(link.hashes.joinToString(",")) else ""
         val tokenFromLink = useLinkVk && link.vkAccessToken.isNotEmpty()
+        val telemostOverride = TelemostApi.parseRoomId(store.telemostRoomOverride.first()).orEmpty()
+        val chosenTelemost = telemostOverride.ifBlank { link.telemostRoom }
         return ConnectionSource(
             peer = link.peerAddress(),
             password = link.password,
@@ -68,6 +73,8 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
             } else {
                 0
             },
+            telemostRoom = if (telemostSelected) chosenTelemost else "",
+            telemostSeats = if (telemostSelected && chosenTelemost == link.telemostRoom) link.telemostSeats else 0,
         )
     }
 
@@ -89,5 +96,6 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
         vkAccessToken = "",
         tokenFromLink = false,
         maxGroupId = if (maxTransportSelected) store.maxGroupId.first() else "",
+        telemostRoom = if (telemostSelected) TelemostApi.parseRoomId(store.telemostRoomOverride.first()).orEmpty() else "",
     )
 }

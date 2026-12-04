@@ -48,12 +48,16 @@ object MrttConstants {
         const val MIN_JITSI_WORKERS = 3
         const val MAX_JITSI_WORKERS = 16
         const val DEFAULT_JITSI_WORKERS = 6
+        const val MIN_TELEMOST_WORKERS = 1
+        const val MAX_TELEMOST_WORKERS = 8
+        const val DEFAULT_TELEMOST_WORKERS = 2
     }
 
     object Transport {
         const val MODE_VK = "vk"
         const val MODE_MAX = "max"
         const val MODE_JITSI = "jitsi"
+        const val MODE_TELEMOST = "telemost"
         // Серверы Jitsi на выбор при деплое: пускают гостей и держат канал данных видеомоста.
         val JITSI_HOSTS = listOf("meet.egovm.ru", "meet.mamba.group", "meet.riddlerx.org", "meet.handyweb.org", "conf.expressmoney.com")
     }

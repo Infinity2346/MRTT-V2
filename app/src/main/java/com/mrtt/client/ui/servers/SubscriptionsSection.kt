@@ -399,7 +399,7 @@ private fun ClientEditDialog(
         CompactDropdownSetting(
             title = "Транспорт в ссылке",
             selectedKey = transport,
-            options = listOf("" to "Не задан", "vk" to "VK", "jitsi" to "Jitsi"),
+            options = listOf("" to "Не задан", "vk" to "VK", "jitsi" to "Jitsi", "telemost" to "Телемост"),
             enabled = true,
             onSelected = { transport = it },
         )
@@ -421,9 +421,9 @@ private fun ClientEditDialog(
                 )
             }
         }
-        if (transport == "jitsi") {
+        if (transport == "jitsi" || transport == "telemost") {
             CompactDropdownSetting(
-                title = "Комната Jitsi",
+                title = if (transport == "telemost") "Комната Телемост" else "Комната Jitsi",
                 selectedKey = if (linkRoomOff) "client" else "server",
                 options = listOf("server" to "Комната сервера", "client" to "Без комнаты"),
                 enabled = true,

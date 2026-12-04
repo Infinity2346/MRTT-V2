@@ -96,9 +96,11 @@ pub struct SessionConfig {
     pub repair: Arc<RepairState>,
     pub configured_workers: usize,
     pub jitsi_room: Option<Arc<crate::jitsi_room::RoomTarget>>,
+    pub telemost_room: Option<Arc<crate::telemost_room::TelemostTarget>>,
 }
 
 pub const JITSI_ROOM_ADDRESS: &str = "jitsi-room";
+pub const TELEMOST_ROOM_ADDRESS: &str = "telemost-room";
 
 pub struct SessionRuntime {
     pub dispatcher: Arc<Dispatcher>,
@@ -1244,6 +1246,9 @@ pub async fn run_session(
     if let Some(room) = config.jitsi_room.clone() {
         return run_room_session(config, room, runtime).await;
     }
+    if let Some(room) = config.telemost_room.clone() {
+        return run_telemost_session(config, room, runtime).await;
+    }
     if credentials.server_addresses.is_empty() {
         bail!("нет TURN URL в учётных данных");
     }
@@ -1355,6 +1360,42 @@ async fn run_room_session(
     }
     crate::log_error!("[JITSI] Воркер #{} сел в комнату, место сервера найдено", config.id);
     let session = tokio::spawn(run_allocated_session(config, runtime, allocation.clone(), Arc::from(JITSI_ROOM_ADDRESS)));
+    let result = await_session_task(&cancel, session).await;
+    let _ = tokio::time::timeout(DEALLOCATE_TIMEOUT, allocation.deallocate()).await;
+    result
+}
+
+async fn run_telemost_session(
+    mut config: SessionConfig,
+    room: Arc<crate::telemost_room::TelemostTarget>,
+    mut runtime: SessionRuntime,
+) -> Result<bool> {
+    let cancel = runtime.cancel.clone();
+    crate::log_error!("[TELEMOST] Вход в комнату {room}");
+    if let Some(started) = runtime.allocation_started.take() {
+        let _ = started.send(());
+    }
+    let allocation = tokio::select! {
+        biased;
+        result = TurnAllocation::telemost(&room, config.id, runtime.pool.clone()) => result.map_err(|error| {
+            crate::log_error!("[TELEMOST] Воркер #{}: {error:#}", config.id);
+            TurnAllocateError(error)
+        })?,
+        _ = cancel.cancelled() => return Ok(false),
+    };
+    let seats = crate::turn::ROOM_SEATS.load(Ordering::Acquire);
+    if seats > 0 {
+        let workers = seats.min(config.configured_workers.max(1));
+        config.configured_workers = workers;
+        runtime.configured_workers = workers;
+        apply_workers_limit(workers, runtime.target_workers.as_ref(), runtime.scale_notify.as_ref());
+        runtime.events.room_seats(workers);
+    }
+    if let Some(ready) = runtime.allocation_ready.take() {
+        let _ = ready.send(());
+    }
+    crate::log_error!("[TELEMOST] Воркер #{} сел в комнату, место сервера найдено", config.id);
+    let session = tokio::spawn(run_allocated_session(config, runtime, allocation.clone(), Arc::from(TELEMOST_ROOM_ADDRESS)));
     let result = await_session_task(&cancel, session).await;
     let _ = tokio::time::timeout(DEALLOCATE_TIMEOUT, allocation.deallocate()).await;
     result
@@ -2135,6 +2176,7 @@ mod tests {
             repair: RepairState::new(18),
             configured_workers: 18,
             jitsi_room: None,
+            telemost_room: None,
         };
         assert_eq!(
             select_turn_address(&addresses, &config).unwrap(),
@@ -2165,6 +2207,7 @@ mod tests {
             repair: RepairState::new(9),
             configured_workers: 18,
             jitsi_room: None,
+            telemost_room: None,
         };
         assert_eq!(
             build_registration_payload(&config).as_ref(),

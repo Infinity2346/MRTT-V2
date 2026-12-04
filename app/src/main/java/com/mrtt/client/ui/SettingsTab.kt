@@ -78,6 +78,7 @@ internal fun SettingsTab(
     onMaxAuthRequested: (Int, String) -> Unit,
     validationRequest: Int = 0,
     onVkAuthRequested: () -> Unit = {},
+    onTelemostAuthRequested: () -> Unit = {},
 ) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
@@ -89,6 +90,7 @@ internal fun SettingsTab(
         onMaxAuthRequested,
         validationRequest,
         onVkAuthRequested,
+        onTelemostAuthRequested,
     )
 }
 
@@ -102,6 +104,7 @@ internal fun SettingsTabContent(
     onMaxAuthRequested: (Int, String) -> Unit,
     validationRequest: Int,
     onVkAuthRequested: () -> Unit,
+    onTelemostAuthRequested: () -> Unit,
 ) {
     val workersPerHash = remember(settingsStore) {
         settingsStore.workersPerHash
@@ -166,9 +169,11 @@ internal fun SettingsTabContent(
     )
     var showMaxTransportRiskDialog by remember { mutableStateOf(false) }
     val maxTransportSelected = transportMode == MrttConstants.Transport.MODE_MAX
+    val telemostTransportSelected = transportMode == MrttConstants.Transport.MODE_TELEMOST
     // Настройки VK (хеши, режим кредов, капча) нужны только транспорту VK
     val vkTransportSelected = transportMode == MrttConstants.Transport.MODE_VK
     val jitsiRoomOverride by settingsStore.jitsiRoomOverride.collectAsStateWithLifecycle(initialValue = "")
+    val telemostRoomOverride by settingsStore.telemostRoomOverride.collectAsStateWithLifecycle(initialValue = "")
     val adblockEnabled by settingsStore.adblockEnabled.collectAsStateWithLifecycle(initialValue = false)
     var showAdblockInfoDialog by rememberSaveable { mutableStateOf(false) }
     var showHideFingerprintInfoDialog by rememberSaveable { mutableStateOf(false) }
@@ -246,6 +251,8 @@ internal fun SettingsTabContent(
     }
     val parsedMrttLink = remember(linkText) { parseMrttLink(linkText) }
     val jitsiRoomReady = jitsiRoomOverride.isNotBlank() || !parsedMrttLink?.jitsiRoom.isNullOrBlank()
+    val telemostRoomReady = com.mrtt.client.TelemostApi.parseRoomId(telemostRoomOverride) != null ||
+        !parsedMrttLink?.telemostRoom.isNullOrBlank()
     val preferLinkHashes by settingsStore.vkPreferLinkHashes.collectAsStateWithLifecycle(initialValue = false)
     val ownVkBound = savedVkAccessToken?.isNotBlank() == true
     val linkVkAvailable = participantMode &&
@@ -277,7 +284,7 @@ internal fun SettingsTabContent(
     // мимо хешей: у них потолок общий, поэтому там доступны все 100 потоков.
     val selectableMaxWorkers = WorkerCountPolicy.maximumForTransport(
         maxMode = maxTransportSelected,
-        jitsiMode = transportMode == MrttConstants.Transport.MODE_JITSI,
+        jitsiMode = transportMode == MrttConstants.Transport.MODE_JITSI || telemostTransportSelected,
         linkMode = participantMode,
         linkHashCount = linkHashes.size,
         autoHashMode = autoHashMode,
@@ -470,6 +477,7 @@ internal fun SettingsTabContent(
     val hashesReadyForTunnel = when (transportMode) {
         MrttConstants.Transport.MODE_MAX -> maxTransportReady
         MrttConstants.Transport.MODE_JITSI -> jitsiRoomReady
+        MrttConstants.Transport.MODE_TELEMOST -> telemostRoomReady
         else -> when {
             participantMode && linkHashes.isNotEmpty() -> true
             participantMode && linkTokenActive -> true
@@ -568,6 +576,7 @@ internal fun SettingsTabContent(
                 settingsStore = settingsStore,
                 transportMode = transportMode,
                 maxReady = maxTransportReady,
+                telemostReady = telemostRoomReady,
                 onMaxRequested = {
                     if (maxTransportRiskAcknowledged) {
                         scope.launch { settingsStore.saveTransportMode(MrttConstants.Transport.MODE_MAX) }
@@ -580,6 +589,13 @@ internal fun SettingsTabContent(
                 MaxTransportSettings(settingsStore, onBindRequested = {
                     onMaxAuthRequested(activeProfile, if (participantMode) parsedMrttLink?.maxGroupId.orEmpty() else "")
                 })
+            }
+            if (telemostTransportSelected) {
+                TelemostTransportSettings(
+                    settingsStore = settingsStore,
+                    linkTelemostRoom = parsedMrttLink?.telemostRoom.orEmpty(),
+                    onLoginRequested = onTelemostAuthRequested,
+                )
             }
             AppSectionCard(
                 contentPadding = PaddingValues(16.dp),
@@ -1280,6 +1296,7 @@ private fun TransportModeSelector(
     settingsStore: SettingsStore,
     transportMode: String,
     maxReady: Boolean,
+    telemostReady: Boolean,
     onMaxRequested: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -1313,12 +1330,29 @@ private fun TransportModeSelector(
                     },
                     modifier = Modifier.weight(1f),
                 )
+                TransportModeChip(
+                    label = "Телемост",
+                    selected = transportMode == MrttConstants.Transport.MODE_TELEMOST,
+                    enabled = true,
+                    onClick = {
+                        scope.launch {
+                            settingsStore.saveTransportMode(MrttConstants.Transport.MODE_TELEMOST)
+                            profiles.rememberTransport(MrttConstants.Transport.MODE_TELEMOST)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
             }
             Text(
-                if (transportMode == MrttConstants.Transport.MODE_MAX && !maxReady) {
-                    "Чтобы подключиться через MAX, нажмите «Привязать MAX» ниже."
-                } else {
-                    "Выберите транспорт для подключения."
+                when {
+                    transportMode == MrttConstants.Transport.MODE_MAX && !maxReady ->
+                        "Чтобы подключиться через MAX, нажмите «Привязать MAX» ниже."
+                    transportMode == MrttConstants.Transport.MODE_TELEMOST && !telemostReady ->
+                        "Войдите в Яндекс или вставьте ссылку встречи Телемост ниже."
+                    transportMode == MrttConstants.Transport.MODE_TELEMOST ->
+                        "Яндекс Телемост: трафик идёт через WebRTC VP8-встречу на оба конца (клиент и сервер)."
+                    else ->
+                        "Выберите транспорт для подключения."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

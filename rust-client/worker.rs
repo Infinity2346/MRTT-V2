@@ -117,6 +117,7 @@ pub struct RuntimeParams {
     pub workers: Arc<AtomicUsize>,
     pub configured_workers: usize,
     pub jitsi_room: Option<Arc<crate::jitsi_room::RoomTarget>>,
+    pub telemost_room: Option<Arc<crate::telemost_room::TelemostTarget>>,
 }
 
 pub struct GroupContext {
@@ -867,6 +868,7 @@ async fn worker_loop(
             turn_endpoint_cursor,
             configured_workers: context.params.configured_workers,
             jitsi_room: context.params.jitsi_room.clone(),
+            telemost_room: context.params.telemost_room.clone(),
         };
         let (ready_tx, mut ready_rx) = oneshot::channel();
         let (allocation_started_tx, mut allocation_started_rx) = oneshot::channel();

@@ -83,6 +83,7 @@ import com.mrtt.client.ui.design.MrttMotion
 import com.mrtt.client.ui.design.MrttShapes
 import com.mrtt.client.ui.dialogs.VkAuthDialog
 import com.mrtt.client.ui.dialogs.MaxAuthDialog
+import com.mrtt.client.ui.dialogs.TelemostAuthDialog
 import com.mrtt.client.ui.utils.parseMrttLink
 import kotlin.math.abs
 
@@ -154,6 +155,7 @@ class MainActivity : ComponentActivity() {
             )
             var maxAuthProfile by rememberSaveable { mutableStateOf<Int?>(null) }
             var maxAuthGroupId by rememberSaveable { mutableStateOf("") }
+            var showTelemostAuthDialog by rememberSaveable { mutableStateOf(false) }
             if (renderUi) {
                 uiStateHolder.SaveableStateProvider("main_ui") {
             val activeFingerprint by settingsStore.selectedFingerprint.collectAsStateWithLifecycle(initialValue = MrttConstants.Tunnel.DEFAULT_FINGERPRINT)
@@ -191,6 +193,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch { settingsStore.saveFingerprint(fp) }
                         },
                         onVkAuthRequested = { showVkAuthDialog = true },
+                        onTelemostAuthRequested = { showTelemostAuthDialog = true },
                     )
                 }
             }
@@ -211,6 +214,23 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         onDismiss = { maxAuthProfile = null },
+                    )
+                }
+            }
+            if (showTelemostAuthDialog) {
+                MrttAppTheme(themeMode = themeMode, styleId = themeStyle) {
+                    TelemostAuthDialog(
+                        onBound = { result ->
+                            settingsStore.saveTelemostSession(result.cookies, result.roomId)
+                            settingsStore.saveTransportMode(MrttConstants.Transport.MODE_TELEMOST)
+                            com.mrtt.client.profiles.ProfileRepository(authContext)
+                                .rememberTransport(MrttConstants.Transport.MODE_TELEMOST)
+                            authContext.showRaisedToast(
+                                "Телемост привязан · встреча ${result.roomId}",
+                                Toast.LENGTH_SHORT,
+                            )
+                        },
+                        onDismiss = { showTelemostAuthDialog = false },
                     )
                 }
             }
@@ -365,6 +385,7 @@ fun MainScreen(
     activeFingerprint: String = MrttConstants.Tunnel.DEFAULT_FINGERPRINT,
     onFingerprintChange: (String) -> Unit = {},
     onVkAuthRequested: () -> Unit = {},
+    onTelemostAuthRequested: () -> Unit = {},
 ) {
     val unreadErrors by TunnelManager.unreadErrorCount.collectAsStateWithLifecycle()
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle()
@@ -499,6 +520,7 @@ fun MainScreen(
                                         onMaxAuthRequested = onMaxAuthRequested,
                                         validationRequest = tunnelValidationRequest,
                                         onVkAuthRequested = onVkAuthRequested,
+                                        onTelemostAuthRequested = onTelemostAuthRequested,
                                     )
                                 } else {
                                     Spacer(modifier = Modifier.fillMaxSize())

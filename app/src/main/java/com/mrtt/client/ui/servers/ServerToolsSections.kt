@@ -27,7 +27,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -220,6 +222,63 @@ internal fun ServerSettingsSection(control: ServerControl, server: com.mrtt.clie
             TextButton(onClick = {
                 runner.run("VK применён ко всем конфигам", ::refresh) { control.applyVkToAllClients(form.vkToken, form.vkHashes) }
             }) { Text("Применить ко всем конфигам") }
+        }
+        AppSectionCard {
+            Text("Яндекс Телемост", fontWeight = FontWeight.SemiBold)
+            val context = androidx.compose.ui.platform.LocalContext.current
+            val scope = rememberCoroutineScope()
+            val settingsStore = remember(context) { com.mrtt.client.SettingsStore(context.applicationContext) }
+            val yandexCookies by settingsStore.telemostCookies.collectAsStateWithLifecycle(initialValue = "")
+            var creatingTelemost by remember { mutableStateOf(false) }
+            var telemostInput by remember(loaded) {
+                mutableStateOf(
+                    com.mrtt.client.TelemostApi.parseRoomId(loaded.telemostRoom)
+                        ?.let(com.mrtt.client.TelemostApi::formatRoomUrl)
+                        ?: loaded.telemostRoom,
+                )
+            }
+            com.mrtt.client.ui.TelemostRoomField(telemostInput, { value ->
+                telemostInput = value
+                val parsed = com.mrtt.client.TelemostApi.parseRoomId(value)
+                form = form.copy(
+                    telemostRoom = if (parsed != null) com.mrtt.client.TelemostApi.formatRoomUrl(parsed) else value,
+                )
+            })
+            if (com.mrtt.client.TelemostApi.hasSessionCookie(yandexCookies)) {
+                TextButton(
+                    onClick = {
+                        creatingTelemost = true
+                        scope.launch {
+                            runCatching { com.mrtt.client.TelemostApi.createConference(yandexCookies) }
+                                .onSuccess { conf ->
+                                    telemostInput = conf.uri
+                                    form = form.copy(telemostRoom = conf.uri)
+                                    settingsStore.saveTelemostRoomOverride(conf.id)
+                                }
+                            creatingTelemost = false
+                        }
+                    },
+                    enabled = !creatingTelemost,
+                ) {
+                    Text(if (creatingTelemost) "Создаём встречу…" else "Создать встречу из аккаунта Яндекса")
+                }
+            }
+            CompactDropdownSetting(
+                title = "Участников Телемоста",
+                selectedKey = form.telemostSeats.toString(),
+                options = listOf(1, 2, 3, 4, 6, 8).map { it.toString() to it.toString() },
+                enabled = true,
+                onSelected = { form = form.copy(telemostSeats = it.toInt()) },
+            )
+            Text(
+                if (com.mrtt.client.TelemostApi.parseRoomId(telemostInput) == null) {
+                    "Вставьте ссылку https://telemost.yandex.ru/j/... или создайте встречу из Яндекса: сервер подключится сразу после сохранения, без перезапуска."
+                } else {
+                    "Сервер держит ${form.telemostSeats} мест в ${form.telemostRoom}. Новые ссылки подписок автоматически несут эту встречу."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         AppSectionCard {
             Text("Jitsi", fontWeight = FontWeight.SemiBold)
