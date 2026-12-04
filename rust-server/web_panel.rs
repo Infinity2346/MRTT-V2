@@ -1068,6 +1068,20 @@ async fn settings_post(
         return (StatusCode::BAD_REQUEST, "Jitsi seats must be 1..16").into_response();
     }
     let jitsi_changed = requested_jitsi_room.is_some() || request.jitsi_seats.is_some();
+    let requested_telemost_room = match request.telemost_room.as_deref().map(str::trim) {
+        Some("") => Some(String::new()),
+        Some(raw) => match crate::telemost_room::TelemostTarget::parse(raw) {
+            Some(room) => Some(room.to_string()),
+            None => return (StatusCode::BAD_REQUEST, "invalid Telemost room").into_response(),
+        },
+        None => None,
+    };
+    if let Some(seats) = request.telemost_seats
+        && !(1..=crate::model::MAX_TELEMOST_SEATS).contains(&seats)
+    {
+        return (StatusCode::BAD_REQUEST, "Telemost seats must be 1..8").into_response();
+    }
+    let telemost_changed = requested_telemost_room.is_some() || request.telemost_seats.is_some();
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
         let mut db = state.app.db.write().await;
