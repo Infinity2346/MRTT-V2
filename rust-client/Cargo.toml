@@ -30,6 +30,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 libc = "0.2.189"
 md-5 = "0.11.0"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+rtc = { version = "0.21", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rand = { version = "0.10.2", features = ["sys_rng"] }
 regex = { package = "regex-lite", version = "0.1.9" }
