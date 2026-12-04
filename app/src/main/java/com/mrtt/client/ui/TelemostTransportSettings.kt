@@ -217,7 +217,7 @@ internal fun TelemostTransportSettings(
                     scope.launch {
                         runCatching {
                             val control = ServerControl(context.applicationContext, targetServer)
-                            val current = control.loadSettings()
+                            val current = control.settings()
                             control.saveSettings(
                                 current.copy(telemostRoom = TelemostApi.formatRoomUrl(effectiveRoomId)),
                             )
