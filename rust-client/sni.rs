@@ -410,6 +410,70 @@ impl IpRule {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Ipv4RuleSet {
+    ranges: Vec<(u32, u32)>,
+}
+
+impl Ipv4RuleSet {
+    pub fn from_rules(rules: &[IpRule]) -> Self {
+        let mut ranges: Vec<(u32, u32)> = rules
+            .iter()
+            .filter_map(|rule| match rule {
+                IpRule::Single(ip) => {
+                    let value = u32::from(*ip);
+                    Some((value, value))
+                }
+                IpRule::Cidr(ip, prefix) => {
+                    let bits = u32::from(*ip);
+                    let mask = if *prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - u32::from(*prefix))
+                    };
+                    Some((bits & mask, (bits & mask) | !mask))
+                }
+                IpRule::Range(start, end) => Some((*start, *end)),
+            })
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some((_, previous_end)) = merged.last_mut()
+                && start <= (*previous_end).saturating_add(1)
+            {
+                *previous_end = (*previous_end).max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        Self { ranges: merged }
+    }
+
+    pub fn range_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn contains(&self, ip: &IpAddr) -> bool {
+        let IpAddr::V4(ip) = ip else { return false };
+        let value = u32::from(*ip);
+        let mut low = 0usize;
+        let mut high = self.ranges.len();
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let (start, end) = self.ranges[middle];
+            if value < start {
+                high = middle;
+            } else if value > end {
+                low = middle + 1;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub fn parse_ip_rules(input: &str) -> Vec<IpRule> {
     let mut rules = Vec::new();
     for token in input.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
@@ -1175,6 +1239,17 @@ mod tests {
                 u32::from(Ipv4Addr::new(192, 168, 1, 50))
             )
         );
+    }
+
+    #[test]
+    fn ipv4_rule_set_merges_and_matches_meta_geoip_ranges() {
+        let rules = parse_ip_rules("198.51.100.0/24, 198.51.101.0/24, 203.0.113.7");
+        let set = Ipv4RuleSet::from_rules(&rules);
+        assert_eq!(set.ranges.len(), 2);
+        assert!(set.contains(&"198.51.100.8".parse().unwrap()));
+        assert!(set.contains(&"198.51.101.250".parse().unwrap()));
+        assert!(set.contains(&"203.0.113.7".parse().unwrap()));
+        assert!(!set.contains(&"198.51.102.1".parse().unwrap()));
     }
 
     fn ip_verdict(ip: &IpAddr, enabled: bool, whitelist: bool, rules: &[IpRule]) -> RouteVerdict {

@@ -39,6 +39,7 @@
     <application
         android:name=".MrttApplication"
         android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:banner="@drawable/tv_banner"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
@@ -67,6 +68,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="mrtt" />
+                <data android:scheme="mrttsub" />
             </intent-filter>
             <!--
                 Возврат из приложения ВК после «Войти через приложение».

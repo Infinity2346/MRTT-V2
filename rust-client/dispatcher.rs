@@ -544,6 +544,7 @@ pub struct DomainRoutingConfig {
     pub ip_routing_enabled: bool,
     pub ip_is_whitelist: bool,
     pub ip_rules: Arc<Vec<crate::sni::IpRule>>,
+    pub ru_ip_rules: Arc<crate::sni::Ipv4RuleSet>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1486,6 +1487,7 @@ impl Dispatcher {
             ip_routing_enabled,
             ip_is_whitelist,
             ip_rules: Arc::new(ip_rules),
+            ru_ip_rules: self.domain_routing.load().ru_ip_rules.clone(),
         };
         self.domain_routing.store(Arc::new(new_config.clone()));
         crate::log_error!(
@@ -2716,6 +2718,7 @@ mod tests {
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
+                ru_ip_rules: crate::sni::Ipv4RuleSet::default().into(),
             },
         ));
         let direct_ips = Arc::new(ArcSwap::from_pointee(HashSet::new()));

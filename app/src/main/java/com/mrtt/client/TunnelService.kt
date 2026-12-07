@@ -840,7 +840,7 @@ class TunnelService : Service() {
             runCatching { SettingsStore(applicationContext).saveTunnelWasRunning(true) }
         }
 
-        TunnelManager.start(this, params)
+        TunnelManager.start(this, params, isSwitching = TunnelManager.running.value)
         if (!physicalNetworks.hasUsableNetwork()) {
             TunnelManager.suspendForNoNetwork(physicalNetworkPauseReason(isAirplaneModeOn()))
         }

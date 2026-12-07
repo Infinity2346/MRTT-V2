@@ -110,12 +110,21 @@ internal fun ConnectionTab(
     val jitsiRoomOverride by settingsStore.jitsiRoomOverride.collectAsStateWithLifecycle(initialValue = "")
 
     val activeProfileId by settingsStore.activeConnectionProfileId.collectAsStateWithLifecycle(initialValue = "")
+    val profileRepository = remember { com.mrtt.client.profiles.ProfileRepository(context) }
+    val profilesOrNull by profileRepository.profiles.collectAsStateWithLifecycle(initialValue = null)
+    val activeProfile = profilesOrNull?.firstOrNull { it.id == activeProfileId }
     // Старые установки: ссылка из настроек становится профилем, иначе подключение было бы запрещено.
-    LaunchedEffect(Unit) { com.mrtt.client.profiles.ProfileRepository(context).migrateLegacy() }
+    LaunchedEffect(Unit) { profileRepository.migrateLegacy() }
+    LaunchedEffect(profilesOrNull, activeProfileId) {
+        if (profilesOrNull != null && activeProfileId.isNotBlank() && activeProfile == null) {
+            settingsStore.clearActiveConnectionProfile()
+        }
+    }
 
     var pendingStartAfterVpnPermission by remember { mutableStateOf(false) }
 
-    val parsedLink = remember(mrttLink) { parseMrttLink(mrttLink) }
+    val effectiveLink = activeProfile?.link ?: mrttLink.takeIf { activeProfileId.isNotBlank() && profilesOrNull == null }.orEmpty()
+    val parsedLink = remember(effectiveLink) { parseMrttLink(effectiveLink) }
     val linkHashes = parsedLink?.hashes.orEmpty()
     val linkTokenActive = mrttLinkMode && parsedLink?.vkAccessToken?.isNotEmpty() == true
     val rawManualHashes = remember(vkHashes) {
@@ -170,7 +179,7 @@ internal fun ConnectionTab(
         connectionPasswordSet = connectionPassword.isNotBlank(),
         connectionPasswordReadable = tunnelAuthSettings.connectionPasswordState != StoredSecretState.Unreadable,
         hashesReady = hashesReady,
-        profileActive = activeProfileId.isNotBlank(),
+        profileActive = activeProfile != null,
     )
     val isValid = startBlocker == null
 
@@ -313,10 +322,6 @@ internal fun ConnectionTab(
             startTunnelService()
         }
     }
-
-    val profileRepository = remember { com.mrtt.client.profiles.ProfileRepository(context) }
-    val profiles by profileRepository.profiles.collectAsStateWithLifecycle(initialValue = emptyList())
-    val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
 
     MrttScreen {
         Column(modifier = Modifier.fillMaxWidth().weight(1f).padding(bottom = 12.dp)) {

@@ -63,6 +63,8 @@ internal fun dnsProfileName(dns: String): String = when (dns.trim()) {
     "83.220.169.155,212.109.195.93" -> "Comms DNS"
     "193.233.112.67,193.233.112.88", "95.182.120.241,37.230.192.51" -> "Geohide DNS"
     "9.9.9.9,149.112.112.112" -> "Quad9 DNS"
+    "76.76.2.0,76.76.10.0" -> "Control D DNS"
+    "185.222.222.222,45.11.45.11" -> "DNS.SB"
     "208.67.222.222,208.67.220.220" -> "OpenDNS"
     "95.189.32.74,195.208.5.1" -> "Rostelecom DNS"
     "45.90.28.181,45.90.30.181" -> "NextDNS"
@@ -150,6 +152,8 @@ object TunnelManager {
         var lastProcessDiagnostic: String? = null
         @Volatile
         var configTimeouts: Int = 0
+        @Volatile
+        var lastDeliveredTunConfig: String? = null
         val inputLock = Any()
         val readyWorkers = mutableSetOf<Int>()
         val dtlsWorkers = mutableSetOf<Int>()
@@ -768,6 +772,18 @@ object TunnelManager {
                 // Порт запоминаем только у себя: в логи и уведомление он не идёт,
                 // иначе режим скрытия сам себя выдаёт.
                 clientLocalPort = event.port
+                // К моменту LOCAL_PORT Rust-клиент уже открыл mrtt_tun_uds: при переподключении
+                // передаём уже открытый TUN FD сразу сюда, не закрывая интерфейс раньше времени.
+                config.value
+                    ?.trim()
+                    ?.takeIf { it.startsWith("TUNCONF:") }
+                    ?.let { retainedConfig ->
+                        activeScope.launch(Dispatchers.Main) {
+                            if (!isCurrent(identity)) return@launch
+                            identity.lastDeliveredTunConfig = retainedConfig
+                            ensureVpnStarted(retainedConfig, identity, reason = "transport_ready")
+                        }
+                    }
             }
             is TunnelEventParser.Event.Config -> {
                 val configStr = event.config.trim()
@@ -776,7 +792,10 @@ object TunnelManager {
                     activeScope.launch(Dispatchers.Main) {
                         if (!isCurrent(identity)) return@launch
                         if (configStr.startsWith("TUNCONF:")) {
-                            ensureVpnStarted(configStr, identity, reason = "tunconf")
+                            if (configStr != identity.lastDeliveredTunConfig || !vpnReady.value) {
+                                identity.lastDeliveredTunConfig = configStr
+                                ensureVpnStarted(configStr, identity, reason = "tunconf")
+                            }
                         } else {
                             updateProcessLog(identity, "vpn_config_err", "Получен неизвестный формат конфига", 99, true)
                         }
@@ -1879,6 +1898,11 @@ object TunnelManager {
                 cmd.add("--ru-domains-file")
                 cmd.add(ruFile.absolutePath)
             }
+            val ruIpsFile = AdblockRepository.ruIpsFile(context)
+            if (ruIpsFile.isFile && ruIpsFile.length() > 0L) {
+                cmd.add("--ru-ips-file")
+                cmd.add(ruIpsFile.absolutePath)
+            }
         }
 
         // Свои серверы: их трафик всегда идёт в туннель, даже если адрес попал
@@ -1992,15 +2016,6 @@ object TunnelManager {
         }
         startProcessSilenceWatch(identity)
         scheduleStartupDiagnostic(identity)
-        config.value
-            ?.trim()
-            ?.takeIf { it.startsWith("TUNCONF:") }
-            ?.let { retainedConfig ->
-                activeScope.launch {
-                    delay(250L)
-                    if (isCurrent(identity)) ensureVpnStarted(retainedConfig, identity, reason = "startup")
-                }
-            }
     }
 
     private fun startProcessSilenceWatch(identity: ProcessIdentity) {

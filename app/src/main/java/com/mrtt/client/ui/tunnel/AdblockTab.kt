@@ -75,12 +75,16 @@ fun AdblockTab(settingsStore: SettingsStore) {
     var geositeUpdatedAt by remember { mutableStateOf(0L) }
     var updatingGeosite by remember { mutableStateOf(false) }
     var updateProgress by remember { mutableStateOf("") }
+    var russianRoutingUpdatedAt by remember { mutableStateOf(0L) }
+    var updatingRussianRouting by remember { mutableStateOf(false) }
+    var russianRoutingStatus by remember { mutableStateOf<String?>(null) }
 
     // Списки из ассетов нужны и фильтру, и кнопке «Обновить списки»: раскладываем
     // их при открытии вкладки, чтобы первый запуск не ждал копирования.
     LaunchedEffect(Unit) {
         runCatching { AdblockRepository.syncAssets(context) }
         geositeUpdatedAt = AdblockRepository.geositeUpdatedAt(context)
+        russianRoutingUpdatedAt = AdblockRepository.russianRoutingUpdatedAt(context)
     }
 
     fun saveRules(text: String) {
@@ -121,6 +125,24 @@ fun AdblockTab(settingsStore: SettingsStore) {
                     "Списки обновлены: ${result.updated} наборов, ${result.domains} доменов · применится при следующем подключении"
                 else ->
                     "Обновлено ${result.updated} из ${result.updated + result.failed} наборов · применится при следующем подключении"
+            }
+        }
+    }
+
+    fun updateRussianRouting() {
+        if (updatingRussianRouting) return
+        updatingRussianRouting = true
+        russianRoutingStatus = "Загружаем российские домены и IPv4-сети из MetaCubeX…"
+        scope.launch {
+            val result = runCatching {
+                AdblockRepository.updateRussianRoutingData(context)
+            }.getOrNull()
+            updatingRussianRouting = false
+            russianRoutingUpdatedAt = AdblockRepository.russianRoutingUpdatedAt(context)
+            russianRoutingStatus = if (result == null) {
+                "Не удалось обновить: оставлены предыдущие списки. Проверьте сеть."
+            } else {
+                "Обновлено из MetaCubeX: ${result.domains} доменов, ${result.ipv4Ranges} IPv4-сетей. Применится при следующем подключении."
             }
         }
     }
@@ -453,7 +475,7 @@ fun AdblockTab(settingsStore: SettingsStore) {
                 MrttSettingRow(
                     title = "Открывать напрямую",
                     checked = geositeRu,
-                    description = "Список geosite-category-ru (маркетплейсы, банки, госуслуги) идёт мимо туннеля: без нагрузки на каналы и с обычной скоростью",
+                    description = "Российские домены geosite-category-ru и IPv4-сети GeoIP России направляются напрямую, мимо туннеля. Для произвольных IP/CIDR используйте раздел маршрутизации IP-адресов.",
                     onCheckedChange = { on -> scope.launch { settingsStore.saveGeositeRuEnabled(on) } },
                 )
                 Text(
@@ -461,6 +483,44 @@ fun AdblockTab(settingsStore: SettingsStore) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Text(
+                    text = if (russianRoutingUpdatedAt > 0L) {
+                        "Домены и IP обновлялись: ${relativeTime(russianRoutingUpdatedAt)}"
+                    } else {
+                        "Список российских доменов уже встроен; диапазоны российских IPv4 загрузите кнопкой ниже."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                russianRoutingStatus?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { updateRussianRouting() },
+                    enabled = !updatingRussianRouting,
+                    modifier = Modifier.fillMaxWidth().height(MrttSizes.ControlHeight),
+                    shape = MrttStyleShapes.control,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (updatingRussianRouting) "Обновляем списки…" else "Скачать домены и IPv4 России",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
 
             status?.let { message ->
@@ -485,7 +545,9 @@ fun AdblockTab(settingsStore: SettingsStore) {
                 Text(
                     text = "Домены из списков получают пустой ответ прямо в приложении: запрос не уходит дальше и реклама " +
                         "не загружается. Обход фильтра через шифрованный DNS блокируется отдельно, иначе " +
-                        "браузер обходил бы фильтр; хост-критичные адреса YouTube (маршрутизация видео) не блокируются никогда.\n\n" +
+                        "браузер обходил бы фильтр. Домены CDN YouTube (включая googlevideo.com и ytimg.com) " +
+                        "защищены, чтобы не ломать воспроизведение; из-за общих CDN полностью убрать всю " +
+                        "YouTube-рекламу без риска для роликов нельзя.\n\n" +
                         "Встроенный список — около 76 тысяч строк. Свои домены, подписки и категории лежат " +
                         "отдельными файлами и читаются вместе с ним. Все изменения применяются после переподключения VPN.",
                     style = MaterialTheme.typography.bodySmall,

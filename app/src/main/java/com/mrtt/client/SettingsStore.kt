@@ -1150,8 +1150,17 @@ class SettingsStore(context: Context) {
         dataStore.edit { it[VPS_SERVERS_MIGRATED] = true }
     }
 
-    suspend fun saveConnectionProfilesJson(json: String) {
-        dataStore.edit { it[CONNECTION_PROFILES] = json }
+    suspend fun saveConnectionProfilesJson(json: String, validIds: Set<String>? = null) {
+        dataStore.edit { prefs ->
+            prefs[CONNECTION_PROFILES] = json
+            val activeId = prefs[ACTIVE_CONNECTION_PROFILE].orEmpty()
+            if (validIds != null && activeId.isNotEmpty() && activeId !in validIds) {
+                val profile = prefs[ACTIVE_PROFILE] ?: 0
+                prefs.remove(ACTIVE_CONNECTION_PROFILE)
+                prefs.remove(getProfileKey(MRTT_LINK, profile))
+                prefs.remove(getProfileKey(PEER, profile))
+            }
+        }
     }
 
     suspend fun clearActiveConnectionProfile() {
@@ -1159,6 +1168,7 @@ class SettingsStore(context: Context) {
             val profile = prefs[ACTIVE_PROFILE] ?: 0
             prefs.remove(ACTIVE_CONNECTION_PROFILE)
             prefs.remove(getProfileKey(MRTT_LINK, profile))
+            prefs.remove(getProfileKey(PEER, profile))
         }
     }
 
@@ -1992,11 +2002,7 @@ class SettingsStore(context: Context) {
             appContext.packageManager
                 .getInstalledApplications(PackageManager.GET_META_DATA)
                 .map { it.packageName }
-                .filter {
-                    it != appContext.packageName &&
-                        !it.contains("vkontakte") &&
-                        !it.contains("vk.calls")
-                }
+                .filter { it != appContext.packageName }
                 .toSet()
         }.getOrDefault(emptySet())
     }

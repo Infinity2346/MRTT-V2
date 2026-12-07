@@ -423,9 +423,7 @@ fun ExceptionsTab(
                 .getInstalledApplications(PackageManager.GET_META_DATA)
                 .asSequence()
                 .filter { app ->
-                    app.packageName != context.packageName &&
-                        !app.packageName.contains("vkontakte") &&
-                        !app.packageName.contains("vk.calls")
+                    app.packageName != context.packageName
                 }
                 .map { app ->
                     AppItem(
@@ -1229,7 +1227,7 @@ fun ExceptionsTab(
                         }
                         RouteOption(
                             title = AppRoute.DirectFiltered.label,
-                            description = "Обычный интернет без туннеля · реклама и трекеры вырезаются",
+                            description = "Интернет без туннеля · известные рекламные домены фильтруются при включённом Adblock. Встроенную рекламу YouTube полностью убрать нельзя.",
                             selected = routeOf(app.packageName) == AppRoute.DirectFiltered,
                         ) {
                             applyRoute(app.packageName, AppRoute.DirectFiltered)

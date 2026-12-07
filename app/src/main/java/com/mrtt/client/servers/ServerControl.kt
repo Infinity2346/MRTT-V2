@@ -102,20 +102,26 @@ internal data class ServerSettings(
 
 internal const val OWNER_TUNNEL_IP = "10.66.67.2"
 
+internal val DNS_PROVIDER_ADDRESSES = mapOf(
+    "cloudflare" to ("1.1.1.1" to "1.0.0.1"),
+    "google" to ("8.8.8.8" to "8.8.4.4"),
+    "quad9" to ("9.9.9.9" to "149.112.112.112"),
+    "controld" to ("76.76.2.0" to "76.76.10.0"),
+    "dnssb" to ("185.222.222.222" to "45.11.45.11"),
+    "opendns" to ("208.67.222.222" to "208.67.220.220"),
+    "adguard" to ("94.140.14.14" to "94.140.15.14"),
+    "yandex" to ("77.88.8.8" to "77.88.8.1"),
+)
+
 internal val DNS_PROVIDERS = listOf(
-    "yandex" to "Yandex DNS",
-    "cloudflare" to "Cloudflare",
-    "google" to "Google",
-    "adguard" to "AdGuard",
-    "xbox" to "Xbox DNS",
-    "comms" to "Comss DNS",
-    "geohide" to "GeoHide DNS",
-    "quad9" to "Quad9",
-    "opendns" to "OpenDNS",
-    "rostelecom" to "Rostelecom DNS",
-    "nextdns" to "NextDNS",
-    "bizone" to "BI.ZONE DNS",
-    "nsdi" to "НСДИ DNS",
+    "cloudflare" to "Cloudflare (1.1.1.1)",
+    "google" to "Google (8.8.8.8)",
+    "quad9" to "Quad9 (9.9.9.9)",
+    "controld" to "Control D (76.76.2.0)",
+    "dnssb" to "DNS.SB (185.222.222.222)",
+    "opendns" to "OpenDNS (208.67.222.222)",
+    "adguard" to "AdGuard (94.140.14.14)",
+    "yandex" to "Yandex DNS (77.88.8.8)",
     "custom" to "Ручной DNS",
 )
 
@@ -281,11 +287,21 @@ internal class ServerControl(context: Context, server: VpsServer) {
 
     suspend fun settings(): ServerSettings {
         val json = api.getObject("/api/settings")
+        val primary = json.optString("dns_primary").trim()
+        val secondary = json.optString("dns_secondary").trim()
+        val rawProvider = json.optString("dns_provider", "yandex").trim()
+        val normalizedProvider = when {
+            rawProvider != "custom" && DNS_PROVIDERS.any { it.first == rawProvider } -> rawProvider
+            else -> DNS_PROVIDER_ADDRESSES.entries
+                .firstOrNull { (_, pair) -> pair.first == primary && pair.second == secondary }
+                ?.key
+                ?: "custom"
+        }
         return ServerSettings(
             mainPassword = json.optString("main_password"),
-            dnsProvider = json.optString("dns_provider", "yandex"),
-            dnsPrimary = json.optString("dns_primary"),
-            dnsSecondary = json.optString("dns_secondary"),
+            dnsProvider = normalizedProvider,
+            dnsPrimary = primary,
+            dnsSecondary = secondary,
             autoRestartHours = json.optInt("auto_restart_interval_hours"),
             vkToken = json.optString("vk_token"),
             vkHashes = json.optString("vk_hashes"),
@@ -309,20 +325,32 @@ internal class ServerControl(context: Context, server: VpsServer) {
     }
 
     suspend fun saveSettings(settings: ServerSettings) {
-        val body = JSONObject()
+        fun buildBody(provider: String, primary: String, secondary: String) = JSONObject()
             .put("default_exit", settings.defaultExit)
             .put("exit_priority", settings.exitPriority)
             .put("main_password", settings.mainPassword)
-            .put("dns_provider", settings.dnsProvider)
+            .put("dns_provider", provider)
             .put("auto_restart_interval_hours", settings.autoRestartHours)
             .put("vk_token", settings.vkToken)
             .put("vk_hashes", settings.vkHashes)
             .put("jitsi_room", settings.jitsiRoom)
             .put("jitsi_seats", settings.jitsiSeats)
-        if (settings.dnsProvider == "custom") {
-            body.put("dns_primary", settings.dnsPrimary).put("dns_secondary", settings.dnsSecondary)
+            .apply {
+                if (provider == "custom") {
+                    put("dns_primary", primary)
+                    put("dns_secondary", secondary)
+                }
+            }
+        try {
+            api.post("/api/settings", buildBody(settings.dnsProvider, settings.dnsPrimary, settings.dnsSecondary))
+        } catch (e: Exception) {
+            val fallbackIps = DNS_PROVIDER_ADDRESSES[settings.dnsProvider]
+            if (fallbackIps != null && e.message?.contains("unknown DNS provider", ignoreCase = true) == true) {
+                api.post("/api/settings", buildBody("custom", fallbackIps.first, fallbackIps.second))
+            } else {
+                throw e
+            }
         }
-        api.post("/api/settings", body)
     }
 
     suspend fun applyVkToAllClients(vkToken: String, vkHashes: String) = api.post(

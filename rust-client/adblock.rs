@@ -264,6 +264,11 @@ fn normalize_domain(raw: &str) -> Option<String> {
 }
 
 const CONTENT_HOSTS: &[&str] = &[
+    // YouTube video chunks use rotating `*.googlevideo.com` hosts. Protecting
+    // the parent domain keeps DNS lists from breaking playback; ad-only hosts
+    // are handled separately by youtube_ads.rs when they can be identified.
+    "googlevideo.com",
+    "ytimg.com",
     "redirector.googlevideo.com",
     "manifest.googlevideo.com",
     "youtubei.googleapis.com",
@@ -620,6 +625,8 @@ mod tests {
         // Даже если рекламный список назвал такой хост, обычный контент важнее:
         // именно из-за этого пропадали картинки и не начиналось видео.
         let list: HashSet<String> = [
+            "googlevideo.com",
+            "ytimg.com",
             "redirector.googlevideo.com",
             "manifest.googlevideo.com",
             "youtubei.googleapis.com",
@@ -628,6 +635,9 @@ mod tests {
         .iter()
         .map(|d| d.to_string())
         .collect();
+        assert!(!is_blocked_in(&list, None, "googlevideo.com"));
+        assert!(!is_blocked_in(&list, None, "r3---sn-a5mekn6s.googlevideo.com"));
+        assert!(!is_blocked_in(&list, None, "i.ytimg.com"));
         assert!(!is_blocked_in(&list, None, "redirector.googlevideo.com"));
         assert!(!is_blocked_in(&list, None, "manifest.googlevideo.com"));
         assert!(!is_blocked_in(&list, None, "youtubei.googleapis.com"));

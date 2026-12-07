@@ -786,18 +786,25 @@ impl DirectRelay {
         }
 
         let domain = self.dns_domain_map.get(&dst_ip);
-        let verdict = crate::sni::evaluate_route(
-            &dst_ip,
-            domain.as_deref(),
-            config.enabled,
-            config.is_whitelist,
-            config.exclude_ru_zones,
-            config.template_domains,
-            &config.direct_domains,
-            config.ip_routing_enabled,
-            config.ip_is_whitelist,
-            &config.ip_rules,
-        );
+        let verdict = if config.enabled
+            && !config.is_whitelist
+            && config.ru_ip_rules.contains(&dst_ip)
+        {
+            crate::sni::RouteVerdict::Direct
+        } else {
+            crate::sni::evaluate_route(
+                &dst_ip,
+                domain.as_deref(),
+                config.enabled,
+                config.is_whitelist,
+                config.exclude_ru_zones,
+                config.template_domains,
+                &config.direct_domains,
+                config.ip_routing_enabled,
+                config.ip_is_whitelist,
+                &config.ip_rules,
+            )
+        };
 
         // Свой сервер всегда через туннель: иначе панель управления и SSH
         // недоступны ровно из-за того, что их адрес добавлен в исключения.
@@ -1468,6 +1475,7 @@ mod tests {
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
+                ru_ip_rules: crate::sni::Ipv4RuleSet::default().into(),
             },
         ));
         let direct_ips = Arc::new(ArcSwap::from_pointee(std::collections::HashSet::new()));
@@ -1556,6 +1564,7 @@ mod tests {
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
+                ru_ip_rules: crate::sni::Ipv4RuleSet::default().into(),
             },
         ));
         let direct_ips = Arc::new(ArcSwap::from_pointee(std::collections::HashSet::new()));
@@ -1602,6 +1611,7 @@ mod tests {
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
+                ru_ip_rules: crate::sni::Ipv4RuleSet::default().into(),
             },
         ));
         let direct_ips = Arc::new(ArcSwap::from_pointee(std::collections::HashSet::new()));
@@ -1651,6 +1661,7 @@ mod tests {
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
+                ru_ip_rules: crate::sni::Ipv4RuleSet::default().into(),
             },
         ));
         let dynamic_ip: IpAddr = "123.45.67.89".parse().unwrap();

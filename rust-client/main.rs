@@ -189,6 +189,8 @@ struct Arguments {
     adblock_category: String,
     #[arg(long = "ru-domains-file")]
     ru_domains_file: Vec<String>,
+    #[arg(long = "ru-ips-file")]
+    ru_ips_file: Vec<String>,
     #[arg(long = "exit-tun", default_value = "")]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     exit_tun: String,
@@ -652,6 +654,15 @@ async fn run(arguments: Arguments) -> Result<i32> {
     }
     let protected_ips = parse_protected_ips(&arguments.protected_ips);
     let ip_rules = crate::sni::parse_ip_rules(&arguments.direct_ips);
+    let mut ru_ip_rules = Vec::new();
+    for file_path in &arguments.ru_ips_file {
+        match std::fs::read_to_string(file_path) {
+            Ok(content) => ru_ip_rules.extend(crate::sni::parse_ip_rules(&strip_comments(&content))),
+            Err(error) => crate::log_error!("[DNS-РОУТИНГ] GeoIP России недоступен: {error}"),
+        }
+    }
+    let ru_ip_rules = crate::sni::Ipv4RuleSet::from_rules(&ru_ip_rules);
+    crate::log_error!("[DNS-РОУТИНГ] GeoIP России: {} объединённых IPv4-интервалов", ru_ip_rules.range_count());
     let domain_routing = dispatcher::DomainRoutingConfig {
         enabled: arguments.domain_routing,
         exclude_ru_zones: arguments.exclude_ru_zones,
@@ -661,6 +672,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         ip_routing_enabled: arguments.ip_routing,
         ip_is_whitelist: arguments.ip_whitelist,
         ip_rules: Arc::new(ip_rules),
+        ru_ip_rules: Arc::new(ru_ip_rules),
     };
     let dispatcher_result = Dispatcher::start_with_domain_routing(
         &arguments.listen,
@@ -974,6 +986,7 @@ const ANDROID_LONG_FLAGS: &[&str] = &[
     "adblock-rules",
     "adblock-category",
     "ru-domains-file",
+    "ru-ips-file",
     "protected-ips",
     "game-mode",
     "game-ports",
@@ -1728,6 +1741,8 @@ mod worker_count_tests {
             "geosite-category-ru@ads,geosite-category-ru@telemetry",
             "-ru-domains-file",
             "geosite-category-ru.txt",
+            "-ru-ips-file",
+            "geoip-category-ru.txt",
         ];
         let normalized = raw_args
             .iter()
@@ -1740,6 +1755,7 @@ mod worker_count_tests {
             vec!["adblock-user.txt", "adblock-subscriptions.txt"]
         );
         assert_eq!(arguments.ru_domains_file, vec!["geosite-category-ru.txt"]);
+        assert_eq!(arguments.ru_ips_file, vec!["geoip-category-ru.txt"]);
         // Категории разбираются тем же нормализатором, что и в фильтре.
         let categories: Vec<String> = arguments
             .adblock_category

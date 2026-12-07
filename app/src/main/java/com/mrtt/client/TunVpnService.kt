@@ -204,8 +204,6 @@ class TunVpnService : VpnService() {
             }
             val transportPackages = setOf(
                 applicationContext.packageName,
-                MrttConstants.General.PACKAGE_VK,
-                MrttConstants.General.PACKAGE_VK_CALLS
             )
 
             val existing = synchronized(interfaceLock) {
@@ -485,20 +483,26 @@ class TunVpnService : VpnService() {
     }
 
     private suspend fun recoverAfterFdFailure(failedInterface: ParcelFileDescriptor) {
+        var descriptorStillValid = false
         val recoveryConfig = synchronized(interfaceLock) {
-            if (vpnInterface !== failedInterface || serviceDestroyed) {
+            if (vpnInterface !== failedInterface || stopRequested || serviceDestroyed) {
                 null
             } else {
-                runCatching { vpnInterface?.close() }
-                vpnInterface = null
-                tunFd = -1
                 val config = activeClientIp?.let { ip -> activeDns?.let { dns -> ip to dns } }
-                activeClientIp = null
-                activeDns = null
+                descriptorStillValid = runCatching { failedInterface.fileDescriptor.valid() }.getOrDefault(false)
+                if (!descriptorStillValid) {
+                    runCatching { vpnInterface?.close() }
+                    vpnInterface = null
+                    tunFd = -1
+                    activeClientIp = null
+                    activeDns = null
+                }
                 config
             }
         } ?: return
-        TunnelManager.onVpnInterfaceStopped()
+        if (!descriptorStillValid) {
+            TunnelManager.onVpnInterfaceStopped()
+        }
         if (recoveryAttempts >= 3) {
             TunnelManager.onVpnRecoverableFailure(
                 "не удалось передать TUN fd Rust-клиенту после повторных попыток",
@@ -511,7 +515,12 @@ class TunVpnService : VpnService() {
             delay(500L * recoveryAttempts)
         }
         if (!stopRequested && !serviceDestroyed) {
-            startVpn(recoveryConfig.first, recoveryConfig.second, forceRebuild = true, reason = "fd_delivery_failed")
+            startVpn(
+                clientIp = recoveryConfig.first,
+                dns = recoveryConfig.second,
+                forceRebuild = !descriptorStillValid,
+                reason = if (descriptorStillValid) "fd_delivery_retry" else "fd_delivery_failed",
+            )
         }
     }
 

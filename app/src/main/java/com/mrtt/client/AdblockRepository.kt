@@ -21,9 +21,13 @@ internal object AdblockRepository {
     private const val GEOSITE_TIMEOUT_MS = 20_000
     private const val GEOSITE_RAW_LIMIT = 24L * 1024L * 1024L
     const val RU_SERVICES_FILE = "geosite-category-ru.txt"
+    const val RU_IPS_FILE = "geoip-category-ru.txt"
+    private const val RU_ROUTING_STAMP = "ru-routing.version"
 
     private const val GEOSITE_BASE =
         "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite"
+    private const val GEOIP_BASE =
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip"
 
     fun ruleFiles(context: Context): List<File> = listOf(
         File(context.filesDir, USER_LIST),
@@ -90,6 +94,81 @@ internal object AdblockRepository {
 
     data class GeositeUpdateResult(val updated: Int, val failed: Int, val domains: Int)
 
+    data class RussianRoutingUpdateResult(val domains: Int, val ipv4Ranges: Int)
+
+    suspend fun updateRussianRoutingData(context: Context): RussianRoutingUpdateResult? =
+        withContext(Dispatchers.IO) {
+            val domainsPayload = fetch("$GEOSITE_BASE/category-ru.json") ?: return@withContext null
+            val ipsPayload = fetch("$GEOIP_BASE/ru.json") ?: return@withContext null
+            val domains = AdblockPolicy.geositeJsonToDomains(domainsPayload)
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .toList()
+            val ipRanges = extractIpv4Cidrs(ipsPayload)
+            if (domains.isEmpty() || ipRanges.isEmpty()) return@withContext null
+
+            val domainText = buildString {
+                appendLine("# MetaCubeX/meta-rules-dat · geo/geosite/category-ru.json · GPL-3.0")
+                appendLine("# Обновлено: ${System.currentTimeMillis()}")
+                domains.forEach { appendLine(it) }
+            }
+            val ipText = buildString {
+                appendLine("# MetaCubeX/meta-rules-dat · geo/geoip/ru.json · GPL-3.0")
+                appendLine("# Обновлено: ${System.currentTimeMillis()}")
+                ipRanges.forEach { appendLine(it) }
+            }
+            val domainsFile = ruServicesFile(context)
+            val ipsFile = ruIpsFile(context)
+            val committed = runCatching {
+                writeAtomically(domainsFile, domainText)
+                writeAtomically(ipsFile, ipText)
+                File(context.filesDir, RU_ROUTING_STAMP).writeText(System.currentTimeMillis().toString())
+            }.isSuccess
+            if (!committed) return@withContext null
+            RussianRoutingUpdateResult(domains.size, ipRanges.size)
+        }
+
+    fun ruIpsFile(context: Context): File = File(context.filesDir, RU_IPS_FILE)
+
+    fun russianRoutingUpdatedAt(context: Context): Long =
+        runCatching { File(context.filesDir, RU_ROUTING_STAMP).readText().trim().toLongOrNull() }
+            .getOrNull() ?: 0L
+
+    private fun writeAtomically(target: File, text: String) {
+        val temporary = File(target.parentFile, "${target.name}.tmp")
+        temporary.writeText(text)
+        if (!temporary.renameTo(target)) {
+            target.writeText(text)
+            temporary.delete()
+        }
+    }
+
+    private fun extractIpv4Cidrs(payload: String): List<String> {
+        val root = runCatching { org.json.JSONObject(payload) }.getOrNull() ?: return emptyList()
+        val rules = root.optJSONArray("rules") ?: return emptyList()
+        val result = LinkedHashSet<String>()
+        for (index in 0 until rules.length()) {
+            val values = rules.optJSONObject(index)?.optJSONArray("ip_cidr") ?: continue
+            for (entryIndex in 0 until values.length()) {
+                val raw = values.optString(entryIndex).trim()
+                val separator = raw.indexOf('/')
+                if (separator <= 0 || separator == raw.lastIndex) continue
+                val address = raw.substring(0, separator)
+                val prefix = raw.substring(separator + 1).toIntOrNull() ?: continue
+                val octets = address.split('.')
+                if (octets.size != 4 || prefix !in 0..32 || octets.any { part ->
+                        val value = part.toIntOrNull()
+                        value == null || value !in 0..255
+                    }
+                ) continue
+                result.add("$address/$prefix")
+            }
+        }
+        return result.toList()
+    }
+
     fun geositeUpdatedAt(context: Context): Long =
         runCatching { File(context.filesDir, GEOSITE_STAMP).readText().trim().toLongOrNull() }
             .getOrNull() ?: 0L
@@ -155,6 +234,7 @@ internal object AdblockRepository {
             // Категории MetaCubeX не перезаписываем при обновлении приложения:
             // человек мог скачать их свежими, а снимок в APK старше его версии.
             if (asset in categoryAssets && target.isFile && target.length() > 0L) continue
+            if (asset == RU_SERVICES_FILE && russianRoutingUpdatedAt(context) > 0L && target.isFile) continue
             if (target.isFile && target.length() > 0L && stored == version) continue
             runCatching {
                 context.assets.open(asset).use { input ->

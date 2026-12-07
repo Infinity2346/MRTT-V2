@@ -12,6 +12,8 @@ const AD_MARKERS: &[&str] = &[
 ];
 
 const AD_HOSTS: &[&str] = &[
+    // Известные отдельные хосты статистики и рекламы. Не добавлять сюда
+    // `googlevideo.com`: CDN обслуживает и ролики, и встроенные объявления.
     "s.youtube.com",
     "ad.youtube.com",
     "pagead2.googlesyndication.com",
