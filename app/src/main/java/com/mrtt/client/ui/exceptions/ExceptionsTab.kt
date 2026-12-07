@@ -296,8 +296,8 @@ fun ExceptionsTab() {
         )
     }
 
-    val adblockEnabled by store.adblockEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val ruBypassEnabled by store.ruBypassEnabled.collectAsStateWithLifecycle(initialValue = false)
+    val adblockEnabled by settingsStore.adblockEnabled.collectAsStateWithLifecycle(initialValue = false)
+    val ruBypassEnabled by settingsStore.ruBypassEnabled.collectAsStateWithLifecycle(initialValue = false)
 
     if (pane == ExceptionsPane.Overview) {
         RoutingOverview(
@@ -308,8 +308,8 @@ fun ExceptionsTab() {
             busy = shareBusy || bypassBusy,
             adblockEnabled = adblockEnabled,
             ruBypassEnabled = ruBypassEnabled,
-            onAdblockToggle = { enabled -> scope.launch { store.saveAdblockEnabled(enabled) } },
-            onRuBypassToggle = { enabled -> scope.launch { store.saveRuBypassEnabled(enabled) } },
+            onAdblockToggle = { enabled -> scope.launch { settingsStore.saveAdblockEnabled(enabled) } },
+            onRuBypassToggle = { enabled -> scope.launch { settingsStore.saveRuBypassEnabled(enabled) } },
             onApps = { pane = ExceptionsPane.Apps },
             onRoutes = { pane = ExceptionsPane.Routes },
             onExport = { showExportDialog = true },
