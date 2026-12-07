@@ -97,3 +97,24 @@ jobs:
           path: app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Build release preview APK (minified, debug-signed)
+        run: |
+          set +e
+          ./gradlew :app:assembleRelease -PmrttPreviewSigning=true -PtargetAbis=arm64-v8a --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-release.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::GRADLE_RELEASE_EXIT=$status"
+            grep -E "^e: |error:|FAILED|What went wrong|Execution failed|Exception|Caused by:" /tmp/gradle-release.log | head -60 | while IFS= read -r line; do echo "::error::ERR:$line"; done
+            tail -120 /tmp/gradle-release.log | while IFS= read -r line; do echo "::error::TAIL:$line"; done
+            exit "$status"
+          fi
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Upload release preview APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MRTT-1.6-arm64-v8a-release-preview
+          path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          if-no-files-found: error
+          retention-days: 14
