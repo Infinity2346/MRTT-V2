@@ -35,7 +35,7 @@ internal fun extractYandexAccessToken(input: String): String? {
         value
     } ?: return null
 
-    return candidate.trim().takeIf(::isUsableYandexToken)
+    return candidate?.trim()?.takeIf(::isUsableYandexToken)
 }
 
 private fun queryPairs(raw: String): Sequence<Pair<String, String>> = sequence {
