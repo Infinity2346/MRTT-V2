@@ -1,90 +1,119 @@
 package com.mrtt.client
 
-import android.annotation.SuppressLint
 import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
-import android.graphics.drawable.Icon
+import android.net.VpnService
+import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
 import android.widget.Toast
-import android.os.Build
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class QuickToggleTileService : TileService() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var stateJob: Job? = null
 
     override fun onStartListening() {
         super.onStartListening()
-
-        stateJob?.cancel()
-        stateJob = scope.launch {
-            try {
-                TunnelManager.running.collect { running ->
-                    updateTile(running)
-                }
-            } catch (e: Exception) {
-                Log.e("QuickToggleTile", "Error collecting running state", e)
-            }
-        }
-    }
-
-    override fun onStopListening() {
-        stateJob?.cancel()
-        super.onStopListening()
+        updateTileState()
     }
 
     override fun onClick() {
         super.onClick()
-        scope.launch {
-            try {
-                toggleTunnelFromQuickAction(this@QuickToggleTileService) { openMainActivity() }
-            } catch (e: Exception) {
-                Log.e("QuickToggleTile", "Failed to toggle tunnel via QS tile", e)
-                this@QuickToggleTileService.showRaisedToast("Ошибка запуска: ${e.localizedMessage}", Toast.LENGTH_SHORT)
+        runCatching {
+            if (TunnelManager.running.value || TunnelManager.isConnecting.value) {
+                TunnelControl.stop(applicationContext)
+                updateTile(false)
+                return
             }
+
+            val needsVpnPermission = runCatching {
+                VpnService.prepare(this@QuickToggleTileService) != null
+            }.getOrDefault(true)
+            if (!needsVpnPermission) {
+                TunnelControl.startFromSavedSettings(applicationContext)
+                updateTileConnecting()
+                return
+            }
+
+            TunnelManager.scope.launch {
+                try {
+                    val mode = SettingsStore(applicationContext).connectionMode.first()
+                    withContext(Dispatchers.Main) {
+                        if (mode == SettingsStore.CONNECTION_MODE_SOCKS) {
+                            TunnelControl.startFromSavedSettings(applicationContext)
+                            updateTileConnecting()
+                        } else {
+                            Toast.makeText(
+                                this@QuickToggleTileService,
+                                "Разрешите MRTT создать VPN-подключение",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            openVpnPermissionActivity()
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "QS tile start failed", e)
+                }
+            }
+        }.onFailure { e ->
+            Log.e(TAG, "QS tile onClick failed", e)
         }
     }
 
-    override fun onDestroy() {
-        scope.cancel()
-        super.onDestroy()
+    private fun updateTileState() {
+        if (TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value) {
+            updateTileConnecting()
+        } else {
+            updateTile(TunnelManager.running.value)
+        }
+    }
+
+    private fun updateTileConnecting() {
+        val tile = qsTile ?: return
+        tile.state = Tile.STATE_UNAVAILABLE
+        tile.label = "MRTT"
+        if (Build.VERSION.SDK_INT >= 29) {
+            tile.subtitle = "Подключение…"
+        }
+        tile.updateTile()
     }
 
     private fun updateTile(running: Boolean) {
-        runCatching {
-            qsTile?.apply {
-                label = MrttConstants.General.APP_NAME
-                icon = Icon.createWithResource(this@QuickToggleTileService, R.drawable.ic_stat_c)
-                state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-                if (Build.VERSION.SDK_INT >= 29) {
-                    subtitle = if (running) "Подключено" else "Отключено"
-                }
-                updateTile()
+        val tile = qsTile ?: return
+        if (running) {
+            tile.state = Tile.STATE_ACTIVE
+            tile.label = "MRTT: Вкл"
+            if (Build.VERSION.SDK_INT >= 29) {
+                tile.subtitle = "Активен"
             }
-        }.onFailure { e ->
-            Log.e("QuickToggleTile", "Failed to update QS tile state", e)
+        } else {
+            tile.state = Tile.STATE_INACTIVE
+            tile.label = "MRTT: Выкл"
+            if (Build.VERSION.SDK_INT >= 29) {
+                tile.subtitle = "Отключен"
+            }
         }
+        tile.updateTile()
     }
 
-    @SuppressLint("StartActivityAndCollapseDeprecated")
-    private fun openMainActivity() {
+    private fun openVpnPermissionActivity() {
+        openActivity(Intent(this, VpnPermissionActivity::class.java), 101)
+    }
+
+    private fun openActivity(intent: Intent, requestCode: Int) {
         runCatching {
-            val intent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (Build.VERSION.SDK_INT >= 34) {
                 val pendingIntent = PendingIntent.getActivity(
                     this,
-                    100,
+                    requestCode,
                     intent,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
                 startActivityAndCollapse(pendingIntent)
             } else {
@@ -92,7 +121,24 @@ class QuickToggleTileService : TileService() {
                 startActivityAndCollapse(intent)
             }
         }.onFailure { e ->
-            Log.e("QuickToggleTile", "Failed to open MainActivity", e)
+            Log.e(TAG, "Failed to open activity", e)
+        }
+    }
+
+    companion object {
+        private const val TAG = "QuickToggleTile"
+
+        fun requestTileUpdate(context: Context) {
+            if (Build.VERSION.SDK_INT >= 24) {
+                try {
+                    requestListeningState(
+                        context,
+                        ComponentName(context, QuickToggleTileService::class.java),
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "requestListeningState failed", e)
+                }
+            }
         }
     }
 }

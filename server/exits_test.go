@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package main
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestExitPriorityAndConfigChoice(t *testing.T) {
+	s := exitSettings{Exits: []serverExit{{ID: "aaaaaaaa", Table: 2001}, {ID: "bbbbbbbb", Table: 2002}},
+		Default: "aaaaaaaa", Configs: map[string]string{"own": "bbbbbbbb", "direct": exitDirect}}
+	if s.exitFor("own") != "aaaaaaaa" || s.exitFor("none") != "aaaaaaaa" {
+		t.Fatal("server priority: the server exit wins")
+	}
+	s.Priority = exitPriorityConfig
+	if s.exitFor("own") != "bbbbbbbb" || s.exitFor("direct") != exitDirect || s.exitFor("none") != "aaaaaaaa" {
+		t.Fatal("config priority: the config exit wins, unset follows the server")
+	}
+	if s.table(exitDirect) != 0 {
+		t.Fatal("direct must not route into an exit table")
+	}
+}
+
+func TestManageExitsKeepsConfigChoices(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "exits.json")
+	run := func(request string) map[string]any {
+		reply, err := manageExits(path, strings.NewReader(request))
+		if err != nil {
+			t.Fatalf("%s: %v", request, err)
+		}
+		raw, _ := json.Marshal(reply)
+		var out map[string]any
+		json.Unmarshal(raw, &out)
+		return out
+	}
+	run(`{"op":"set","exits":[{"id":"aaaaaaaa","name":"NL","host":"1.2.3.4","table":2001}],"default_exit":"","exit_priority":"config"}`)
+	run(`{"op":"config","password":"p1","exit":"aaaaaaaa"}`)
+	got := run(`{"op":"get","passwords":["p1","p2"]}`)
+	if configs := got["configs"].([]any); configs[0] != "aaaaaaaa" || configs[1] != "" || got["exit_priority"] != "config" {
+		t.Fatalf("unexpected settings: %v", got)
+	}
+	if _, err := manageExits(path, strings.NewReader(`{"op":"config","password":"p2","exit":"cccccccc"}`)); err == nil {
+		t.Fatal("accepted an unknown exit")
+	}
+	run(`{"op":"set","exits":[],"default_exit":"","exit_priority":"config"}`)
+	if configs := run(`{"op":"get","passwords":["p1"]}`)["configs"].([]any); configs[0] != "" {
+		t.Fatal("removing an exit must return its configs to the server setting")
+	}
+}

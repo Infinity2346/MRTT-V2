@@ -1,0 +1,54 @@
+package com.mrtt.client
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class ProfileTurnBindingsTest {
+    @Test
+    fun vkCreatesOnlyEnoughCallsForSelectedWorkers() {
+        assertEquals(1, SettingsStore.vkCallCount(1))
+        assertEquals(1, SettingsStore.vkCallCount(10))
+        assertEquals(2, SettingsStore.vkCallCount(11))
+        assertEquals(9, SettingsStore.vkCallCount(90))
+        assertEquals(10, SettingsStore.vkCallCount(100))
+        assertEquals(100, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+    }
+
+    @Test
+    fun bindingKeyMatchesServerDerivation() {
+        // Тот же вектор проверяет server/binding_owner_test.go.
+        assertEquals("4zicLEvdPHwTvSca36INz4Hxmu3TobRKMdo8t888fz4", bindingKey("max", "client-password"))
+    }
+
+    private fun grant(provider: String): TurnBindingConfig = TurnBindingConfig.parse(
+        """{"provider":"$provider","peer":"vpn.example:56000","url":"https://vpn.example/api/turn-binding","grant":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}""",
+    )
+
+    @Test
+    fun switchingToOwnAccountPreservesBothImportedGrantsAndProvider() {
+        val imported = ProfileTurnBindings("max", listOf(grant("vk"), grant("max")), defaultTunnel = true)
+        val profile = requireNotNull(LegacyMrttLink.importProfile(LegacyMrttLink.shareProfile("VPN", "password", imported)))
+        val options = ProfileTurnBindings.parse(requireNotNull(profile.importedBinding))
+        assertTrue(options.serverSelected)
+        val own = ProfileTurnBindings.parse(options.copy(serverSelected = false).encode())
+        assertFalse(own.serverSelected)
+        assertEquals("max", own.selected)
+        assertEquals(listOf("vk", "max"), own.grants.map { it.provider })
+        assertTrue(own.defaultTunnel)
+        val server = ProfileTurnBindings.parse(own.copy(serverSelected = true).encode())
+        assertTrue(server.serverSelected)
+        assertEquals(options.active.grant, server.active.grant)
+    }
+
+    @Test
+    fun oldBindingDefaultsToServerAccount() {
+        assertTrue(ProfileTurnBindings.parse(grant("vk").encode()).serverSelected)
+    }
+
+    @Test
+    fun serverGrantCapsWorkersInsteadOfForcingItsMaximum() {
+        assertEquals(7, grant("max").workerCount(7))
+        assertEquals(20, grant("max").workerCount(100))
+        assertEquals(1, grant("vk").workerCount(0))
+    }
+}

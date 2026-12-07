@@ -1,28 +1,61 @@
-package com.mrtt.client.ui.servers
+package com.mrtt.client.ui
 
-import com.mrtt.client.ui.design.MrttStyleShapes
-import android.content.Context
+import androidx.compose.ui.graphics.Color
+
 import android.content.Intent
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
-import com.mrtt.client.ui.components.MrttGlassButton as Button
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.Tab
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -36,75 +69,436 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.mrtt.client.DeployManager
-import com.mrtt.client.TunnelService
-import com.mrtt.client.servers.ServerApi
-import com.mrtt.client.servers.ServerRepository
-import com.mrtt.client.servers.VpsServer
-import com.mrtt.client.showRaisedToast
-import com.mrtt.client.ui.AppSectionCard
-import com.mrtt.client.ui.components.MrttScreen
-import com.mrtt.client.ui.design.MrttSizes
-import com.mrtt.client.ui.friendlyDeployError
-import com.mrtt.client.ui.DeployRun
-import com.mrtt.client.ui.performDeploy
-import com.mrtt.client.ui.performUninstall
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
+import com.mrtt.client.ManagedServer
+import com.mrtt.client.ServersStore
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-private const val NEW_SERVER = "new"
+private sealed class ServersTabScreen {
+    object ServerList : ServersTabScreen()
+    data class ServerOverview(val serverId: String) : ServersTabScreen()
+    data class AccessList(val serverId: String) : ServersTabScreen()
+}
 
 @Composable
-internal fun ServersTab() {
-    val context = LocalContext.current.applicationContext
-    val repository = remember { ServerRepository(context) }
-    val servers by repository.servers.collectAsStateWithLifecycle(initialValue = emptyList())
-    val scope = rememberCoroutineScope()
-    var openedId by rememberSaveable { mutableStateOf<String?>(null) }
-    // Экран снимается, пока приложение свёрнуто: открытое окно и его поля должны это пережить.
-    // В состояние кладём только id: пароли остаются в репозитории и в полях формы.
-    var editingId by rememberSaveable { mutableStateOf<String?>(null) }
-    val newServer = remember(editingId) { VpsServer(mainPassword = com.mrtt.client.ui.utils.generate16CharPassword()) }
+fun ServersTab() {
+    val context = LocalContext.current
+    val serversStore = remember { ServersStore(context) }
 
-    LaunchedEffect(Unit) {
-        DeployManager.init(context)
-        repository.migrateLegacy()
+    var screen by rememberSaveable(stateSaver = ServersTabScreenSaver) {
+        mutableStateOf<ServersTabScreen>(ServersTabScreen.ServerList)
+    }
+    var editing by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // На экранах конкретного сервера системный жест «Назад» должен вернуться
+    // к списку серверов, а не закрыть Activity.
+    BackHandler(enabled = screen !is ServersTabScreen.ServerList) {
+        screen = when (val current = screen) {
+            is ServersTabScreen.AccessList -> ServersTabScreen.ServerOverview(current.serverId)
+            is ServersTabScreen.ServerOverview -> ServersTabScreen.ServerList
+            is ServersTabScreen.ServerList -> ServersTabScreen.ServerList
+        }
     }
 
-    val opened = servers.firstOrNull { it.id == openedId }
-    if (opened != null) {
-        BackHandler { openedId = null }
-        ServerManageScreen(
-            server = opened,
-            onBack = { openedId = null },
-            onEdit = { editingId = opened.id },
-            onDeploy = { startDeploy(context, opened) },
-            onUninstall = { startUninstall(context, opened) },
-            onDelete = {
-                scope.launch {
-                    ServerApi.forget(opened.id)
-                    repository.delete(opened.id)
-                    openedId = null
-                }
-            },
-        )
+    val screenStateHolder = rememberSaveableStateHolder()
+    val screenKey = when (val current = screen) {
+        ServersTabScreen.ServerList -> "list"
+        is ServersTabScreen.ServerOverview -> "overview:${current.serverId}"
+        is ServersTabScreen.AccessList -> "access:${current.serverId}"
+    }
+    screenStateHolder.SaveableStateProvider(screenKey) {
+        when (val s = screen) {
+            is ServersTabScreen.ServerList -> ServerListScreen(
+                serversStore = serversStore,
+                onOpenServer = { id -> screen = ServersTabScreen.ServerOverview(id) },
+                onAddServer = { editing = "" },
+            )
+            is ServersTabScreen.ServerOverview -> ServerOverviewHost(
+                serversStore = serversStore,
+                serverId = s.serverId,
+                onOpenAccess = { screen = ServersTabScreen.AccessList(s.serverId) },
+                onOpenDeploy = { editing = s.serverId },
+                onBack = { screen = ServersTabScreen.ServerList },
+            )
+            is ServersTabScreen.AccessList -> AccessListHost(
+                serversStore = serversStore,
+                serverId = s.serverId,
+                onBack = { screen = ServersTabScreen.ServerOverview(s.serverId) },
+            )
+        }
+    }
+    editing?.let { id ->
+        ServerForm(id.ifEmpty { null }, onSave = { savedId ->
+            editing = null
+            screen = ServersTabScreen.ServerOverview(savedId)
+        }, onClose = { editing = null })
+    }
+}
+
+/**
+ * Простой saver для sealed-состояния навигации: сериализуем в пару
+ * (тип, id-или-null) строками — тот же подход, что и остальной rememberSaveable
+ * в этом файле, без внешних зависимостей вроде kotlinx.serialization.
+ */
+private val ServersTabScreenSaver = androidx.compose.runtime.saveable.Saver<ServersTabScreen, List<String>>(
+    save = { state ->
+        when (state) {
+            is ServersTabScreen.ServerList -> listOf("list")
+            is ServersTabScreen.ServerOverview -> listOf("overview", state.serverId)
+            is ServersTabScreen.AccessList -> listOf("access", state.serverId)
+        }
+    },
+    restore = { saved ->
+        when (saved.getOrNull(0)) {
+            "overview" -> ServersTabScreen.ServerOverview(saved.getOrElse(1) { "" })
+            "access" -> ServersTabScreen.AccessList(saved.getOrElse(1) { "" })
+            "deploy" -> saved.getOrNull(1)?.takeIf(String::isNotBlank)?.let { ServersTabScreen.ServerOverview(it) }
+                ?: ServersTabScreen.ServerList
+            else -> ServersTabScreen.ServerList
+        }
+    }
+)
+
+/**
+ * Ждём появления сервера с нужным id в потоке ServersStore.servers (после
+ * навигации из ServerList он гарантированно там уже есть) и передаём его в
+ * AccessListScreen. Если сервер вдруг исчез (удалили в другом месте) —
+ * откатываемся на список.
+ */
+@Composable
+private fun AccessListHost(
+    serversStore: ServersStore,
+    serverId: String,
+    onBack: () -> Unit,
+) {
+    val servers by serversStore.servers.collectAsStateWithLifecycle(initialValue = emptyList())
+    val server = servers.find { it.id == serverId }
+    LaunchedEffect(servers, serverId) {
+        if (servers.isNotEmpty() && server == null) {
+            onBack()
+        }
+    }
+
+    if (server != null) {
+        AccessListScreen(server = server, servers = servers, onBack = onBack)
     } else {
-        MrttScreen {
-            Column(
-                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("Серверы", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text(
-                    "VPS, на которые вы ставите MRTT. Управление конфигами, группами и настройками идёт через SSH: никаких веб-страниц и открытых портов, кроме порта подключения.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+    }
+}
+
+@Composable
+private fun ServerOverviewHost(
+    serversStore: ServersStore,
+    serverId: String,
+    onOpenAccess: () -> Unit,
+    onOpenDeploy: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val servers by serversStore.servers.collectAsStateWithLifecycle(initialValue = emptyList())
+    val server = servers.find { it.id == serverId }
+    val scope = rememberCoroutineScope()
+    var showActions by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
+    var showInstall by remember { mutableStateOf(false) }
+    var showUninstall by remember { mutableStateOf(false) }
+
+    LaunchedEffect(servers, serverId) {
+        if (servers.isNotEmpty() && server == null) onBack()
+    }
+
+    if (server == null) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+    } else {
+        ServerOverviewScreen(
+            server = server,
+            servers = servers,
+            onOpenAccess = onOpenAccess,
+            onOpenDeploy = onOpenDeploy,
+            onInstall = { showInstall = true },
+            onUninstall = { showUninstall = true },
+            onBack = onBack,
+            showActions = showActions,
+            onShowActions = { showActions = it },
+            onRename = { showRename = true },
+            onDelete = { showDeleteConfirm = true },
+        )
+        if (showInstall) ServerInstallDialog(server) { showInstall = false }
+        if (showUninstall) ServerInstallDialog(server, uninstall = true) { showUninstall = false }
+        if (showRename) {
+            SaveServerNameDialog(
+                initialName = server.name.ifBlank { server.ip },
+                onDismiss = { showRename = false },
+                onConfirm = { name ->
+                    scope.launch { serversStore.updateServer(server.copy(name = name)) }
+                    showRename = false
+                }
+            )
+        }
+        if (showDeleteConfirm) {
+            MrttDialog(
+                onDismissRequest = { showDeleteConfirm = false },
+                title = { Text("Удалить сервер?") },
+                text = { Text("Из приложения будут удалены только данные подключения. Сервер и созданные на нём доступы останутся без изменений.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            scope.launch { serversStore.deleteServer(server.id) }
+                            showDeleteConfirm = false
+                            onBack()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    ) { Text("Удалить") }
+                },
+                dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("Отмена") } },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ServerOverviewScreen(
+    server: ManagedServer,
+    servers: List<ManagedServer>,
+    onOpenAccess: () -> Unit,
+    onOpenDeploy: () -> Unit,
+    onInstall: () -> Unit,
+    onUninstall: () -> Unit,
+    onBack: () -> Unit,
+    showActions: Boolean,
+    onShowActions: (Boolean) -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val deployments by DeploymentQueue.entries.collectAsStateWithLifecycle()
+    val activeDeployment by DeploymentQueue.activeId.collectAsStateWithLifecycle()
+    val deployment = deployments.firstOrNull { it.id == server.id }
+    val deployOutcome = deployment?.outcome
+    Column(
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Назад к серверам",
+                    tint = MaterialTheme.colorScheme.onSurface,
                 )
-                if (servers.isEmpty()) {
+            }
+            Column(
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    server.name.ifBlank { server.ip },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (server.name.isNotBlank() && server.name != server.ip) {
+                    Text(server.ip, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Box {
+                IconButton(onClick = { onShowActions(true) }) {
+                    Icon(
+                        Icons.Filled.MoreVert,
+                        contentDescription = "Действия с сервером",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                MrttMenu(
+                    expanded = showActions,
+                    onDismissRequest = { onShowActions(false) },
+                ) {
+                    DropdownMenuItem(text = { Text("Изменить доступ") }, onClick = {
+                        onShowActions(false)
+                        onOpenDeploy()
+                    })
+                    DropdownMenuItem(text = { Text("Установить / обновить") }, enabled = deployment == null || deployOutcome != null && deployOutcome != DeployOutcome.InProgress, onClick = {
+                        onShowActions(false)
+                        onInstall()
+                    })
+                    DropdownMenuItem(text = { Text("Удалить MRTT с сервера") }, onClick = {
+                        onShowActions(false)
+                        onUninstall()
+                    })
+                    DropdownMenuItem(
+                        text = { Text("Переименовать") },
+                        onClick = {
+                            onShowActions(false)
+                            onRename()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Убрать из списка", color = MaterialTheme.colorScheme.error) },
+                        onClick = {
+                            onShowActions(false)
+                            onDelete()
+                        },
+                    )
+                }
+            }
+        }
+        // Как в MRTT 1.0: статус установки, затем разделы сервера вкладками, без скрытых меню.
+            if (deployment != null && deployOutcome != DeployOutcome.Success) Box(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+                AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (deployOutcome == null) {
+                        Text("Ожидает установки", style = MaterialTheme.typography.bodyMedium)
+                    } else {
+                        val title = if (deployOutcome is DeployOutcome.Failed) "Установка не удалась" else "Установка MRTT"
+                        MultiDeployStatusRow(title, deployOutcome, showLiveProgress = activeDeployment == server.id)
+                    }
+                    if (deployOutcome is DeployOutcome.Failed || deployOutcome == DeployOutcome.Cancelled) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = onInstall, shape = CircleShape, modifier = Modifier.weight(1f)) { Text("Ещё раз") }
+                            OutlinedButton(onClick = onOpenDeploy, shape = CircleShape, modifier = Modifier.weight(1f)) { Text("Изменить доступ") }
+                        }
+                    } else {
+                        Text("Подробности во вкладке «Логи»", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if (deployment != null && (deployOutcome == null || deployOutcome == DeployOutcome.InProgress)) return@Column
+        var section by rememberSaveable(server.id) { mutableIntStateOf(0) }
+        ScrollableTabRow(
+            selectedTabIndex = section,
+            edgePadding = 20.dp,
+            containerColor = Color.Transparent,
+            divider = {},
+        ) {
+            SERVER_SECTIONS.forEachIndexed { index, title ->
+                Tab(selected = section == index, onClick = { section = index }, text = { Text(title) })
+            }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (section == 3) ServerCascadeSection(server, servers)
+            else if (section == 4) ServerRoutingSection(server)
+            else if (section == 5) ServerProxySection(server)
+            else key(section) { AccessListScreen(server = server, servers = servers, onBack = onBack, section = section) }
+        }
+    }
+}
+
+private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Каскад", "Маршрутизация", "Прокси")
+
+@Composable
+private fun ServerActionCard(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    description: String,
+    onClick: () -> Unit,
+) {
+    AppSectionCard(
+        modifier = Modifier.clickable(onClick = onClick),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(0.dp),
+        shape = RoundedCornerShape(24.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(10.dp).size(22.dp),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Icon(
+                Icons.AutoMirrored.Filled.ArrowForward,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ServerListScreen(
+    serversStore: ServersStore,
+    onOpenServer: (String) -> Unit,
+    onAddServer: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) { serversStore.migrateLegacyServerIfNeeded() }
+    val loadedServers by serversStore.servers.collectAsStateWithLifecycle<List<ManagedServer>?>(null)
+    val servers = loadedServers.orEmpty()
+
+    var multiSelectMode by rememberSaveable { mutableStateOf(false) }
+    var selectedForDeploy by rememberSaveable { mutableStateOf<Set<String>>(emptySet()) }
+    var showMultiDeployConfirm by remember { mutableStateOf(false) }
+
+    fun exitMultiSelect() {
+        multiSelectMode = false
+        selectedForDeploy = emptySet()
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (multiSelectMode) "Выберите серверы" else "Серверы",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        if (multiSelectMode) "Выбрано: ${selectedForDeploy.size}" else "VPS, на которые вы ставите MRTT. Установка и настройка подключения выполняются по SSH.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (multiSelectMode) {
+                    TextButton(onClick = ::exitMultiSelect) {
+                        Text("Отмена")
+                    }
+                }
+            }
+
+            if (servers.size > 1 && !multiSelectMode) {
+                OutlinedButton(
+                    onClick = { multiSelectMode = true },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+                    shape = CircleShape,
+                ) {
+                    Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(19.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Обновить несколько серверов", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            if (loadedServers != null && servers.isEmpty()) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Icon(Icons.Filled.Dns, contentDescription = null, modifier = Modifier.size(24.dp))
@@ -118,131 +512,132 @@ internal fun ServersTab() {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    AddServerButton(onAddServer)
                 }
-                servers.forEach { server ->
-                    AppSectionCard(modifier = Modifier.clickable { openedId = server.id }) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Icon(Icons.Filled.Dns, contentDescription = null, modifier = Modifier.size(24.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(server.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    "${server.host} · SSH ${server.sshPort} · UDP ${server.peerPort}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(
+                        start = 20.dp,
+                        end = 20.dp,
+                        top = 4.dp,
+                        bottom = 24.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(servers, key = { it.id }) { server ->
+                        if (multiSelectMode) {
+                            ServerCard(
+                                server = server,
+                                multiSelectMode = true,
+                                isChecked = selectedForDeploy.contains(server.id),
+                                onCheckedChange = { checked ->
+                                    selectedForDeploy = if (checked) selectedForDeploy + server.id else selectedForDeploy - server.id
+                                },
+                                onOpenServer = { onOpenServer(server.id) },
+                            )
+                        } else {
+                            ServerCard(
+                                server = server,
+                                multiSelectMode = false,
+                                isChecked = false,
+                                onCheckedChange = {},
+                                onOpenServer = { onOpenServer(server.id) },
+                            )
                         }
                     }
+                    if (!multiSelectMode) item(key = "add-server") { AddServerButton(onAddServer) }
                 }
-                Button(
-                    onClick = { editingId = NEW_SERVER },
-                    modifier = Modifier.fillMaxWidth().height(MrttSizes.ControlHeight),
-                    shape = MrttStyleShapes.control,
+            }
+
+            if (multiSelectMode && selectedForDeploy.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.background,
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = null)
-                    Text("Добавить сервер", modifier = Modifier.padding(start = 8.dp))
+                    Button(
+                        onClick = { showMultiDeployConfirm = true },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp).height(48.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(contentColor = MaterialTheme.colorScheme.onPrimary),
+                    ) {
+                        Text("Установить на выбранные (${selectedForDeploy.size})", fontWeight = FontWeight.SemiBold)
+                    }
                 }
-                Spacer24()
             }
         }
+
     }
 
-    editingId?.let { id ->
-        // Список серверов ещё грузится после возврата в приложение: окно появится вместе с ним.
-        val server = (if (id == NEW_SERVER) newServer else servers.firstOrNull { it.id == id }) ?: return@let
-        ServerEditDialog(
-            initial = server,
-            onDismiss = { editingId = null },
-            onSave = { updated ->
-                editingId = null
-                scope.launch {
-                    ServerApi.forget(updated.id)
-                    repository.save(updated)
-                }
-            },
-        )
-    }
-}
-
-@Composable
-internal fun DeployProgressCard(serverId: String) {
-    val jobs by DeployManager.jobs.collectAsStateWithLifecycle()
-    // Только ход установки: ошибка показывается один раз, на экране самого сервера.
-    val job = jobs[serverId] ?: return
-    AppSectionCard {
-        Text(job.step.ifBlank { "Установка..." }, style = MaterialTheme.typography.bodyMedium)
-        LinearProgressIndicator(progress = { job.progress }, modifier = Modifier.fillMaxWidth())
-        Text("Подробности во вкладке «Логи»", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun Spacer24() = androidx.compose.foundation.layout.Spacer(Modifier.height(24.dp))
-
-private fun startDeploy(context: Context, server: VpsServer) {
-    if (!server.hasSshAuth) {
-        context.showRaisedToast("Укажите SSH-пароль или ключ сервера")
-        return
-    }
-    runDeployJob(context, server, "Установка") { deploy ->
-        performDeploy(
-            context = context,
-            host = server.host,
-            user = server.sshUser,
-            pass = server.sshPassword,
-            port = server.sshPort,
-            mainPass = server.mainPassword,
-            peerPort = server.peerPort,
-            webPort = server.apiPort,
-            deploy = deploy,
-            privateKey = server.sshPrivateKey,
-            keyPassphrase = server.sshKeyPassphrase,
-            installInDocker = server.docker,
-        )
-    }
-}
-
-private fun startUninstall(context: Context, server: VpsServer) {
-    runDeployJob(context, server, "Удаление") { deploy ->
-        performUninstall(
-            context = context,
-            host = server.host,
-            user = server.sshUser,
-            pass = server.sshPassword,
-            port = server.sshPort,
-            peerPort = server.peerPort,
-            deploy = deploy,
-            privateKey = server.sshPrivateKey,
-            keyPassphrase = server.sshKeyPassphrase,
-        )
-    }
-}
-
-private fun runDeployJob(context: Context, server: VpsServer, label: String, block: suspend (DeployRun) -> Boolean) {
-    // Деплой идёт в IO-скоупе, а тосты можно показывать только с главного потока.
-    suspend fun toast(message: String) = withContext(Dispatchers.Main) { context.showRaisedToast(message) }
-    val token = DeployManager.startDeploy(server.id, server.title) ?: return
-    ServerApi.forget(server.id)
-    val deploy = DeployRun(server.id, server.host, token)
-    DeployManager.scope.launch {
-        try {
-            context.startForegroundService(Intent(context, TunnelService::class.java).apply { action = "DEPLOY_START" })
-            if (block(deploy)) {
-                toast("$label успешно завершено")
-            } else {
-                toast(DeployManager.lastResult(server.id).ifBlank { "$label: ошибка" })
+    if (showMultiDeployConfirm) {
+        val targets = servers.filter { selectedForDeploy.contains(it.id) }
+        MultiDeployConfirmDialog(
+            servers = targets,
+            onDismiss = { showMultiDeployConfirm = false },
+            onConfirm = {
+                showMultiDeployConfirm = false
+                if (DeploymentQueue.start(context, targets)) exitMultiSelect()
+                else android.widget.Toast.makeText(context, "Установка уже выполняется", android.widget.Toast.LENGTH_SHORT).show()
             }
-        } catch (e: CancellationException) {
-            deploy.stop("$label отменено")
-            throw e
-        } catch (e: Exception) {
-            val message = friendlyDeployError(e.message)
-            deploy.error(message)
-            deploy.stop(message)
-            toast(message)
-        } finally {
-            runCatching {
-                context.startService(Intent(context, TunnelService::class.java).apply { action = "DEPLOY_STOP" })
+        )
+    }
+
+
+}
+
+@Composable
+private fun AddServerButton(onClick: () -> Unit) {
+    val shape = RoundedCornerShape(percent = 50)
+    Surface(onClick = onClick, color = Color.Transparent, shape = shape, contentColor = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.fillMaxWidth().height(52.dp).mrttGlass(shape)) {
+        Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.Add, contentDescription = null)
+            Text("Добавить сервер", modifier = Modifier.padding(start = 8.dp))
+        }
+    }
+}
+@Composable
+private fun ServerCard(
+    server: ManagedServer,
+    multiSelectMode: Boolean,
+    isChecked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    onOpenServer: () -> Unit,
+) {
+    AppSectionCard(
+        modifier = Modifier.clickable {
+            if (multiSelectMode) onCheckedChange(!isChecked) else onOpenServer()
+        },
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 15.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        shadowElevation = 0.dp,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (multiSelectMode) {
+                Checkbox(checked = isChecked, onCheckedChange = onCheckedChange)
+                Spacer(modifier = Modifier.width(8.dp))
+            } else {
+                Icon(Icons.Filled.Dns, contentDescription = null, modifier = Modifier.size(24.dp))
+                Spacer(modifier = Modifier.width(12.dp))
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    server.name.ifBlank { server.ip },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "${server.ip} · SSH ${server.sshPort} · UDP ${server.dtlsPort}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

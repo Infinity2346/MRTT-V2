@@ -1,40 +1,57 @@
-# Machine-local Android SDK paths and signing secrets
-/local.properties
-*.keystore
-*.jks
-*.p12
-# Постоянный бета-ключ подписи: без него обновления конфликтуют с установленной версией.
-!/signing/mrtt-beta.p12
+# ===== Gradle =====
+.gradle/
+build/
+local.properties
 
-# Compiled code and generated manifests
-/.gradle/
-/.kotlin/
-/build/
-/app/build/
-/app/release/
-/app/src/main/jniLibs/
-/app/src/main/libclient.provenance.json
-/app/src/main/assets/mrtt-linux-*
-/app/src/main/assets/mrtt.server-provenance.json
-/rust-client/target/
-/rust-server/target/
-/rust-server/dist/
-/tools/MrttMaxToken/bin/
-/tools/MrttMaxToken/obj/
-
-# Tokens/credentials
-call.json
-max-profile/
-*.log
-.idea/
-*.iml
-apk/
+# ===== Android =====
 *.apk
 *.aab
-.local/
+*.ap_
+*.dex
+*.class
+app/build/
+app/release/
 
-# Сгенерированные артефакты анализа кода: 55 МБ, к сборке отношения не имеют
-/graphify-out/
+# ===== Native Libraries (compiled) =====
+*.so
+*.dll
+*.dylib
+jniLibs/
+app/src/main/jniLibs/
 
-# Готовые архивы для переноса в другой репозиторий
-/dist-for-author/
+# ===== Server binary =====
+app/src/main/assets/server
+app/src/main/assets/server-linux-*
+
+# ===== Keystore / Secrets =====
+*.keystore
+*.jks
+*.key
+*.pem
+
+# ===== IDE =====
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ===== Misc =====
+*.log
+*.tmp
+*.bak
+msg.txt
+*.bat
+mrtt-server
+mrtt-client
+.kotlin/
+.keys/
+.gradle-home/
+app/src/main/assets/cascade-linux-*
+app/src/main/assets/mdtt-server-linux-*
