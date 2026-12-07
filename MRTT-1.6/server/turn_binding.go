@@ -1,0 +1,245 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type bindingGrant struct {
+	Provider   string `json:"provider"`
+	Account    string `json:"account"`
+	Peer       string `json:"peer"`
+	ExpiresAt  int64  `json:"expires_at"`
+	PasswordID string `json:"password_id,omitempty"`
+}
+
+type bindingRegistry struct {
+	Sockets map[string]string       `json:"sockets"`
+	Grants  map[string]bindingGrant `json:"grants"`
+}
+
+type bindingLease struct {
+	Username  string   `json:"username"`
+	Password  string   `json:"password"`
+	URLs      []string `json:"urls"`
+	ExpiresAt int64    `json:"expires_at"`
+	Workers   int      `json:"workers,omitempty"` // the most raw sessions the config may open
+	DNSDomain string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
+}
+
+// mdttDomainFile holds the MDTT domain deploy.sh configured; a client that
+// still uses the previous one learns the new domain from its next lease.
+var mdttDomainFile = "/etc/mdtt/current"
+
+func currentMDTTDomain() string {
+	raw, err := os.ReadFile(mdttDomainFile)
+	if err != nil || len(raw) > 128 {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func readBindingRegistry(path string) (bindingRegistry, error) {
+	var registry bindingRegistry
+	file, err := os.Open(path)
+	if err != nil {
+		return registry, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return registry, errors.New("реестр привязок должен быть закрытым обычным файлом")
+	}
+	const maxRegistry = 2 << 20
+	raw, err := io.ReadAll(io.LimitReader(file, maxRegistry+1))
+	if err != nil || len(raw) > maxRegistry || json.Unmarshal(raw, &registry) != nil ||
+		registry.Grants == nil {
+		return registry, errors.New("неверный реестр привязок TURN")
+	}
+	for provider, socket := range registry.Sockets {
+		if (provider != "vk" && provider != "max") || !filepath.IsAbs(socket) {
+			return registry, errors.New("неверный адаптер привязки TURN")
+		}
+	}
+	return registry, nil
+}
+
+func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
+	requestSlots := make(chan struct{}, 16)
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		encoded, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		secret, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
+		if !ok || err != nil || len(secret) != 32 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		select {
+		case requestSlots <- struct{}{}:
+			defer func() { <-requestSlots }()
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var request struct {
+			Provider string `json:"provider"`
+			Peer     string `json:"peer"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		registry, err := readBindingRegistry(path)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		digest := sha256.Sum256(secret)
+		grant, exists := registry.Grants[hex.EncodeToString(digest[:])]
+		now := time.Now().Unix()
+		if !exists || grant.Provider != request.Provider || grant.Peer != request.Peer ||
+			grant.Account == "" || grant.Peer == "" || grant.ExpiresAt <= now || !grant.passwordActive() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		socket := registry.Sockets[grant.Provider]
+		var lease bindingLease
+		switch {
+		case socket != "":
+			lease, err = requestBindingLease(r.Context(), socket, grant)
+		case (grant.Provider == "max" || grant.Provider == "vk") && accountProvider != nil:
+			lease, err = accountProvider.lease(r.Context(), grant)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(err, errMAXLogin) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		if err != nil || !validBindingLease(lease, grant) {
+			if grant.Provider == "max" {
+				stage := "turn"
+				switch {
+				case errors.Is(err, errMAXSocket):
+					stage = "socket"
+				case errors.Is(err, errMAXInit):
+					stage = "init"
+				case errors.Is(err, errMAXSession):
+					stage = "login"
+				case errors.Is(err, errMAXCallToken):
+					stage = "call-token"
+				case errors.Is(err, errMAXAuthorize):
+					stage = "calls-login"
+				case errors.Is(err, errMAXStartCall):
+					stage = "call"
+				case errors.Is(err, errCallsGone):
+					stage = "call-missing"
+				}
+				w.Header().Set("MRTT-MAX-Stage", stage)
+			}
+			// Error text names the refused step only; tokens never enter these errors.
+			fmt.Fprintf(os.Stderr, "%s binding failed: %v\n", strings.ToUpper(grant.Provider), err)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		current, err := readBindingRegistry(path)
+		if err != nil || current.Grants[hex.EncodeToString(digest[:])] != grant ||
+			current.Sockets[grant.Provider] != socket || time.Now().Unix() >= grant.ExpiresAt || !grant.passwordActive() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		limits, _ := readWorkerLimits(workerLimitsFile)
+		lease.Workers = limits.limitFor(grant.PasswordID, grant.Provider, grant.Account)
+		rememberLeaseLimit(grant.PasswordID, lease.Workers)
+		lease.DNSDomain = currentMDTTDomain()
+		writeAdminJSON(w, http.StatusOK, lease)
+	}
+}
+
+func (grant bindingGrant) passwordActive() bool {
+	if grant.PasswordID == "" {
+		return true
+	} // Existing grants are still revoked through the registry.
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if db == nil {
+		return false
+	}
+	if db.MainPassword != "" && wrapKeyID(db.MainPassword) == grant.PasswordID {
+		return true
+	}
+	for password, entry := range db.Passwords {
+		if wrapKeyID(password) == grant.PasswordID {
+			return entry != nil && !entry.IsDeactivated && !isPasswordExpired(entry)
+		}
+	}
+	return false
+}
+
+func requestBindingLease(ctx context.Context, socket string, grant bindingGrant) (bindingLease, error) {
+	var lease bindingLease
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}
+	client := &http.Client{
+		Transport: transport, Timeout: 8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	body, _ := json.Marshal(map[string]string{"provider": grant.Provider, "account": grant.Account, "peer": grant.Peer})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://adapter/lease", bytes.NewReader(body))
+	if err != nil {
+		return lease, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return lease, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return lease, errors.New("адаптер не выдал TURN-доступ")
+	}
+	const maxLease = 16 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLease+1))
+	if err != nil || len(raw) > maxLease || json.Unmarshal(raw, &lease) != nil {
+		return lease, errors.New("адаптер выдал некорректный TURN-доступ")
+	}
+	return lease, nil
+}
+
+func validBindingLease(lease bindingLease, grant bindingGrant) bool {
+	now := time.Now().Unix()
+	if len(lease.Username) == 0 || len(lease.Username) > 512 || len(lease.Password) == 0 ||
+		len(lease.Password) > 512 || len(lease.URLs) == 0 || len(lease.URLs) > 8 ||
+		lease.ExpiresAt <= now+10 || lease.ExpiresAt > now+600 || lease.ExpiresAt > grant.ExpiresAt {
+		return false
+	}
+	for _, address := range lease.URLs {
+		if !strings.HasPrefix(address, "turn:") || len(address) > 512 {
+			return false
+		}
+	}
+	return true
+}

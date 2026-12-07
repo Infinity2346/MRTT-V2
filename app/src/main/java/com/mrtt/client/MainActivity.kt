@@ -504,11 +504,8 @@ fun MainScreen(
                                     Spacer(modifier = Modifier.fillMaxSize())
                                 }
                                 2 -> com.mrtt.client.ui.servers.ServersTab()
-                                // Нажатие на профиль ведёт на экран подключения, а стрелка рядом — в его транспорт.
-                                5 -> com.mrtt.client.ui.profiles.ProfilesTab(
-                                    onOpenConnection = { selectedTab = 0 },
-                                    onOpenTransport = { selectedTab = 1 },
-                                )
+                                // Выбранный профиль сразу открывается в «Транспорт» со своими настройками.
+                                5 -> com.mrtt.client.ui.profiles.ProfilesTab(onOpened = { selectedTab = 1 })
                                 3 -> LogsTab(settingsStore)
                                 6 -> com.mrtt.client.ui.tunnel.GameModeTab(settingsStore = settingsStore)
                                 7 -> com.mrtt.client.ui.tunnel.AdblockTab(settingsStore = settingsStore)

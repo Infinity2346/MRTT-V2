@@ -92,7 +92,7 @@ const val MRTT_LINK_SCHEME = "mrtt://"
 fun parseMrttLink(raw: String): MrttLink? {
     val trimmed = raw.trim()
     if (!trimmed.startsWith(MRTT_LINK_SCHEME, ignoreCase = true)) return null
-    val payload = trimmed.substring(MRTT_LINK_SCHEME.length).substringBefore('#').trim()
+    val payload = trimmed.substring(MRTT_LINK_SCHEME.length).trim()
     val decoded = decryptMrttPayload(payload) ?: return null
     // Внутри только параметры подключения: вложенные ссылки с любой схемой не принимаются.
     if (decoded.contains("://")) return null

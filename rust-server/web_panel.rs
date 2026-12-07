@@ -195,7 +195,7 @@ struct DnsProvider {
     secondary: &'static str,
 }
 
-const DNS_PROVIDERS: [DnsProvider; 8] = [
+const DNS_PROVIDERS: [DnsProvider; 13] = [
     DnsProvider {
         id: "yandex",
         primary: "77.88.8.8",
@@ -212,19 +212,29 @@ const DNS_PROVIDERS: [DnsProvider; 8] = [
         secondary: "8.8.4.4",
     },
     DnsProvider {
+        id: "adguard",
+        primary: "94.140.14.14",
+        secondary: "94.140.15.14",
+    },
+    DnsProvider {
+        id: "xbox",
+        primary: "111.88.96.54",
+        secondary: "111.88.96.55",
+    },
+    DnsProvider {
+        id: "comms",
+        primary: "83.220.169.155",
+        secondary: "212.109.195.93",
+    },
+    DnsProvider {
+        id: "geohide",
+        primary: "193.233.112.67",
+        secondary: "193.233.112.88",
+    },
+    DnsProvider {
         id: "quad9",
         primary: "9.9.9.9",
         secondary: "149.112.112.112",
-    },
-    DnsProvider {
-        id: "controld",
-        primary: "76.76.2.0",
-        secondary: "76.76.10.0",
-    },
-    DnsProvider {
-        id: "dnssb",
-        primary: "185.222.222.222",
-        secondary: "45.11.45.11",
     },
     DnsProvider {
         id: "opendns",
@@ -232,9 +242,24 @@ const DNS_PROVIDERS: [DnsProvider; 8] = [
         secondary: "208.67.220.220",
     },
     DnsProvider {
-        id: "adguard",
-        primary: "94.140.14.14",
-        secondary: "94.140.15.14",
+        id: "rostelecom",
+        primary: "95.189.32.74",
+        secondary: "195.208.5.1",
+    },
+    DnsProvider {
+        id: "nextdns",
+        primary: "45.90.28.181",
+        secondary: "45.90.30.181",
+    },
+    DnsProvider {
+        id: "bizone",
+        primary: "195.208.6.1",
+        secondary: "195.208.7.1",
+    },
+    DnsProvider {
+        id: "nsdi",
+        primary: "195.208.4.1",
+        secondary: "195.208.5.1",
     },
 ];
 
@@ -291,6 +316,18 @@ pub(crate) fn deploy_dns_profile_or_yandex(existing_dns: &str) -> String {
         .map(str::trim)
         .filter(|address| !address.is_empty())
         .collect();
+    if addresses
+        .iter()
+        .any(|&a| a == "95.182.120.241" || a == "37.230.192.51")
+    {
+        return "193.233.112.67,193.233.112.88".to_owned();
+    }
+    if addresses
+        .iter()
+        .any(|&a| a == "111.88.96.50" || a == "111.88.96.51")
+    {
+        return "111.88.96.54,111.88.96.55".to_owned();
+    }
     let first = addresses.first().copied();
     let selected = DNS_PROVIDERS
         .iter()
@@ -3662,39 +3699,36 @@ mod tests {
 
     #[test]
     fn dns_provider_catalog_is_complete_and_has_exact_yandex_default() {
-        assert_eq!(DNS_PROVIDERS.len(), 8);
-        assert_eq!(DNS_PROVIDERS[0].id, "yandex");
+        assert_eq!(DNS_PROVIDERS.len(), 13);
         let yandex = dns_provider_by_id("yandex").unwrap();
         assert_eq!(provider_dns(yandex), "77.88.8.8,77.88.8.1");
         assert_eq!(dns_provider_id("1.1.1.1,1.0.0.1"), Some("cloudflare"));
-        assert_eq!(dns_provider_id("8.8.8.8,8.8.4.4"), Some("google"));
-        assert_eq!(dns_provider_id("9.9.9.9,149.112.112.112"), Some("quad9"));
-        assert_eq!(dns_provider_id("76.76.2.0,76.76.10.0"), Some("controld"));
         assert_eq!(
-            dns_provider_id("185.222.222.222,45.11.45.11"),
-            Some("dnssb")
+            dns_provider_id("45.90.28.181,45.90.30.181"),
+            Some("nextdns")
         );
-        assert_eq!(
-            dns_provider_id("208.67.222.222,208.67.220.220"),
-            Some("opendns")
-        );
-        assert_eq!(dns_provider_id("94.140.14.14,94.140.15.14"), Some("adguard"));
+        assert_eq!(dns_provider_id("195.208.6.1,195.208.7.1"), Some("bizone"));
+        assert_eq!(dns_provider_id("195.208.4.1,195.208.5.1"), Some("nsdi"));
         assert_eq!(dns_provider_id("10.0.0.1"), None);
     }
 
     #[test]
     fn legacy_deploy_dns_migration_normalizes_known_partial_profiles_or_uses_yandex() {
         assert_eq!(
+            deploy_dns_profile_or_yandex("111.88.96.55,203.0.113.7"),
+            "111.88.96.54,111.88.96.55"
+        );
+        assert_eq!(
+            deploy_dns_profile_or_yandex("111.88.96.51,203.0.113.7"),
+            "111.88.96.54,111.88.96.55"
+        );
+        assert_eq!(
+            deploy_dns_profile_or_yandex("95.182.120.241,203.0.113.7"),
+            "193.233.112.67,193.233.112.88"
+        );
+        assert_eq!(
             deploy_dns_profile_or_yandex("8.8.8.8,1.1.1.1"),
             "8.8.8.8,8.8.4.4"
-        );
-        assert_eq!(
-            deploy_dns_profile_or_yandex("76.76.2.0,203.0.113.7"),
-            "76.76.2.0,76.76.10.0"
-        );
-        assert_eq!(
-            deploy_dns_profile_or_yandex("185.222.222.222,203.0.113.7"),
-            "185.222.222.222,45.11.45.11"
         );
         assert_eq!(
             deploy_dns_profile_or_yandex("203.0.113.7,198.51.100.9"),

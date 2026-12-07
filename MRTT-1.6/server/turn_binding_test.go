@@ -1,0 +1,92 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestTurnBindingPassesOnlyAssignedAccountAndRevokes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "registry.json")
+	socket := filepath.Join(dir, "adapter.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	accountCalls := make(chan map[string]string, 2)
+	adapter := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]string
+		if r.URL.Path != "/lease" || json.NewDecoder(r.Body).Decode(&request) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		accountCalls <- request
+		if request["provider"] == "max" {
+			// Extra fields from the adapter are never serialized back to the client.
+			w.Write([]byte(`{"session":"private-account-token","username":"relay","password":"temporary","urls":["turn:example.test:3478"],"expires_at":` +
+				strconv.FormatInt(now+120, 10) + `}`))
+			return
+		}
+		json.NewEncoder(w).Encode(bindingLease{Username: "relay", Password: "temporary", URLs: []string{"turn:example.test:3478"}, ExpiresAt: now + 120})
+	})}
+	go adapter.Serve(listener)
+	t.Cleanup(func() { adapter.Close(); listener.Close() })
+
+	secret := bytes.Repeat([]byte{7}, 32)
+	digest := sha256.Sum256(secret)
+	grantID := hex.EncodeToString(digest[:])
+	registry := bindingRegistry{
+		Sockets: map[string]string{"max": socket, "vk": socket},
+		Grants:  map[string]bindingGrant{grantID: {Provider: "max", Account: "assigned-account", Peer: "vpn.test:56000", ExpiresAt: now + 300}},
+	}
+	save := func() {
+		t.Helper()
+		body, err := json.Marshal(registry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	handler := turnBindingHandler(path, nil)
+	call := func(provider, peer string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"provider": provider, "peer": peer, "account": "other-account"})
+		req := httptest.NewRequest(http.MethodPost, "/api/turn-binding", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+base64.RawURLEncoding.EncodeToString(secret))
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	for _, invalid := range [][2]string{{"vk", "vpn.test:56000"}, {"max", "another.test:56000"}} {
+		if res := call(invalid[0], invalid[1]); res.Code != http.StatusForbidden {
+			t.Fatalf("mismatched provider or peer: %d", res.Code)
+		}
+	}
+	if res := call("max", "vpn.test:56000"); res.Code != http.StatusOK ||
+		strings.Contains(res.Body.String(), "private-account-token") {
+		t.Fatalf("unexpected lease response: %d", res.Code)
+	}
+	if request := <-accountCalls; request["account"] != "assigned-account" {
+		t.Fatalf("unexpected account: %s", request["account"])
+	}
+	delete(registry.Grants, grantID)
+	save()
+	if res := call("max", "vpn.test:56000"); res.Code != http.StatusForbidden {
+		t.Fatalf("revoked grant: %d", res.Code)
+	}
+}

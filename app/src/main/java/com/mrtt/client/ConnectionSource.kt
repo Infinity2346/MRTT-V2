@@ -1,6 +1,5 @@
 package com.mrtt.client
 
-import com.mrtt.client.profiles.decodeConnectionProfilesJson
 import com.mrtt.client.ui.utils.parseMrttLink
 import com.mrtt.client.ui.utils.peerAddress
 import kotlinx.coroutines.flow.first
@@ -19,15 +18,8 @@ data class ConnectionSource(
 
 
 suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
-    // Без активного профиля подключаться не к чему: старая или удалённая ссылка не считается.
-    val activeId = store.activeConnectionProfileId.first()
-    if (activeId.isBlank()) return null
-    val activeProfile = decodeConnectionProfilesJson(store.connectionProfilesJson.first())
-        .firstOrNull { it.id == activeId }
-    if (activeProfile == null) {
-        store.clearActiveConnectionProfile()
-        return null
-    }
+    // Без активного профиля подключаться не к чему: старая ссылка в настройках не считается.
+    if (store.activeConnectionProfileId.first().isBlank()) return null
     val transportMode = store.transportMode.first()
     val maxTransportSelected = transportMode == MrttConstants.Transport.MODE_MAX
     val jitsiSelected = transportMode == MrttConstants.Transport.MODE_JITSI
@@ -38,8 +30,9 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
         return (if (filtered.isNotEmpty()) filtered else rawList).joinToString(",")
     }
 
-    // Ссылка активного профиля — основной источник подключения.
-    val link = parseMrttLink(activeProfile.link) ?: if (store.mrttLinkMode.first()) {
+    // Ссылка профиля — основной путь; если её вдруг нет (или она битая), но адрес
+    // сервера и пароль заданы, подключаемся по ним, а не требуем ссылку заново.
+    val link = if (store.mrttLinkMode.first()) {
         parseMrttLink(store.mrttLink.first())
     } else {
         null

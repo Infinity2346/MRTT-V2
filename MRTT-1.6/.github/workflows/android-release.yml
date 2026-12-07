@@ -1,0 +1,108 @@
+name: Android release
+
+on:
+  push:
+    branches: [dev, stable]
+  workflow_dispatch:
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    name: Build signed release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: |
+            go.sum
+            go_client/go.sum
+
+      - name: Install Android SDK packages
+        shell: bash
+        # SDK уже стоит на раннере ubuntu-24.04 ($ANDROID_HOME); сторонний
+        # android-actions/setup-android@v3 падал после перевода actions на
+        # Node 24 — ставим нужные пакеты штатным sdkmanager.
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Prepare signing key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          umask 077
+          test -n "$KEYSTORE_BASE64"
+          test -n "$KEYSTORE_PASSWORD"
+          test -n "$KEY_ALIAS"
+          test -n "$KEY_PASSWORD"
+          keystore="$RUNNER_TEMP/mrtt-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          printf '%s\n' \
+            "KEYSTORE_FILE=$keystore" \
+            "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" \
+            "KEY_ALIAS=$KEY_ALIAS" \
+            "KEY_PASSWORD=$KEY_PASSWORD" > local.properties
+
+      - name: Build release APKs
+        run: ./gradlew :app:testDebugUnitTest :app:assembleRelease -PtargetAbis=arm64-v8a,armeabi-v7a,x86_64 --no-daemon
+
+      - name: Verify and name APKs
+        shell: bash
+        run: |
+          mkdir -p dist
+          version="$(sed -nE 's/^ *versionName = "([^"]+)"/\1/p' app/build.gradle.kts)"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          found=0
+          for apk in app/build/outputs/apk/release/*.apk; do
+            test -f "$apk" || continue
+            certs=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk")
+            grep -Fxq 'Signer #1 certificate SHA-256 digest: 1f447a2003bb809c20d7530c05766f5da68575799dd60d1f0fca25cea6ead26b' <<< "$certs"
+            badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
+            code=$(sed -nE 's/^ *versionCode = ([0-9]+)$/\1/p' app/build.gradle.kts)
+            grep -q "^package: name='app.mrtt' versionCode='$code' " <<< "$badging"
+            base="$(basename "$apk")"
+            arch="${base#app-}"
+            arch="${arch%-release.apk}"
+            cp "$apk" "dist/MRTT-${arch}.apk"
+            found=1
+          done
+          test "$found" = 1
+          cd dist
+          sha256sum ./*.apk > SHA256SUMS.txt
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: MRTT-${{ env.APP_VERSION }}-signed
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
