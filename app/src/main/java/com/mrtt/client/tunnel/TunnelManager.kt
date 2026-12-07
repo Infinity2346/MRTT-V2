@@ -571,7 +571,7 @@ object TunnelManager {
                         rawTunSockName = TunFdBridge.newSocketName()
                         cmd.add("-tun-fd-sock")
                         cmd.add(TunFdBridge.goSockPath(rawTunSockName))
-                        if (store.adblockEnabled.first()) {
+                        if (SettingsStore(appContext).adblockEnabled.first()) {
                             cmd.add("-adblock")
                             val adFile = com.mrtt.client.settings.RuleListUpdater.adblockFile(appContext)
                             if (adFile.exists() && adFile.length() > 0) {
