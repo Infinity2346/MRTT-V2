@@ -78,7 +78,17 @@ jobs:
           if-no-files-found: error
 
       - name: Build debug APK
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug -PtargetAbis=arm64-v8a --no-daemon
+        run: |
+          set +e
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug -PtargetAbis=arm64-v8a --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::GRADLE_EXIT=$status"
+            grep -E "^e: |error:|FAILED|What went wrong|Execution failed|NDK not found|Compiler not found|Unsupported|Exception|Caused by:" /tmp/gradle.log | head -60 | while IFS= read -r line; do echo "::error::ERR:$line"; done
+            echo "::error::---TAIL-120---"
+            tail -120 /tmp/gradle.log | while IFS= read -r line; do echo "::error::TAIL:$line"; done
+            exit "$status"
+          fi
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
