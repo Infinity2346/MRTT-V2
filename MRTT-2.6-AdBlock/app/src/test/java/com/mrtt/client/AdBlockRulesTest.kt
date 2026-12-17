@@ -38,7 +38,10 @@ class AdBlockRulesTest {
     fun routingPlanSplitsApps() {
         val modes = mapOf("vpn" to AppModes.TUNNEL, "ad" to AppModes.ADBLOCK, "d" to AppModes.DIRECT)
         val plan = AppRouting.buildTunnelPlan(setOf("ad", "d"), false, modes) { true }
-        assertEquals(setOf("ad", "d"), plan.disallowed)
+        // «Только AdBlock» входит в туннель (второй VPN запустить нельзя — фильтр
+        // работает внутри туннеля), обходит его только «Напрямую».
+        assertEquals(setOf("d"), plan.disallowed)
+        assertFalse("ad" in plan.disallowed)
         assertEquals(DnsPolicyKind.PER_APP, plan.dnsPolicy)
         assertEquals(setOf("vpn"), plan.dnsExempt)
         assertTrue(plan.allowed == null)
