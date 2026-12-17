@@ -1,0 +1,294 @@
+name: Build MRTT APK
+
+on:
+  push:
+    branches: [dev, main, stable, MRTT-V2, mrtt-v2, 'arena/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mrtt-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-mrtt-apk:
+    name: Build signed MRTT 2.6 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            MRTT-2.6-AdBlock/**/*.gradle*
+            MRTT-2.6-AdBlock/**/gradle-wrapper.properties
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: |
+            MRTT-2.6-AdBlock/go.sum
+            MRTT-2.6-AdBlock/go_client/go.sum
+            MRTT-2.6-AdBlock/mdtt/go.sum
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Test Go server, transport, MDTT and scripts
+        working-directory: MRTT-2.6-AdBlock
+        shell: bash
+        run: |
+          set -uo pipefail
+          run_check() {
+            local label="$1"
+            shift
+            echo "=== $label ==="
+            local log="/tmp/check-${label//[^a-zA-Z0-9_-]/_}.log"
+            if ! "$@" 2>&1 | tee "$log"; then
+              local summary
+              summary="$(grep -E 'FAIL|cannot |undefined|syntax error|unused|panic:|_test\.go:[0-9]+:|\.go:[0-9]+:' "$log" | head -n 40 | tr '\n' '|' | cut -c1-3500)"
+              if [ -z "$summary" ]; then
+                summary="$(tail -n 30 "$log" | tr '\n' '|' | cut -c1-3500)"
+              fi
+              echo "::error title=$label failed::$summary"
+              return 1
+            fi
+          }
+          failed=0
+          run_check "go-test-server" go test -v ./server || failed=1
+          run_check "go-test-client" bash -c 'cd go_client && go test -v -ldflags=-checklinkname=0 ./...' || failed=1
+          run_check "go-test-mdtt" bash -c 'cd mdtt && go test ./...' || failed=1
+          run_check "bash-deploy" bash -n app/src/main/assets/deploy.sh || failed=1
+          run_check "bash-cascade-exit" bash -n app/src/main/assets/cascade-exit.sh || failed=1
+          exit "$failed"
+
+      - name: Prepare signing key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          FALLBACK_KEYSTORE: signing/mrtt-beta.p12
+          FALLBACK_STORE_PASSWORD: mrtt-beta-key-change-me
+        run: |
+          set -euo pipefail
+          umask 077
+          keystore="$RUNNER_TEMP/mrtt-release.p12"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            SIGNING_SOURCE="repository secret keystore"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$keystore"
+          elif [ -f "$FALLBACK_KEYSTORE" ]; then
+            SIGNING_SOURCE="persistent repository keystore (signing/mrtt-beta.p12)"
+            cp "$FALLBACK_KEYSTORE" "$keystore"
+            KEYSTORE_PASSWORD="$FALLBACK_STORE_PASSWORD"
+            KEY_ALIAS="mrtt-beta"
+            KEY_PASSWORD="$FALLBACK_STORE_PASSWORD"
+          else
+            echo "::error::No signing keystore available"
+            exit 1
+          fi
+          cert_info="$(keytool -list -v -keystore "$keystore" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1)" || {
+            echo "::error::keytool failed to read signing keystore ($SIGNING_SOURCE)"
+            exit 1
+          }
+          cert_sha256="$(printf '%s\n' "$cert_info" | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1)"
+          echo "::notice title=Signing key::$SIGNING_SOURCE (SHA-256: $cert_sha256)"
+          {
+            echo "CLEAN_KEYSTORE=$keystore"
+            echo "CLEAN_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "CLEAN_KEY_ALIAS=$KEY_ALIAS"
+            echo "CLEAN_KEY_PASSWORD=$KEY_PASSWORD"
+            echo "SIGNING_SOURCE=$SIGNING_SOURCE"
+            echo "SIGNING_SHA256=$cert_sha256"
+          } >> "$GITHUB_ENV"
+          printf '%s\n' \
+            "sdk.dir=$ANDROID_HOME" \
+            "KEYSTORE_FILE=$keystore" \
+            "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" \
+            "KEY_ALIAS=$KEY_ALIAS" \
+            "KEY_PASSWORD=$KEY_PASSWORD" > MRTT-2.6-AdBlock/local.properties
+
+      - name: Run Android unit tests & assemble signed release APKs
+        working-directory: MRTT-2.6-AdBlock
+        shell: bash
+        run: |
+          chmod +x gradlew scripts/*.sh
+          set -o pipefail
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease -PtargetAbis=arm64-v8a,armeabi-v7a,x86_64 --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log
+
+      - name: Report Gradle errors on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f /tmp/gradle-build.log ]; then
+            ERRORS="$(grep -E '^e: |FAILED$|FAILURE:|> Compilation error|> Task :|Exception:|Error:' /tmp/gradle-build.log | head -n 50 | tr '\n' '|' | cut -c1-3500)"
+            TAIL="$(tail -n 60 /tmp/gradle-build.log | tr '\n' '|' | cut -c1-3500)"
+            [ -n "$ERRORS" ] && echo "::error title=Gradle errors::$ERRORS"
+            [ -n "$TAIL" ] && echo "::error title=Gradle tail::$TAIL"
+          fi
+          for xml in MRTT-2.6-AdBlock/app/build/test-results/testDebugUnitTest/TEST-*.xml; do
+            [ -f "$xml" ] || continue
+            if grep -qE 'failures="[1-9]|errors="[1-9]' "$xml"; then
+              MSG="$(tr '\n' ' ' < "$xml" | cut -c1-3500)"
+              echo "::error title=Unit test failed ($(basename "$xml"))::$MSG"
+            fi
+          done
+
+      - name: Verify signed release APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          version="$(sed -nE 's/^ *versionName = "([^"]+)".*/\1/p' MRTT-2.6-AdBlock/app/build.gradle.kts)"
+          code="$(sed -nE 's/^ *versionCode = ([0-9]+).*/\1/p' MRTT-2.6-AdBlock/app/build.gradle.kts)"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=$code" >> "$GITHUB_ENV"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          [ -d "$BUILD_TOOLS" ] || BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          AAPT2="$BUILD_TOOLS/aapt2"
+          echo "Found release outputs:"
+          find MRTT-2.6-AdBlock/app/build/outputs/apk -type f -ls || true
+          found=0
+          while IFS= read -r apk; do
+            [ -f "$apk" ] || continue
+            base="$(basename "$apk")"
+            arch="${base#app-}"
+            arch="${arch%-release-unsigned.apk}"
+            arch="${arch%-release.apk}"
+            out="dist/MRTT-${version}-${arch}.apk"
+            if [[ "$base" == *-unsigned.apk ]]; then
+              "$ZIPALIGN" -f -P 16 -p 4 "$apk" "$out.aligned"
+              "$APKSIGNER" sign \
+                --ks "$CLEAN_KEYSTORE" \
+                --ks-pass "pass:$CLEAN_KEYSTORE_PASSWORD" \
+                --ks-key-alias "$CLEAN_KEY_ALIAS" \
+                --key-pass "pass:$CLEAN_KEY_PASSWORD" \
+                --v1-signing-enabled true \
+                --v2-signing-enabled true \
+                --v3-signing-enabled true \
+                --out "$out" "$out.aligned"
+              rm -f "$out.aligned"
+            else
+              cp "$apk" "$out"
+            fi
+            certs="$("$APKSIGNER" verify --min-sdk-version 28 --verbose --print-certs "$out" 2>&1)" || {
+              echo "::error title=apksigner verify failed::$out: $(printf '%s' "$certs" | tr '\n' ' | ' | cut -c1-2000)"
+              exit 1
+            }
+            grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$certs" || {
+              echo "::error::Missing v2 signature on $out"
+              exit 1
+            }
+            grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs" || {
+              echo "::error::Missing v3 signature on $out"
+              exit 1
+            }
+            "$ZIPALIGN" -c -P 16 4 "$out" || {
+              echo "::warning::zipalign -c -P 16 4 failed on $out"
+            }
+            python3 - "$out" <<'PY'
+          import struct, sys
+          from zipfile import ZipFile
+          with ZipFile(sys.argv[1]) as apk:
+              for name in apk.namelist():
+                  if not name.startswith(("lib/arm64-v8a/", "lib/x86_64/")) or not name.endswith(".so"):
+                      continue
+                  elf = apk.read(name)
+                  if elf[:6] != b"\x7fELF\x02\x01":
+                      sys.exit(f"Unexpected ELF format: {name}")
+                  offset = struct.unpack_from("<Q", elf, 32)[0]
+                  size, count = struct.unpack_from("<HH", elf, 54)
+                  loads = [hdr for idx in range(count)
+                           if (hdr := struct.unpack_from("<IIQQQQQQ", elf, offset + idx * size))[0] == 1]
+                  if not loads or any(hdr[-1] < 16384 for hdr in loads):
+                      sys.exit(f"ELF LOAD segments require 16 KB alignment: {name}")
+          PY
+            badging="$("$AAPT2" dump badging "$out" | head -n 5)"
+            echo "$out -> $(printf '%s' "$badging" | head -n 1)"
+            printf '%s\n' "$badging" | grep -q "name='app.mrtt'" || {
+              echo "::error::Unexpected package in $out: $badging"
+              exit 1
+            }
+            found=1
+          done < <(find MRTT-2.6-AdBlock/app/build/outputs/apk/release -name "*.apk" | sort)
+          if [ "$found" != "1" ]; then
+            echo "::error::No release APKs found under MRTT-2.6-AdBlock/app/build/outputs/apk/release"
+            exit 1
+          fi
+          (cd dist && sha256sum ./*.apk > SHA256SUMS.txt && ls -lh)
+          echo "::notice title=Built APKs::$(ls -1 dist | tr '\n' ' ')"
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MRTT-${{ env.APP_VERSION }}-APKs
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/mrtt-v2' || startsWith(github.ref, 'refs/heads/arena/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: mrtt-${{ env.APP_VERSION }}-${{ github.run_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          ## MRTT ${APP_VERSION} (AdBlock) — сборка ${GITHUB_RUN_NUMBER}
+
+          Релиз собран из \`MRTT-2.6-AdBlock\` (\`app.mrtt\`, \`versionCode ${APP_VERSION_CODE}\`, ветка \`${GITHUB_REF_NAME}\`, коммит \`${GITHUB_SHA}\`).
+
+          ### Основные изменения
+          - **Режим белого списка (БС) по умолчанию** при первом запуске (с сохранением прежнего неявного чёрного списка у существующих пользователей) и обязательный выбор хотя бы одного приложения перед запуском VPN.
+          - **Скорость и стабильность туннеля:** приоритет прямого WRAP-SRTP в режиме \`auto\` с fallback на DTLS, увеличенные буферы и \`ReplayProtectionWindow: 4096\`, оптимизация чанков/очередей и пиннинга QUIC/UDP на клиенте и сервере, кэширование и оптимизация nonce/padding/статистики.
+          - **Исправлен встроенный AdBlock (\`go_client/adblock.go\`):** корректный обмен IPv4 src/dst и UDP sport/dport в ответах \`NXDOMAIN\`, \`RWMutex\`, проверка размера файла и троттлинг \`os.Stat\`, отмена ожидания UID при остановке, без повторного разбора пакета в \`perApp\`.
+          - **Исправлен бесконечный цикл CPU на сервере (\`server/connections.go\`, \`server/obfs.go\`):** \`directConn.Read\` больше не крутится бесконечно на \`io.EOF\` при закрытии \`pion/transport\` \`packetio.Buffer\`; \`wrapPacketConn.ReadFrom\` отбрасывает битые/повторные UDP-пакеты после выбора ключа, не роняя DTLS.
+          - **Firewall/NAT и sysctl (\`server/nat.go\`, \`deploy.sh\`):** вставка правил \`FORWARD\` через \`-I\`, исключение \`localProxyMark\` в \`setupRawNFT\`, обновление \`99-mrtt.conf\` (UDP-буферы, \`rp_filter=2\`, \`netdev_budget\`, \`nf_conntrack_max\` при необходимости, \`fq\` + \`bbr\`).
+          - **Локальный AdBlock и сеть (\`AdBlockVpnService.kt\`, \`RawTunVpnService.kt\`, \`turn_endpoint.go\`, \`session.go\`):** динамический выбор не-VPN upstream DNS с резервом при смене сети и защита \`pool.execute\`, fallback IPv4 DNS и фильтрация пустых маршрутов, буферы сокетов только для UDP (best-effort), STUN keepalive только для UDP с редким интервалом при выключенном экране.
+
+          ### Подпись APK
+          - Источник ключа: \`${SIGNING_SOURCE}\`
+          - SHA-256 сертификата: \`${SIGNING_SHA256}\`
+          *(Если ранее было установлено приложение с другой подписью, перед установкой его нужно удалить.)*
+
+          | Файл | Назначение |
+          |---|---|
+          | \`MRTT-${APP_VERSION}-universal.apk\` | Универсальный APK для любого устройства |
+          | \`MRTT-${APP_VERSION}-arm64-v8a.apk\` | Современные 64-битные Android-смартфоны |
+          | \`MRTT-${APP_VERSION}-armeabi-v7a.apk\` | 32-битные ARM-устройства |
+          | \`MRTT-${APP_VERSION}-x86_64.apk\` | Планшеты и эмуляторы x86_64 |
+          | \`SHA256SUMS.txt\` | Контрольные суммы SHA-256 |
+          EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "MRTT ${APP_VERSION} · сборка ${GITHUB_RUN_NUMBER}" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --latest
+          fi
+          echo "::notice title=Release published::https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"

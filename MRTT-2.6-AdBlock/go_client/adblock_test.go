@@ -1,0 +1,157 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func buildTestDNSQuery(domain string, txID uint16, srcIP, dstIP [4]byte, srcPort uint16, extra int) []byte {
+	var qname []byte
+	for _, label := range strings.Split(domain, ".") {
+		qname = append(qname, byte(len(label)))
+		qname = append(qname, label...)
+	}
+	qname = append(qname, 0)
+	dnsLen := 12 + len(qname) + 4 + extra
+	total := 20 + 8 + dnsLen
+	pkt := make([]byte, total)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(total))
+	pkt[8] = 48
+	pkt[9] = 17
+	copy(pkt[12:16], srcIP[:])
+	copy(pkt[16:20], dstIP[:])
+	binary.BigEndian.PutUint16(pkt[10:12], ipChecksum(pkt[:20]))
+	binary.BigEndian.PutUint16(pkt[20:22], srcPort)
+	binary.BigEndian.PutUint16(pkt[22:24], 53)
+	binary.BigEndian.PutUint16(pkt[24:26], uint16(8+dnsLen))
+	binary.BigEndian.PutUint16(pkt[28:30], txID)
+	pkt[30] = 0x01 // RD
+	pkt[33] = 1    // QDCOUNT = 1
+	if extra > 0 {
+		pkt[39] = 1 // ARCOUNT = 1 (simulated EDNS0)
+	}
+	copy(pkt[40:], qname)
+	qend := 40 + len(qname)
+	binary.BigEndian.PutUint16(pkt[qend:qend+2], 1)   // A
+	binary.BigEndian.PutUint16(pkt[qend+2:qend+4], 1) // IN
+	return pkt
+}
+
+func TestAdFilterReplyHeadersAndEDNSStrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.txt")
+	if err := os.WriteFile(path, []byte("+.ads.example\nexact.test\n@@ok.ads.example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := NewAdFilter(path, false)
+
+	src := [4]byte{10, 77, 0, 5}
+	dst := [4]byte{1, 1, 1, 1}
+	pkt := buildTestDNSQuery("Sub.Ads.Example", 0x1234, src, dst, 54321, 11)
+	if !IsDNS(pkt) {
+		t.Fatal("expected valid DNS query")
+	}
+	wantLen := len(pkt) - 11
+	n, ok := f.Reply(pkt)
+	if !ok {
+		t.Fatal("expected query to be blocked")
+	}
+	if n != wantLen {
+		t.Fatalf("reply len = %d, want %d", n, wantLen)
+	}
+	if !bytes.Equal(pkt[12:16], dst[:]) || !bytes.Equal(pkt[16:20], src[:]) {
+		t.Fatalf("IPv4 swap wrong: src=%v dst=%v", pkt[12:16], pkt[16:20])
+	}
+	if got := binary.BigEndian.Uint16(pkt[20:22]); got != 53 {
+		t.Fatalf("UDP sport = %d, want 53", got)
+	}
+	if got := binary.BigEndian.Uint16(pkt[22:24]); got != 54321 {
+		t.Fatalf("UDP dport = %d, want 54321", got)
+	}
+	if got := binary.BigEndian.Uint16(pkt[24:26]); got != uint16(wantLen-20) {
+		t.Fatalf("UDP len = %d, want %d", got, wantLen-20)
+	}
+	if got := binary.BigEndian.Uint16(pkt[26:28]); got != 0 {
+		t.Fatalf("UDP checksum = %#x, want 0", got)
+	}
+	if got := binary.BigEndian.Uint16(pkt[2:4]); got != uint16(wantLen) {
+		t.Fatalf("IPv4 total len = %d, want %d", got, wantLen)
+	}
+	if pkt[6] != 0x40 || pkt[7] != 0 || pkt[8] != 64 {
+		t.Fatalf("IPv4 flags/ttl = (%#x, %#x, %d), want (0x40, 0x0, 64)", pkt[6], pkt[7], pkt[8])
+	}
+	if sum := ipChecksum(pkt[:20]); sum != 0 {
+		t.Fatalf("invalid IPv4 checksum residual = %#x", sum)
+	}
+	if got := binary.BigEndian.Uint16(pkt[28:30]); got != 0x1234 {
+		t.Fatalf("txID = %#x, want 0x1234", got)
+	}
+	if pkt[30] != 0x81 || pkt[31] != 0x83 {
+		t.Fatalf("DNS flags = (%#x, %#x), want (0x81, 0x83)", pkt[30], pkt[31])
+	}
+	if !bytes.Equal(pkt[32:40], []byte{0, 1, 0, 0, 0, 0, 0, 0}) {
+		t.Fatalf("DNS counts = %v, want [0 1 0 0 0 0 0 0]", pkt[32:40])
+	}
+
+	for _, tc := range []struct {
+		domain  string
+		blocked bool
+	}{
+		{"ok.ads.example", false},
+		{"example.org", false},
+		{"exact.test", true},
+		{"sub.exact.test", false},
+	} {
+		q := buildTestDNSQuery(tc.domain, 0x4321, src, dst, 40000, 0)
+		if _, got := f.BlockedEnd(q); got != tc.blocked {
+			t.Errorf("BlockedEnd(%q) = %v, want %v", tc.domain, got, tc.blocked)
+		}
+	}
+}
+
+func TestAdFilterReloadsOnSizeChangeSameMtime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.txt")
+	ts := time.Unix(1700000000, 0)
+	if err := os.WriteFile(path, []byte("a.example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, ts, ts); err != nil {
+		t.Fatal(err)
+	}
+	f := NewAdFilter(path, false)
+	src, dst := [4]byte{10, 77, 0, 2}, [4]byte{1, 1, 1, 1}
+	if _, ok := f.BlockedEnd(buildTestDNSQuery("a.example", 1, src, dst, 50000, 0)); !ok {
+		t.Fatal("expected initial rule to match")
+	}
+	if _, ok := f.BlockedEnd(buildTestDNSQuery("new.example", 2, src, dst, 50001, 0)); ok {
+		t.Fatal("unexpected match before reload")
+	}
+	if err := os.WriteFile(path, []byte("a.example\nnew.example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, ts, ts); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.checkedAt = time.Time{}
+	f.mu.Unlock()
+	if _, ok := f.BlockedEnd(buildTestDNSQuery("new.example", 3, src, dst, 50002, 0)); !ok {
+		t.Fatal("expected reloaded rule to match when size changed with same mtime")
+	}
+}
+
+func TestOwnerWantsFilterStopsOnContextCancel(t *testing.T) {
+	f := NewAdFilter(filepath.Join(t.TempDir(), "rules.txt"), true)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	q := buildTestDNSQuery("ads.example", 9, [4]byte{10, 77, 0, 2}, [4]byte{1, 1, 1, 1}, 51000, 0)
+	if !f.ownerWantsFilter(ctx, q) {
+		t.Fatal("expected fail-closed true when context is canceled")
+	}
+}
