@@ -295,14 +295,62 @@ object VkAuthWebViewManager {
 
     const val EXTRA_MODE = "authMode"
     const val EXTRA_JOIN_HASH = "joinHash"
+    const val EXTRA_ISOLATED = "isolated"
+    const val EXTRA_TITLE = "title"
 
     val authMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingLoginResult = AtomicReference<CompletableDeferred<Result<Unit>>?>(null)
+    private val pendingIsolatedSession = AtomicReference<CompletableDeferred<Result<Pair<String, String>>>?>(null)
     private val pendingTurnResult = AtomicReference<CompletableDeferred<Result<VkTurnCreds>>?>(null)
     private val pendingTokenResult = AtomicReference<CompletableDeferred<Result<String>>?>(null)
     var activeActivity: VkAuthActivity? = null
     var pendingIntentToStart: Intent? = null
+
+    /**
+     * Изолированный вход в VK для привязки серверного аккаунта:
+     * использует отдельный временный WebView-профиль (если поддерживается),
+     * чтобы не затрагивать основную сессию VK пользователя в MRTT.
+     */
+    suspend fun loginIsolatedForSession(context: Context, title: String? = null): Result<Pair<String, String>> {
+        return authMutex.withLock {
+            val deferred = CompletableDeferred<Result<Pair<String, String>>>()
+            pendingIsolatedSession.getAndSet(deferred)?.cancel()
+
+            val intent = Intent(context, VkAuthActivity::class.java).apply {
+                putExtra(EXTRA_MODE, VkAuthScreenMode.LOGIN.name)
+                putExtra(EXTRA_ISOLATED, true)
+                if (!title.isNullOrBlank()) putExtra(EXTRA_TITLE, title)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                )
+            }
+            pendingIntentToStart = intent
+            showAuthNotification(context, VkAuthScreenMode.LOGIN, null)
+
+            if (MainActivity.isForeground) {
+                context.startActivity(intent)
+            }
+
+            try {
+                withTimeout(AUTH_TIMEOUT_MS) {
+                    deferred.await()
+                }
+            } finally {
+                pendingIsolatedSession.set(null)
+                pendingIntentToStart = null
+                clearAuthNotification(context)
+                try {
+                    activeActivity?.finish()
+                } catch (_: Exception) {
+                }
+                activeActivity = null
+            }
+        }
+    }
 
     /** Вход в аккаунт VK без присоединения к звонку (кнопка на главной). */
     suspend fun loginOnly(context: Context): Result<Unit> {
@@ -685,9 +733,15 @@ object VkAuthWebViewManager {
     }
 
     fun notifyLoginFailure(error: Exception) {
-        val deferred = pendingLoginResult.getAndSet(null) ?: return
+        val failure = Result.failure<Unit>(error)
+        pendingLoginResult.getAndSet(null)?.let { if (!it.isCompleted) it.complete(failure) }
+        pendingIsolatedSession.getAndSet(null)?.let { if (!it.isCompleted) it.complete(Result.failure(error)) }
+    }
+
+    internal fun notifyIsolatedSession(result: Result<Pair<String, String>>) {
+        val deferred = pendingIsolatedSession.getAndSet(null) ?: return
         if (!deferred.isCompleted) {
-            deferred.complete(Result.failure(error))
+            deferred.complete(result)
         }
     }
 
@@ -708,6 +762,7 @@ object VkAuthWebViewManager {
     fun notifyCancelled() {
         val cancelled = Exception("Cancelled")
         pendingLoginResult.getAndSet(null)?.complete(Result.failure(cancelled))
+        pendingIsolatedSession.getAndSet(null)?.complete(Result.failure(cancelled))
         pendingTurnResult.getAndSet(null)?.complete(Result.failure(cancelled))
         pendingTokenResult.getAndSet(null)?.complete(Result.failure(cancelled))
     }
@@ -805,8 +860,7 @@ object VkAuthWebViewManager {
         }.distinct().joinToString("; ")
     }
 
-    internal fun vkRemixSid(): String {
-        val cm = CookieManager.getInstance()
+    internal fun vkRemixSid(cm: CookieManager = CookieManager.getInstance()): String {
         val raw = listOf(
             cm.getCookie("https://vk.com"),
             cm.getCookie("https://vk.ru"),
@@ -860,7 +914,12 @@ object VkAuthWebViewManager {
         return WebSettings.getDefaultUserAgent(context)
     }
 
-    fun applyAuthWebSettings(webView: WebView, context: Context, loginAttempt: Int) {
+    fun applyAuthWebSettings(
+        webView: WebView,
+        context: Context,
+        loginAttempt: Int,
+        cookieManager: CookieManager = CookieManager.getInstance(),
+    ) {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -875,7 +934,8 @@ object VkAuthWebViewManager {
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             userAgentString = authUserAgent(context, loginAttempt)
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
     }
 
     internal const val LOGIN_ERROR_WATCHER_JS = """
@@ -973,8 +1033,12 @@ class VkAuthActivity : ComponentActivity() {
     private var loginRetryInProgress = false
     private var loginErrorHandledForAttempt = -1
     private var webViewRef: WebView? = null
+    private var isolatedLogin = false
+    private var isolatedProfileName: String? = null
+    private var activeCookieManager: CookieManager = CookieManager.getInstance()
     private val autoJoinScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var autoJoinJob: Job? = null
+    private var isolatedFetchJob: Job? = null
     private var autoJoinRunId = 0
 
     private fun joinUrlCandidates(): List<String> = VkAuthJoinScripts.joinUrlCandidates(joinHash)
@@ -1136,6 +1200,10 @@ class VkAuthActivity : ComponentActivity() {
             VkAuthScreenMode.TOKEN.name -> VkAuthScreenMode.TOKEN
             else -> VkAuthScreenMode.JOIN_CALL
         }
+        isolatedLogin = screenMode == VkAuthScreenMode.LOGIN &&
+            intent.getBooleanExtra(VkAuthWebViewManager.EXTRA_ISOLATED, false)
+        val customTitle = intent.getStringExtra(VkAuthWebViewManager.EXTRA_TITLE)?.takeIf(String::isNotBlank)
+
         val joinHashExtra = intent.getStringExtra(VkAuthWebViewManager.EXTRA_JOIN_HASH).orEmpty()
         joinHash = joinHashExtra
         if (screenMode == VkAuthScreenMode.JOIN_CALL && joinHash.length < 8) {
@@ -1171,7 +1239,7 @@ class VkAuthActivity : ComponentActivity() {
             }
         }
         val statusText = when (screenMode) {
-            VkAuthScreenMode.LOGIN -> "Войдите в аккаунт VK"
+            VkAuthScreenMode.LOGIN -> customTitle ?: "Войдите в аккаунт VK"
             VkAuthScreenMode.TOKEN -> "Получаем доступ VK API…"
             VkAuthScreenMode.JOIN_CALL -> when {
                 awaitingLoginBeforeJoin -> "Сначала войдите в аккаунт VK"
@@ -1179,10 +1247,12 @@ class VkAuthActivity : ComponentActivity() {
             }
         }
 
-        CookieManager.getInstance().setAcceptCookie(true)
+        if (!isolatedLogin) {
+            CookieManager.getInstance().setAcceptCookie(true)
+        }
         VkAuthWebViewManager.logAuth(
             "WebView: mode=$screenMode, url=$startUrl, " +
-                "vkCookie=${VkAuthWebViewManager.hasVkSessionCookie()}, awaitingLogin=$awaitingLoginBeforeJoin",
+                "vkCookie=${if (isolatedLogin) "isolated" else VkAuthWebViewManager.hasVkSessionCookie()}, awaitingLogin=$awaitingLoginBeforeJoin",
             verbose = true,
         )
 
@@ -1235,7 +1305,19 @@ class VkAuthActivity : ComponentActivity() {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
                                 factory = { ctx ->
-                                    createAuthWebView(ctx, dark, background.toArgb()).apply {
+                                    val webView = if (isolatedLogin) {
+                                        val session = createIsolatedAuthWebView(ctx, dark, background.toArgb(), "vk")
+                                        isolatedProfileName = session.profileName
+                                        activeCookieManager = session.cookieManager
+                                        if (session.profileName == null) {
+                                            VkWebViewCookies.clearVkDomainCookies()
+                                        }
+                                        session.webView
+                                    } else {
+                                        activeCookieManager = CookieManager.getInstance()
+                                        createAuthWebView(ctx, dark, background.toArgb())
+                                    }
+                                    webView.apply {
                                         webViewRef = this
                                         layoutParams = ViewGroup.LayoutParams(
                                             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1244,7 +1326,8 @@ class VkAuthActivity : ComponentActivity() {
                                         VkAuthWebViewManager.applyAuthWebSettings(
                                             this,
                                             ctx,
-                                            loginFlowAttempt
+                                            loginFlowAttempt,
+                                            activeCookieManager,
                                         )
 
                                         VkAuthBridge.attach(this) { view, type, message ->
@@ -1399,10 +1482,19 @@ class VkAuthActivity : ComponentActivity() {
             "Вход VK: ошибка «$reason», пробуем вариант ${loginFlowAttempt + 1}/3 → $nextUrl",
             verbose = true,
         )
-        VkAuthWebViewManager.clearVkAuthCookies()
+        if (isolatedLogin) {
+            if (isolatedProfileName != null) {
+                activeCookieManager.removeAllCookies(null)
+                activeCookieManager.flush()
+            } else {
+                VkWebViewCookies.clearVkDomainCookies()
+            }
+        } else {
+            VkAuthWebViewManager.clearVkAuthCookies()
+        }
         val wv = webViewRef
         if (wv != null) {
-            VkAuthWebViewManager.applyAuthWebSettings(wv, applicationContext, loginFlowAttempt)
+            VkAuthWebViewManager.applyAuthWebSettings(wv, applicationContext, loginFlowAttempt, activeCookieManager)
             wv.evaluateJavascript(
                 "window.__mrtt_login_err_watch=false;",
                 null
@@ -1464,13 +1556,40 @@ class VkAuthActivity : ComponentActivity() {
 
     private fun checkLoginAndClose(pageUrl: String?) {
         if (loginHandled || screenMode != VkAuthScreenMode.LOGIN) return
-        val sid = VkAuthWebViewManager.vkRemixSid()
+        val sid = VkAuthWebViewManager.vkRemixSid(activeCookieManager)
         if (sid.length < 8) return
 
         val url = pageUrl.orEmpty().lowercase()
         if (isOnVkLoginFlow(url)) return
 
         loginHandled = true
+        if (isolatedLogin) {
+            VkAuthWebViewManager.logAuth("Вход VK (серверный аккаунт) выполнен, получаем сессию…", verbose = true)
+            val cm = activeCookieManager
+            isolatedFetchJob?.cancel()
+            isolatedFetchJob = autoJoinScope.launch {
+                cm.flush()
+                var session = VkCallHashGenerator.webSession(applicationContext, cm)
+                if (session == null) {
+                    delay(1000)
+                    cm.flush()
+                    session = VkCallHashGenerator.webSession(applicationContext, cm)
+                }
+                if (session != null && isolatedProfileName == null) {
+                    // На WebView без MULTI_PROFILE не оставляем серверный аккаунт в основной сессии.
+                    VkWebViewCookies.clearVkDomainCookies()
+                }
+                if (session != null) {
+                    VkAuthWebViewManager.notifyIsolatedSession(Result.success(session))
+                } else {
+                    VkAuthWebViewManager.notifyIsolatedSession(
+                        Result.failure(IllegalStateException("VK не выдал доступ для новой сессии. Повторите вход."))
+                    )
+                }
+                finish()
+            }
+            return
+        }
         VkAuthWebViewManager.logAuth("Вход VK выполнен", verbose = true)
         VkAuthWebViewManager.notifyLoginSuccess()
         finish()
@@ -1478,7 +1597,23 @@ class VkAuthActivity : ComponentActivity() {
 
     override fun onDestroy() {
         autoJoinJob?.cancel()
-        webViewRef?.let(VkAuthBridge::detach)
+        isolatedFetchJob?.cancel()
+        if (isolatedLogin && !loginHandled && !isChangingConfigurations) {
+            VkAuthWebViewManager.notifyCancelled()
+        }
+        val wv = webViewRef
+        if (isolatedLogin && wv != null) {
+            VkAuthBridge.detach(wv)
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.stopLoading()
+            wv.destroy()
+            webViewRef = null
+        } else {
+            wv?.let(VkAuthBridge::detach)
+        }
+        val profileToDelete = isolatedProfileName
+        isolatedProfileName = null
+        destroyIsolatedAuthProfile(profileToDelete)
         super.onDestroy()
         if (VkAuthWebViewManager.activeActivity === this) {
             VkAuthWebViewManager.activeActivity = null

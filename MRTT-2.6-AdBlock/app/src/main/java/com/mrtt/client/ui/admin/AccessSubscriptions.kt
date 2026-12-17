@@ -169,6 +169,8 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
     val scope = rememberCoroutineScope()
     var subscriptions by remember(server.id) { mutableStateOf<List<AccessSubscription>?>(null) }
     var memberBindings by remember(server.id) { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
+    val allAccountLabels by ServerAccountLabels.flow().collectAsState()
+    val accountLabels = allAccountLabels[server.id].orEmpty()
     var previousSubscriptions by remember(server.id) { mutableStateOf<List<AccessSubscription>>(emptyList()) }
     var editing by remember(server.id) { mutableStateOf<AccessSubscription?>(null) }
     var details by remember(server.id) { mutableStateOf<AccessSubscription?>(null) }
@@ -205,6 +207,10 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
             catch (_: Exception) { emptyMap() }
         } else emptyMap()
         memberBindings = apiMap + sshMap
+        if (memberBindings.values.any { it.isNotEmpty() } || list.any { it.accounts.isNotEmpty() }) {
+            runCatching { loadServerAccountLabels(context, server) }
+                .onFailure { err -> if (err is CancellationException) throw err }
+        }
         return list
     }
 
@@ -262,7 +268,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
         val managed = subscriptions.orEmpty()
         items(managed + previousSubscriptions.filter { old -> managed.none { it.id == old.id } }, key = { it.id }) { subscription ->
             val boundAccounts = effectiveSubscriptionAccounts(subscription, memberBindings)
-            val boundSummary = formatBoundAccountsSummary(boundAccounts)
+            val boundSummary = formatBoundAccountsSummary(boundAccounts, accountLabels)
             AppSectionCard(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).clickable(enabled = !subscription.legacy) { details = subscription }) {
@@ -411,8 +417,9 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         effectiveSubscriptionAccounts(it, if (accountNodeId == server.id) memberBindings else emptyMap())
                     }.orEmpty()
                     if (selectedNodeAccounts.isEmpty() && liveNodeAccounts.isNotEmpty()) {
+                        val nodeLabels = allAccountLabels[accountNodeId].orEmpty()
                         Text(
-                            "Сейчас у конфигов подписки есть привязка (${formatBoundAccountsSummary(liveNodeAccounts)}). " +
+                            "Сейчас у конфигов подписки есть привязка (${formatBoundAccountsSummary(liveNodeAccounts, nodeLabels)}). " +
                                 "Сохранение без выбора аккаунта отвяжет её; чтобы оставить — выберите аккаунт выше.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -565,7 +572,12 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                                 catch (e: CancellationException) { throw e }
                                 catch (_: Exception) { emptyMap() }
                             } else emptyMap()
-                            Triple(node, defaults, apiBindings + sshBindings)
+                            val combined = apiBindings + sshBindings
+                            if (combined.values.any { it.isNotEmpty() } || fragment.accounts.isNotEmpty()) {
+                                runCatching { loadServerAccountLabels(context, node) }
+                                    .onFailure { err -> if (err is CancellationException) throw err }
+                            }
+                            Triple(node, defaults, combined)
                         }
                     }
                     queries.map { it.await() }
@@ -605,7 +617,13 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
             }
             merged
         }
-        val allBoundSummary = formatBoundAccountsSummary(allBoundAccounts)
+        val mergedNodeLabels = remember(fragments, allAccountLabels, server.id) {
+            buildMap<String, String> {
+                val nodeIds = fragments?.keys?.map { it.id } ?: listOf(server.id)
+                for (nid in nodeIds) putAll(allAccountLabels[nid].orEmpty())
+            }
+        }
+        val allBoundSummary = formatBoundAccountsSummary(allBoundAccounts, mergedNodeLabels)
         val qr by produceState<android.graphics.Bitmap?>(null, link) {
             value = withContext(Dispatchers.Default) { link?.let { generateQrCode(it, 720) } }
         }
@@ -642,8 +660,10 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                     }
                     fragments.orEmpty().forEach { (node, fragment) ->
                         if (fragment.members.isNotEmpty()) {
+                            val nodeLabels = allAccountLabels[node.id].orEmpty()
                             val perNode = formatBoundAccountsSummary(
                                 effectiveSubscriptionAccounts(fragment, nodeBindings[node.id].orEmpty()),
+                                nodeLabels,
                             )
                             Text(
                                 buildString {
@@ -658,6 +678,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                                 fragment.members.forEach { member ->
                                     val summary = formatBoundAccountsSummary(
                                         perMember[member.password].orEmpty().mapValues { setOf(it.value) },
+                                        nodeLabels,
                                     ).ifEmpty { "нет" }
                                     Text(
                                         "${member.label.ifBlank { "Конфиг" }}: $summary",

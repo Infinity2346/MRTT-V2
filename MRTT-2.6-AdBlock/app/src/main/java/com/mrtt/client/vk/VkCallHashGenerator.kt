@@ -207,9 +207,12 @@ object VkCallHashGenerator {
             ?.optString("id")?.takeIf { id -> id.all { it in '0'..'9' } && (id.toLongOrNull() ?: 0) > 0 }
 
     /** The token of VK's web version, as vk.com itself gets it: POST login.<domain>/?act=web_token with the session cookies. */
-    internal suspend fun webSession(context: Context): Pair<String, String>? = withContext(Dispatchers.IO) {
+    internal suspend fun webSession(
+        context: Context,
+        cookieManager: android.webkit.CookieManager = android.webkit.CookieManager.getInstance(),
+    ): Pair<String, String>? = withContext(Dispatchers.IO) {
         val ua = WebSettings.getDefaultUserAgent(context)
-        val cm = android.webkit.CookieManager.getInstance()
+        val cm = cookieManager
         val client = OkHttpClient.Builder()
             .followRedirects(false)
             .connectTimeout(8, TimeUnit.SECONDS)

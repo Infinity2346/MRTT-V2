@@ -74,8 +74,13 @@ internal fun BoundAccountDot(
 internal fun formatBoundProviders(providers: Collection<String>): String =
     providers.distinct().sortedBy { if (it == "vk") 0 else 1 }.joinToString(" · ") { it.uppercase() }
 
-internal fun formatBoundAccountsSummary(accountsByProvider: Map<String, Set<String>>): String =
+internal fun formatBoundAccountsSummary(
+    accountsByProvider: Map<String, Set<String>>,
+    labels: Map<String, String> = emptyMap(),
+): String =
     accountsByProvider.entries
         .filter { it.value.isNotEmpty() }
         .sortedBy { if (it.key == "vk") 0 else 1 }
-        .joinToString(" · ") { (provider, ids) -> "${provider.uppercase()}: ${ids.sorted().joinToString(", ")}" }
+        .joinToString(" · ") { (provider, ids) ->
+            "${provider.uppercase()}: ${ids.sorted().joinToString(", ") { id -> displayAccountName(id, labels) }}"
+        }

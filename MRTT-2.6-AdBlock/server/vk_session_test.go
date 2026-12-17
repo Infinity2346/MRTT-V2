@@ -88,3 +88,33 @@ func TestVKSessionAccountTakesItsOwnToken(t *testing.T) {
 		t.Fatalf("the session token is not reused: %v, %d", err, issued.Load())
 	}
 }
+
+func TestVKSessionTokenRefreshesWhenCookiesChange(t *testing.T) {
+	var calls atomic.Int32
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"type":"okay","data":{"access_token":"tok-%d-%s"}}`, calls.Add(1), r.Header.Get("Cookie"))
+	}))
+	defer fake.Close()
+
+	p := &accountBindingProvider{http: fake.Client()}
+	p.vkTokens.login = func(string) string { return fake.URL }
+
+	tok1, err := p.vkSessionToken(context.Background(), "vk-1", "remixsid=acc1", false)
+	if err != nil || !strings.Contains(tok1, "acc1") {
+		t.Fatalf("first token failed: %q, %v", tok1, err)
+	}
+	tok1Cached, err := p.vkSessionToken(context.Background(), "vk-1", "remixsid=acc1", false)
+	if err != nil || tok1Cached != tok1 || calls.Load() != 1 {
+		t.Fatalf("expected cached token, got %q (calls=%d, err=%v)", tok1Cached, calls.Load(), err)
+	}
+	// Replacing the same account ID with another VK session must bypass the old cached token.
+	tok2, err := p.vkSessionToken(context.Background(), "vk-1", "remixsid=acc2", false)
+	if err != nil || !strings.Contains(tok2, "acc2") || calls.Load() != 2 {
+		t.Fatalf("expected refreshed token for new cookies, got %q (calls=%d, err=%v)", tok2, calls.Load(), err)
+	}
+	// A distinct account ID has its own independent cache entry.
+	tokOther, err := p.vkSessionToken(context.Background(), "vk-2", "remixsid=acc1", false)
+	if err != nil || !strings.Contains(tokOther, "acc1") || calls.Load() != 3 {
+		t.Fatalf("expected independent cache for vk-2, got %q (calls=%d, err=%v)", tokOther, calls.Load(), err)
+	}
+}

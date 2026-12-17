@@ -53,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -113,6 +114,8 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     var bindings by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
     var bindingsLoaded by remember { mutableStateOf(false) }
     var bindingsError by remember { mutableStateOf<String?>(null) }
+    val allAccountLabels by ServerAccountLabels.flow().collectAsState()
+    val accountLabels = allAccountLabels[server.id].orEmpty()
     // Выходы каскада сервера и выход каждого конфига.
     var exitState by remember { mutableStateOf(ExitState()) }
     // Лимиты потоков серверной привязки: аккаунты и каждый конфиг.
@@ -176,6 +179,10 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                     }
                     exitState = runCatching { loadExits(context, server, list) }.getOrDefault(exitState)
                     workerLimits = runCatching { loadWorkerLimits(context, server, list) }.getOrDefault(workerLimits)
+                    if (bindings.values.any { it.isNotEmpty() } || ServerAccountLabels.forServer(server.id).isEmpty()) {
+                        runCatching { loadServerAccountLabels(context, server) }
+                            .onFailure { err -> if (err is kotlinx.coroutines.CancellationException) throw err }
+                    }
                 }
                 is AdminApiClient.Result.Failure -> {
                     errorMessage = result.message
@@ -195,6 +202,13 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
             if (section != 1) createSubscriptionOnEntry = false
             if (section == 0) refresh()
         }
+    }
+    var lastProviderAction by remember { mutableStateOf(providerAction) }
+    LaunchedEffect(providerAction) {
+        if (lastProviderAction == "accounts" && providerAction != "accounts") {
+            refresh()
+        }
+        lastProviderAction = providerAction
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -309,11 +323,31 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
 
                 if (providerAction == "accounts" || section == 2) {
                     var accountList by remember(server.id) { mutableStateOf<Result<Map<String, String>>?>(null) }
+                    val usageCounts = remember(bindings, passwords) {
+                        buildMap<String, Int> {
+                            for (entry in passwords) {
+                                val accs = bindings[entry.password] ?: entry.bindings.orEmpty()
+                                for (id in accs.values) put(id, (get(id) ?: 0) + 1)
+                            }
+                        }
+                    }
+                    val usageKnown = bindingsLoaded || passwords.all { it.bindings != null }
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ProviderAccountFields(server, emptyMap(), "vk", true, {}, {}, manage = true,
-                            onAccountList = { accountList = it })
-                        ApplyAccountsToAllCard(server, passwords, accountList) { refresh() }
+                        ProviderAccountFields(
+                            server = server,
+                            selected = emptyMap(),
+                            preferred = "vk",
+                            enabled = true,
+                            onSelected = {},
+                            onPreferred = {},
+                            manage = true,
+                            usageCounts = usageCounts,
+                            usageKnown = usageKnown,
+                            onChanged = { refresh() },
+                            onAccountList = { accountList = it },
+                        )
+                        ApplyAccountsToAllCard(server, passwords, accountList, accountLabels) { refresh() }
                     }
                 } else {
                 val subscriptionsShown = if (embedded) section == 1 else subscriptionsSelected
@@ -406,6 +440,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             AdminPasswordCard(
                                 entry = entry,
                                 accounts = bindings[entry.password] ?: entry.bindings.orEmpty(),
+                                accountLabels = accountLabels,
                                 bindingsLoaded = bindingsLoaded || entry.bindings != null,
                                 exit = exitLabel(exitState, entry.password, server.ip),
                                 isBusy = busyPassword == entry.password,
@@ -589,6 +624,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
             adminPassword = adminToken,
             access = serverAccessJson(server, workerLimits.defaults[entry.password], entryBound),
             accounts = entryAccounts,
+            accountLabels = accountLabels,
             bindingsLoaded = entryKnown,
             defaultProvider = workerLimits.defaults[entry.password].orEmpty(),
             onDismiss = { detailsEntry = null },
@@ -634,6 +670,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
 private fun AdminPasswordCard(
     entry: AdminApiClient.AdminPassword,
     accounts: Map<String, String>,
+    accountLabels: Map<String, String> = emptyMap(),
     bindingsLoaded: Boolean = true,
     exit: String,
     isBusy: Boolean,
@@ -693,8 +730,8 @@ private fun AdminPasswordCard(
         // Настройки конфига отдельными строками на всю ширину: ничего не обрезается.
         val emptyAccountLabel = if (bindingsLoaded) "нет" else "…"
         Row(Modifier.fillMaxWidth()) {
-            InfoStat(label = "Аккаунт VK", value = accounts["vk"] ?: emptyAccountLabel, modifier = Modifier.weight(1f))
-            InfoStat(label = "Аккаунт MAX", value = accounts["max"] ?: emptyAccountLabel, modifier = Modifier.weight(1f))
+            InfoStat(label = "Аккаунт VK", value = accounts["vk"]?.let { displayAccountName(it, accountLabels) } ?: emptyAccountLabel, modifier = Modifier.weight(1f))
+            InfoStat(label = "Аккаунт MAX", value = accounts["max"]?.let { displayAccountName(it, accountLabels) } ?: emptyAccountLabel, modifier = Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth()) {
             InfoStat(label = "Выход по умолчанию", value = exit, modifier = Modifier.weight(1f))
@@ -893,6 +930,7 @@ private fun PasswordDetailsSheet(
     adminPassword: String,
     access: String,
     accounts: Map<String, String> = emptyMap(),
+    accountLabels: Map<String, String> = emptyMap(),
     bindingsLoaded: Boolean = true,
     defaultProvider: String = "",
     onDismiss: () -> Unit,
@@ -950,8 +988,8 @@ private fun PasswordDetailsSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                InfoStat(label = "Аккаунт VK", value = accounts["vk"] ?: emptyAccount, modifier = Modifier.weight(1f))
-                InfoStat(label = "Аккаунт MAX", value = accounts["max"] ?: emptyAccount, modifier = Modifier.weight(1f))
+                InfoStat(label = "Аккаунт VK", value = accounts["vk"]?.let { displayAccountName(it, accountLabels) } ?: emptyAccount, modifier = Modifier.weight(1f))
+                InfoStat(label = "Аккаунт MAX", value = accounts["max"]?.let { displayAccountName(it, accountLabels) } ?: emptyAccount, modifier = Modifier.weight(1f))
             }
             if (accounts.isNotEmpty() && (defaultProvider == "vk" || defaultProvider == "max")) {
                 InfoStat(label = "Сервис по умолчанию", value = defaultProvider.uppercase())
@@ -1124,6 +1162,7 @@ private fun ApplyAccountsToAllCard(
     server: ManagedServer,
     configs: List<AdminApiClient.AdminPassword>,
     accountList: Result<Map<String, String>>?,
+    accountLabels: Map<String, String> = emptyMap(),
     onApplied: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1139,7 +1178,7 @@ private fun ApplyAccountsToAllCard(
     AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Для всех конфигов", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         val loadError = if (accountList?.isFailure == true) "Не удалось загрузить список аккаунтов VPS." else null
-        AccountSlotFields(available, loadError, accounts, provider, !busy && available != null, { accounts = it }, { provider = it })
+        AccountSlotFields(available, loadError, accounts, provider, !busy && available != null, { accounts = it }, { provider = it }, labels = accountLabels)
         Button(enabled = !busy && configs.isNotEmpty() && available != null && accounts.all { (provider, id) -> available[id] == provider },
             shape = CircleShape, modifier = Modifier.fillMaxWidth(), onClick = {
             busy = true

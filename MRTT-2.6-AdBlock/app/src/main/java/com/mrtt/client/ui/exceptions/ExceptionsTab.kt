@@ -1,7 +1,9 @@
 package com.mrtt.client.ui
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -32,6 +34,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.Search
@@ -56,7 +59,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.AdBlock
 import com.mrtt.client.AdBlockVpnService
@@ -72,7 +79,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -102,7 +111,106 @@ object AppCache {
 
     private val iconCache = LruCache<String, ImageBitmap>(256)
     private val missingIcons = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val sourceDirs = ConcurrentHashMap<String, String>()
     private val iconSemaphore = Semaphore(4)
+    private val refreshMutex = Mutex()
+
+    @Volatile
+    private var lastLocaleTag: String = ""
+
+    fun invalidatePackage(packageName: String) {
+        iconCache.remove(packageName)
+        missingIcons.remove(packageName)
+        sourceDirs.remove(packageName)
+    }
+
+    /**
+     * Быстро обновляет список установленных приложений без перезапуска MRTT:
+     * переиспользует [AppItem] неизменившихся пакетов (без лишних вызовов loadLabel),
+     * подхватывает новые/удалённые/обновлённые приложения и чистит кеш иконок для них.
+     */
+    suspend fun refresh(context: Context, includeSystem: Boolean, force: Boolean = false): List<AppItem> =
+        withContext(Dispatchers.IO) {
+            refreshMutex.withLock {
+                val appContext = context.applicationContext
+                val pm = appContext.packageManager
+                val selfPkg = appContext.packageName
+                val loadSystem = includeSystem || cachedList != null
+                val launchable = pm.queryIntentActivities(
+                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+                ).mapTo(hashSetOf()) { it.activityInfo.packageName }
+                val installed = pm.getInstalledApplications(0)
+                val locale = Locale.getDefault()
+                val localeTag = locale.toLanguageTag()
+                val localeChanged = lastLocaleTag.isNotEmpty() && lastLocaleTag != localeTag
+
+                val existingByPkg = HashMap<String, AppItem>(installed.size)
+                cachedList?.forEach { existingByPkg[it.packageName] = it }
+                cachedUserList?.forEach { existingByPkg[it.packageName] = it }
+                val previous = if (loadSystem) cachedList else cachedUserList
+
+                val seenInstalled = HashSet<String>(installed.size)
+                val list = ArrayList<AppItem>(if (loadSystem) installed.size else launchable.size + 16)
+                var anyChanged = force || localeChanged || previous == null
+
+                for (app in installed) {
+                    val pkg = app.packageName
+                    if (pkg == selfPkg) continue
+                    seenInstalled.add(pkg)
+                    val isSystem = pkg !in launchable &&
+                        (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                    if (!loadSystem && isSystem) continue
+                    val dir = app.sourceDir.orEmpty()
+                    val reused = existingByPkg[pkg]
+                    val unchanged = !force && !localeChanged &&
+                        reused != null &&
+                        reused.isSystem == isSystem &&
+                        sourceDirs[pkg] == dir
+                    if (unchanged && reused != null) {
+                        list.add(reused)
+                    } else {
+                        val label = app.loadLabel(pm).toString()
+                        sourceDirs[pkg] = dir
+                        missingIcons.remove(pkg)
+                        if (reused != null || force) {
+                            iconCache.remove(pkg)
+                        }
+                        list.add(
+                            AppItem(
+                                name = label,
+                                packageName = pkg,
+                                isSystem = isSystem,
+                                nameLower = label.lowercase(locale),
+                            )
+                        )
+                        anyChanged = true
+                    }
+                }
+
+                list.sortWith(compareBy<AppItem> { it.nameLower }.thenBy { it.packageName })
+
+                val removedKeys = sourceDirs.keys.filter { it !in seenInstalled }
+                for (removed in removedKeys) {
+                    invalidatePackage(removed)
+                    anyChanged = true
+                }
+
+                lastLocaleTag = localeTag
+                if (!anyChanged && previous != null && previous.size == list.size &&
+                    previous.indices.all { previous[it] === list[it] }
+                ) {
+                    return@withLock previous
+                }
+
+                if (loadSystem) {
+                    cachedList = list
+                    cachedUserList = list.filter { !it.isSystem }
+                } else {
+                    cachedUserList = list
+                }
+                list
+            }
+        }
 
     fun cachedIcon(packageName: String): ImageBitmap? = iconCache.get(packageName)
 
@@ -175,9 +283,14 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
     var appsList by remember { mutableStateOf<List<AppItem>>(initialApps ?: emptyList()) }
     var isLoading by remember { mutableStateOf(initialApps == null) }
     var isLoadingSystem by remember { mutableStateOf(false) }
+    var isRefreshingApps by remember { mutableStateOf(false) }
+    var appsRefreshNonce by remember { mutableIntStateOf(0) }
+    var appsForceRefreshNonce by remember { mutableIntStateOf(0) }
+    var handledForceRefreshNonce by remember { mutableIntStateOf(0) }
     var isMigrationReady by remember { mutableStateOf(AppCache.migrationDone) }
     var searchQuery by remember { mutableStateOf("") }
     var showSystemApps by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val isWhitelist by settingsStore.isWhitelist.collectAsStateWithLifecycle(initialValue = true)
     val routeWhitelist by settingsStore.routeWhitelist.collectAsStateWithLifecycle(initialValue = false)
@@ -330,99 +443,77 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
     }
 
     LaunchedEffect(Unit) {
-        coroutineScope {
-            val migrationJob = async(Dispatchers.IO) {
-                if (!AppCache.migrationDone) {
-                    settingsStore.migrateLegacyWhitelistMode()
-                    AppCache.migrationDone = true
-                }
+        if (!AppCache.migrationDone) {
+            withContext(Dispatchers.IO) {
+                settingsStore.migrateLegacyWhitelistMode()
             }
-            if (AppCache.cachedList == null && AppCache.cachedUserList == null) {
-                isLoading = true
-                val userApps = withContext(Dispatchers.IO) {
-                    val pm = context.packageManager
-                    val selfPkg = context.packageName
-                    val launchable = pm.queryIntentActivities(
-                        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
-                    ).mapTo(hashSetOf()) { it.activityInfo.packageName }
-                    val locale = Locale.getDefault()
-                    val list = ArrayList<AppItem>(launchable.size + 16)
-                    // Без GET_META_DATA и без декодирования иконок: иконки подгружаются лениво
-                    // в AppRow только для видимых строк, системные — только при включении тумблера.
-                    pm.getInstalledApplications(0).forEach { app ->
-                        if (app.packageName != selfPkg) {
-                            val isSystem = app.packageName !in launchable &&
-                                (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
-                            if (!isSystem) {
-                                val label = app.loadLabel(pm).toString()
-                                list.add(
-                                    AppItem(
-                                        name = label,
-                                        packageName = app.packageName,
-                                        isSystem = false,
-                                        nameLower = label.lowercase(locale),
-                                    )
-                                )
-                            }
-                        }
-                    }
-                    list.sortWith(compareBy<AppItem> { it.nameLower }.thenBy { it.packageName })
-                    list
+            AppCache.migrationDone = true
+        }
+        isMigrationReady = true
+    }
+
+    DisposableEffect(context) {
+        val appContext = context.applicationContext
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val pkg = intent?.data?.schemeSpecificPart
+                if (!pkg.isNullOrEmpty() && pkg != appContext.packageName) {
+                    AppCache.invalidatePackage(pkg)
                 }
-                AppCache.cachedUserList = userApps
-                appsList = AppCache.cachedList ?: userApps
-                isLoading = false
+                appsRefreshNonce++
             }
-            migrationJob.await()
-            isMigrationReady = true
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        onDispose {
+            runCatching { appContext.unregisterReceiver(receiver) }
         }
     }
 
-    LaunchedEffect(showSystemApps, isLoading) {
-        if (!showSystemApps || isLoading) return@LaunchedEffect
-        AppCache.cachedList?.let { cachedAll ->
-            if (appsList !== cachedAll) appsList = cachedAll
-            return@LaunchedEffect
-        }
-        isLoadingSystem = true
-        try {
-            val existingByPkg = (AppCache.cachedUserList ?: appsList).associateBy { it.packageName }
-            val allApps = withContext(Dispatchers.IO) {
-                val pm = context.packageManager
-                val selfPkg = context.packageName
-                val launchable = pm.queryIntentActivities(
-                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
-                ).mapTo(hashSetOf()) { it.activityInfo.packageName }
-                val installed = pm.getInstalledApplications(0)
-                val locale = Locale.getDefault()
-                val list = ArrayList<AppItem>(installed.size)
-                installed.forEach { app ->
-                    if (app.packageName != selfPkg) {
-                        val isSystem = app.packageName !in launchable &&
-                            (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
-                        val reused = existingByPkg[app.packageName]
-                        if (reused != null && reused.isSystem == isSystem) {
-                            list.add(reused)
-                        } else {
-                            val label = app.loadLabel(pm).toString()
-                            list.add(
-                                AppItem(
-                                    name = label,
-                                    packageName = app.packageName,
-                                    isSystem = isSystem,
-                                    nameLower = label.lowercase(locale),
-                                )
-                            )
-                        }
-                    }
-                }
-                list.sortWith(compareBy<AppItem> { it.nameLower }.thenBy { it.packageName })
-                list
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                (AppCache.cachedUserList != null || AppCache.cachedList != null)
+            ) {
+                appsRefreshNonce++
             }
-            AppCache.cachedList = allApps
-            appsList = allApps
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(pane) {
+        if (pane == ExceptionsPane.Apps &&
+            (AppCache.cachedUserList != null || AppCache.cachedList != null)
+        ) {
+            appsRefreshNonce++
+        }
+    }
+
+    LaunchedEffect(showSystemApps, appsRefreshNonce, appsForceRefreshNonce) {
+        val force = appsForceRefreshNonce > handledForceRefreshNonce
+        if (force) handledForceRefreshNonce = appsForceRefreshNonce
+        val cold = AppCache.cachedList == null && AppCache.cachedUserList == null
+        val loadingSystemFirstTime = showSystemApps && AppCache.cachedList == null && !cold
+        if (cold) {
+            isLoading = true
+        } else if (loadingSystemFirstTime) {
+            isLoadingSystem = true
+        } else if (force) {
+            isRefreshingApps = true
+        }
+        try {
+            val loaded = AppCache.refresh(context, includeSystem = showSystemApps, force = force)
+            if (appsList !== loaded) appsList = loaded
         } finally {
+            isLoading = false
             isLoadingSystem = false
+            isRefreshingApps = false
         }
     }
 
@@ -496,6 +587,18 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                 color = colors.onSurface,
                 modifier = Modifier.weight(1f)
             )
+            if (pane == ExceptionsPane.Apps) {
+                IconButton(
+                    onClick = { appsForceRefreshNonce++ },
+                    enabled = !isLoading && !isLoadingSystem && !isRefreshingApps
+                ) {
+                    Icon(
+                        Icons.Filled.Refresh,
+                        contentDescription = "Обновить список приложений",
+                        tint = colors.onSurfaceVariant
+                    )
+                }
+            }
             IconButton(
                 onClick = { showExportDialog = true },
                 enabled = !shareBusy && !bypassBusy
@@ -518,7 +621,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
             }
         }
 
-        if (bypassBusy || shareBusy) {
+        if (bypassBusy || shareBusy || isRefreshingApps) {
             LinearProgressIndicator(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -753,7 +856,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                             }
                         }
                         Text(
-                            "Долгое нажатие на приложение — выбор режима",
+                            "Долгое нажатие на приложение — режим и DNS",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)

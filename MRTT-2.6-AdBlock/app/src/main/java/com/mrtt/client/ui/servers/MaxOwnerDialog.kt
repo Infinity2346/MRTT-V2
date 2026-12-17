@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -45,7 +46,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.mrtt.client.ManagedServer
 import com.mrtt.client.PersonalMax
+import com.mrtt.client.VkWebViewCookies
 import com.mrtt.client.createAuthWebView
+import com.mrtt.client.createIsolatedAuthWebView
+import com.mrtt.client.destroyIsolatedAuthProfile
+import com.mrtt.client.supportsIsolatedAuthWebView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -59,23 +64,37 @@ private val groupIdPattern = Regex("-?[0-9]{1,63}")
 private val accountIdPattern = Regex("[A-Za-z0-9_-]{1,64}")
 
 @Composable
-internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? = null,
-    onSaved: suspend (String) -> Unit = {}, onClose: () -> Unit) {
+internal fun MaxOwnerDialog(
+    server: ManagedServer? = null,
+    existingId: String? = null,
+    existingAccounts: Map<String, String> = emptyMap(),
+    existingLabels: Map<String, String> = emptyMap(),
+    onSaved: suspend (String) -> Unit = {},
+    onClose: () -> Unit,
+) {
     val context = LocalContext.current
     val background = MaterialTheme.colorScheme.background.toArgb()
     val pageScheme = if (MaterialTheme.colorScheme.background.luminance() < .5f) "dark" else "light"
-    var account by remember { mutableStateOf(existingId ?: "max-owner") }
+    val isolatedSupported = remember { supportsIsolatedAuthWebView() }
+    var label by remember(existingId) {
+        mutableStateOf(
+            if (existingId != null) displayAccountName(existingId, existingLabels)
+            else suggestNextAccountLabel("max", existingAccounts, existingLabels)
+        )
+    }
+    var account by remember(existingId) { mutableStateOf(existingId ?: "max-owner") }
     var opened by remember { mutableStateOf(server == null) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var view by remember { mutableStateOf<WebView?>(null) }
     val owner = LocalLifecycleOwner.current
-    var status by remember { mutableStateOf("Ожидание входа. Войдите в свой аккаунт MAX.") }
+    var status by remember { mutableStateOf("Ожидание входа. Войдите в аккаунт MAX.") }
     var failure by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var saved by remember { mutableStateOf(false) }
     var pageReady by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
+    var sessionNonce by remember { mutableIntStateOf(0) }
     val currentOnSaved by rememberUpdatedState(onSaved)
     DisposableEffect(view, owner) {
         val browser = view
@@ -123,9 +142,18 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                             val body = JSONObject().put("transport", "web").put("group_id", group)
                                 .put("token", token).put("device_id", device).put("user_agent", agent).toString().toByteArray()
                             try {
+                                val labelToSave = sanitizeAccountLabel(label)
                                 withContext(Dispatchers.IO) {
-                                    if (server == null) PersonalMax(context).bind(JSONObject(body.toString(Charsets.UTF_8)))
-                                    else ManagedServerSSH.connect(context, server).use { it.runRoot(providerImportCommand(account), body) }
+                                    if (server == null) {
+                                        PersonalMax(context).bind(JSONObject(body.toString(Charsets.UTF_8)))
+                                    } else {
+                                        ManagedServerSSH.connect(context, server).use { ssh ->
+                                            ssh.runRoot(providerImportCommand(account), body)
+                                            if (existingId == null) {
+                                                runCatching { writeAccountLabelsWithSsh(ssh, server.id, account, labelToSave) }
+                                            }
+                                        }
+                                    }
                                 }
                                 currentOnSaved(account)
                                 saved = true
@@ -150,17 +178,52 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
         Dialog(onDismissRequest = { if (!busy) onClose() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background, contentColor = MaterialTheme.colorScheme.onBackground) {
                 Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+                    val headerSuffix = if (server == null) "" else {
+                        val shown = if (existingId != null) displayAccountName(existingId, existingLabels) else sanitizeAccountLabel(label)
+                        if (shown.isNotEmpty()) " · $shown" else ""
+                    }
                     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Привязка MAX", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${if (existingId == null) "Привязка MAX" else "Обновить MAX"}$headerSuffix",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (server != null && !saved) {
+                            TextButton(
+                                enabled = !busy,
+                                onClick = {
+                                    pageReady = false
+                                    loadError = null
+                                    failure = false
+                                    status = "Ожидание входа. Войдите в другой аккаунт MAX."
+                                    sessionNonce++
+                                    retry++
+                                },
+                            ) { Text("Сменить") }
+                        }
                         IconButton(onClick = onClose, enabled = !busy) { Icon(Icons.Filled.Close, "Закрыть") }
                     }
                     Text(if (saved) status else loadError ?: if (pageReady) status else "Загружаем MAX…",
                         Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
                         color = if (!saved && (failure || loadError != null)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                        key(sessionNonce) {
                         AndroidView(factory = { ctx ->
-                            val browser = createAuthWebView(ctx, pageScheme == "dark", background).apply {
+                            val session = if (server != null) {
+                                createIsolatedAuthWebView(ctx, pageScheme == "dark", background, "max").also {
+                                    if (it.profileName == null) VkWebViewCookies.clearMaxWebSession()
+                                }
+                            } else {
+                                com.mrtt.client.AuthWebViewSession(
+                                    createAuthWebView(ctx, pageScheme == "dark", background),
+                                    CookieManager.getInstance(),
+                                    null,
+                                )
+                            }
+                            val browser = session.webView.apply {
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
                                 settings.javaScriptCanOpenWindowsAutomatically = false
@@ -170,7 +233,7 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                                 settings.allowFileAccess = false
                                 settings.allowContentAccess = false
                                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                val cookies = CookieManager.getInstance()
+                                val cookies = session.cookieManager
                                 cookies.setAcceptCookie(true)
                                 cookies.setAcceptThirdPartyCookies(this, false)
                                 webViewClient = object : WebViewClient() {
@@ -204,6 +267,7 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                                 }
                             }
                             FrameLayout(ctx).apply {
+                                tag = session.profileName
                                 descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
                                 addView(browser, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
                                 view = browser
@@ -216,11 +280,14 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                             }
                         }, modifier = Modifier.fillMaxSize(), onReset = null, onRelease = { container ->
                             val browser = container.getChildAt(0) as WebView
-                            view = null
+                            val releasedProfile = container.tag as? String
+                            if (view === browser) view = null
                             browser.stopLoading()
                             container.removeView(browser)
                             browser.destroy()
+                            destroyIsolatedAuthProfile(releasedProfile)
                         })
+                        }
                         if (!saved && ((!pageReady && loadError == null && !failure) || busy)) CircularProgressIndicator()
                     }
                     if (saved) {
@@ -242,22 +309,63 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
         }
         return
     }
+    val cleanLabel = sanitizeAccountLabel(label)
+    val isDuplicate = existingId == null && hasDuplicateAccountLabel("max", cleanLabel, existingAccounts, existingLabels)
+    val previewId = existingId ?: if (cleanLabel.isNotEmpty() && !isDuplicate) {
+        deriveServerAccountId("max", cleanLabel, existingAccounts.keys)
+    } else ""
     MrttDialog(
         onDismissRequest = { if (!busy) onClose() },
-        title = { Text("Привязка MAX") },
+        title = {
+            Text(
+                if (existingId == null) "Добавить аккаунт MAX"
+                else "Обновить MAX · ${displayAccountName(existingId, existingLabels)}",
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!opened) {
-                    if (existingId == null) OutlinedTextField(account, { account = it.take(64) },
-                        label = { Text("ID аккаунта на VPS") }, singleLine = true, shape = MaterialTheme.shapes.small)
-                    Text("Войдите в свой аккаунт. Сессия будет сохранена на VPS по SSH. При первой настройке служба MRTT перезапустится.")
+                    if (existingId == null) {
+                        OutlinedTextField(
+                            value = label,
+                            onValueChange = { label = it.take(MAX_ACCOUNT_LABEL_LENGTH) },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Название аккаунта") },
+                            placeholder = { Text("Например: 1 аккаунт, рабочий") },
+                            singleLine = true,
+                            isError = isDuplicate,
+                            supportingText = {
+                                when {
+                                    isDuplicate -> Text("Имя «$cleanLabel» уже используется для MAX")
+                                    previewId.isNotEmpty() && previewId != cleanLabel -> Text("ID на сервере: $previewId")
+                                    else -> Text("Можно писать на русском и с пробелами")
+                                }
+                            },
+                            shape = MaterialTheme.shapes.small,
+                        )
+                    }
+                    Text(
+                        if (isolatedSupported) {
+                            "Откроется чистое окно MAX — можно войти в отдельный аккаунт, не затрагивая остальные. Сессия сохранится на VPS по SSH; при первой настройке служба MRTT перезапустится."
+                        } else {
+                            "Войдите в нужный аккаунт MAX (временные данные web.max.ru будут очищены). Сессия сохранится на VPS по SSH; при первой настройке служба MRTT перезапустится."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 if (message.isNotEmpty()) Text(message)
             }
         },
         confirmButton = {
             TextButton(
-                enabled = accountIdPattern.matches(account), onClick = { opened = true },
+                enabled = existingId != null || (cleanLabel.isNotEmpty() && !isDuplicate),
+                onClick = {
+                    account = existingId ?: deriveServerAccountId("max", cleanLabel, existingAccounts.keys)
+                    opened = true
+                },
             ) { Text("Открыть MAX") }
         },
         dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text("Закрыть") } },
