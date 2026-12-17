@@ -87,11 +87,12 @@ class ProfileTurnBindingsTest {
     @Test
     fun unboundServerAccessDoesNotAutoSelectServerBindingOrShowDot() {
         val pin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-        val unbound = """{"pin":"$pin","dns":"d.example","dk":"secret-123456","bound":[]}"""
-        val boundVk = """{"pin":"$pin","dns":"d.example","dk":"secret-123456","prov":"vk","bound":["vk"]}"""
-        val boundBoth = """{"pin":"$pin","dns":"d.example","dk":"secret-123456","prov":"max","bound":["max","vk"]}"""
-        val legacyUnbound = """{"pin":"$pin","dns":"d.example","dk":"secret-123456"}"""
-        val legacyBound = """{"pin":"$pin","dns":"d.example","dk":"secret-123456","prov":"vk"}"""
+        val dk = "test-secret-123456"
+        val unbound = """{"pin":"$pin","dns":"d.example","dk":"$dk","bound":[]}"""
+        val boundVk = """{"pin":"$pin","dns":"d.example","dk":"$dk","prov":"vk","bound":["vk"]}"""
+        val boundBoth = """{"pin":"$pin","dns":"d.example","dk":"$dk","prov":"max","bound":["max","vk"]}"""
+        val legacyUnbound = """{"pin":"$pin","dns":"d.example","dk":"$dk"}"""
+        val legacyBound = """{"pin":"$pin","dns":"d.example","dk":"$dk","prov":"vk"}"""
 
         assertFalse(shouldAutoSelectServerBinding(unbound))
         assertTrue(shouldAutoSelectServerBinding(boundVk))
@@ -109,7 +110,7 @@ class ProfileTurnBindingsTest {
         val after = before.copy(serverAccess = unbound)
         val derivedVk = TurnBindingConfig.parse(
             """{"provider":"vk","peer":"vpn.example:56000","url":"https://vpn.example:56002/api/turn-binding",
-                "grant":"${bindingKey("vk", before.password)}","pin":"$pin","dns":"d.example","dk":"secret-123456"}""",
+                "grant":"${bindingKey("vk", before.password)}","pin":"$pin","dns":"d.example","dk":"$dk"}""",
         )
         val stored = ProfileTurnBindings("vk", listOf(derivedVk), serverSelected = true, derivedProviders = setOf("vk"))
         val refreshed = stored.withUpdatedServerAccess(before, after)
