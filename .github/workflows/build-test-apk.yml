@@ -28,8 +28,6 @@ jobs:
           mkdir -p /tmp/audit
           cd /tmp/audit
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          (yes || true) | "$sdkmanager" --licenses >/dev/null 2>&1 || true
-          "$sdkmanager" "build-tools;35.0.0" "build-tools;36.0.0" >/dev/null 2>&1 || true
           echo "::notice title=Available build-tools::$(ls "$ANDROID_HOME/build-tools" | tr '\n' ' ')"
 
           gh release download mrtt-2.6.1-25 --repo "$GITHUB_REPOSITORY" -p "MRTT-2.6.1-arm64-v8a.apk" -O r25.apk
@@ -138,16 +136,26 @@ jobs:
               lines = [f"size={sz} sha={sha}"]
               lines.append("sig=" + parse_sig_block(fn))
               with zipfile.ZipFile(fn) as zf:
-                  mi = [n for n in zf.namelist() if n.startswith("META-INF/")]
+                  mi_sig = [n for n in zf.namelist() if n.startswith("META-INF/") and (n.endswith((".SF",".RSA",".DSA",".EC",".MF")) or "services/" in n)]
                   dups = len(zf.namelist()) - len(set(zf.namelist()))
                   dd = sum(1 for i in zf.infolist() if i.flag_bits & 8)
                   z64 = sum(1 for i in zf.infolist() if i.file_size >= 0xffffffff or i.compress_size >= 0xffffffff or i.header_offset >= 0xffffffff)
-                  lines.append(f"entries={len(zf.namelist())} dups={dups} data_desc={dd} zip64={z64} meta={mi}")
-                  for n in mi:
+                  lines.append(f"entries={len(zf.namelist())} dups={dups} dd={dd} z64={z64} sig_meta={mi_sig}")
+                  for n in mi_sig:
                       if n.endswith(".SF"):
                           txt = zf.read(n).decode("utf-8", "replace")
-                          hdr = [l for l in txt.splitlines()[:10] if l.strip()]
+                          hdr = [l for l in txt.splitlines()[:4] if l.strip()]
                           lines.append(f"SF({n})={hdr}")
+                  # Check every asset and all entries for LFH vs CD mismatches
+                  all_mm = []
+                  with open(fn, "rb") as f:
+                      for zi in zf.infolist():
+                          f.seek(zi.header_offset)
+                          lfh = f.read(30)
+                          _, _, lf, lm, _, _, lc, lcs, lus, lnl, lxl = struct.unpack("<IHHHHHIIIHH", lfh)
+                          if (lf, lm, lc, lcs, lus) != (zi.flag_bits, zi.compress_type, zi.CRC, zi.compress_size, zi.file_size):
+                              all_mm.append(zi.filename)
+                  lines.append(f"all_lfh_mm={all_mm[:10]} (total {len(all_mm)})")
                   if "resources.arsc" in zf.namelist():
                       ri = zf.getinfo("resources.arsc")
                       with open(fn, "rb") as f:
@@ -159,15 +167,28 @@ jobs:
               for asset in ["assets/deploy.sh", "assets/server-linux-amd64"]:
                   lines.append(f"{asset}: {check_asset_szipinf(fn, asset)}")
               # apksigner verify with each installed build-tools
-              for bt in bt_dirs:
+              for bt in ["34.0.0", "35.0.0", "36.0.0", "37.0.0"]:
                   apks = f"{os.environ['ANDROID_HOME']}/build-tools/{bt}/apksigner"
                   if not os.path.exists(apks):
                       continue
                   for label, args in [("def", []), ("v1", ["--min-sdk-version","21","--max-sdk-version","23"]), ("v2", ["--min-sdk-version","24","--max-sdk-version","27"]), ("v3", ["--min-sdk-version","28"])]:
-                      r = subprocess.run([apks, "verify", "--verbose", "--print-certs"] + args + [fn], capture_output=True, text=True)
+                      r = subprocess.run([apks, "verify", "--verbose"] + args + [fn], capture_output=True, text=True)
                       out = (r.stdout + r.stderr).splitlines()
-                      ver_lines = [l for l in out if "Verified using" in l or "ERROR" in l or "WARNING" in l or "SHA-256 digest" in l]
-                      lines.append(f"bt{bt}[{label}] rc={r.returncode}: {ver_lines[:6]}")
+                      flags = []
+                      for l in out:
+                          s = l.strip()
+                          if "Verified using v1" in s: flags.append("v1=" + s.rsplit(":",1)[-1].strip())
+                          elif "Verified using v2" in s: flags.append("v2=" + s.rsplit(":",1)[-1].strip())
+                          elif "Verified using v3.1" in s: flags.append("v3.1=" + s.rsplit(":",1)[-1].strip())
+                          elif "Verified using v3 scheme" in s: flags.append("v3=" + s.rsplit(":",1)[-1].strip())
+                          elif "Verified using v4" in s: flags.append("v4=" + s.rsplit(":",1)[-1].strip())
+                          elif "ERROR" in s or "WARNING" in s: flags.append(s)
+                      lines.append(f"{bt}[{label}]={r.returncode}({','.join(flags)})")
+              # Also check zipalign & v3/v2 cert SHA-256 and uncompressed extra/order
+              rz = subprocess.run([f"{os.environ['ANDROID_HOME']}/build-tools/36.0.0/zipalign", "-c", "-P", "16", "4", fn], capture_output=True, text=True)
+              rc = subprocess.run([f"{os.environ['ANDROID_HOME']}/build-tools/36.0.0/apksigner", "verify", "--print-certs", fn], capture_output=True, text=True)
+              sha_line = [l.strip() for l in rc.stdout.splitlines() if "SHA-256" in l or "DN:" in l]
+              lines.append(f"za36={rz.returncode} certs={sha_line}")
               emit(f"AUDIT {fn}", "\n".join(lines))
           PY
 
