@@ -810,7 +810,7 @@ object BypassRoutes {
             forced.isEmpty() && preferExcludeRoutes -> MAX_EXCLUDE_ROUTES
             else -> MAX_COMPLEMENT_ROUTES
         }
-        val plan = computeRoutePlan(holes, forced, preferExcludeRoutes, maxRoutes)
+        val plan = computeRoutePlan(holes, forcedWithProtectedDns(forced, protectedCidrs), preferExcludeRoutes, maxRoutes)
         truncated = truncated || plan.truncated
 
         if (plan.allowed.isEmpty()) {
@@ -848,6 +848,27 @@ object BypassRoutes {
             allowedCount = plan.allowed.size,
             timedOut = timedOut,
         )
+    }
+
+    /**
+     * В режиме БС ([forced] не пуст) DNS-серверы VPN принудительно включаются в маршруты:
+     * без этого запросы приложений к ним идут мимо туннеля, и AdBlock с отдельным DNS
+     * приложения не срабатывают. Приватные адреса (роутер, оператор) не добавляются —
+     * до них туннель не достучится, их пакеты и так идут напрямую (connected-маршрут).
+     * В режиме ЧС ([forced] пуст) возвращается без изменений: там DNS уже покрыт 0.0.0.0/0
+     * и защищён от дыр через [protectedIps].
+     */
+    internal fun forcedWithProtectedDns(
+        forced: List<Ipv4Cidr>,
+        protected: Collection<Ipv4Cidr>,
+    ): List<Ipv4Cidr> {
+        if (forced.isEmpty()) return forced
+        val dnsRoutes = protected.filterNot { isBogonOrPrivate(it) }
+            .map { it.networkCidr() }
+            .distinct()
+            .filterNot { it in forced }
+        if (dnsRoutes.isEmpty()) return forced
+        return forced + dnsRoutes
     }
 
     /**

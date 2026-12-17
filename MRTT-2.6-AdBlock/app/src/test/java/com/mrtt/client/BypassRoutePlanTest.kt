@@ -229,4 +229,23 @@ class BypassRoutePlanTest {
         assertTrue(plan.excluded.size <= BypassRoutes.MAX_GEOIP_EXCLUDE_ROUTES)
         assertTrue("Priority domain IP must survive geoip truncation", plan.excluded.any { it.contains(priorityDomain) })
     }
+
+    @Test
+    fun forcedRoutesIncludePublicVpnDnsButSkipPrivateAndBlacklistMode() {
+        // Режим БС: публичный DNS-сервер VPN принудительно попадает в маршруты,
+        // иначе запросы приложений идут мимо туннеля и AdBlock/отдельный DNS не работают.
+        val forced = listOf(cidr("203.0.113.0/24"))
+        val protected = listOf(cidr("111.88.96.54/32"), cidr("192.168.1.1/32"), cidr("10.1.2.3/32"))
+        val merged = BypassRoutes.forcedWithProtectedDns(forced, protected)
+        assertTrue("public VPN DNS must be forced", merged.contains(cidr("111.88.96.54/32")))
+        assertFalse("private addresses must not be forced into the tunnel", merged.any { BypassRoutes.isBogonOrPrivate(it) })
+        assertTrue("original forced routes must survive", merged.containsAll(forced))
+
+        // Режим ЧС (forced пуст) — без изменений: там DNS уже покрыт 0.0.0.0/0.
+        assertEquals(emptyList<Ipv4Cidr>(), BypassRoutes.forcedWithProtectedDns(emptyList(), protected))
+
+        // Повторное добавление того же DNS не дублирует маршрут.
+        val again = BypassRoutes.forcedWithProtectedDns(merged, protected)
+        assertEquals(merged, again)
+    }
 }

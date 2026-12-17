@@ -2182,6 +2182,10 @@ object TunnelManager {
     @Volatile
     private var dnsOwnerDiagAtMs = 0L
 
+    /** Момент последнего лога об успешном применении переопределения DNS (не чаще раза в 30 с). */
+    @Volatile
+    private var dnsOwnerOkAtMs = 0L
+
     /** Индивидуальные переопределения DNS по имени пакета (пусто — у всех DNS по умолчанию). */
     @Volatile
     private var appDnsOverrides: Map<String, String> = emptyMap()
@@ -2225,6 +2229,15 @@ object TunnelManager {
             }
             if (needUidForDns && packages != null) {
                 dnsArg = AppDns.pickForPackages(packages, overrides).orEmpty()
+                if (dnsArg.isNotEmpty()) {
+                    // Раз в 30 с подтверждаем в логе, что переопределение сработало.
+                    val nowOk = android.os.SystemClock.elapsedRealtime()
+                    if (nowOk - dnsOwnerOkAtMs >= 30_000L) {
+                        dnsOwnerOkAtMs = nowOk
+                        val pkg = packages.firstOrNull() ?: "?"
+                        updateLog("dns_app_applied", "[DNS-APP] Отдельный DNS применён: $pkg → $dnsArg", 2, false)
+                    }
+                }
             }
             if (needUidForDns && packages == null) {
                 // Раз в 30 с фиксируем в логе, что владельца DNS-запроса найти не удалось:

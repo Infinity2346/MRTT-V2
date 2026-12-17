@@ -212,4 +212,47 @@ class AppRoutingSelectionTest {
         assertFalse(plan.disallowed.contains("com.example.game"))
         assertNull(AppRouting.missingLocalAppsError(plan, selfPkg))
     }
+
+    @Test
+    fun adblockModeAppsJoinTunnelSoFilterAndPerAppDnsKeepWorking() {
+        val installed = setOf(selfPkg, "com.example.game", "com.direct.app", "com.vpn.only")
+
+        // ЧС: «Только AdBlock» больше не обходит туннель — Android не позволяет второй VPN,
+        // поэтому при работающем туннеле фильтр и отдельный DNS работают внутри него.
+        val chS = AppRouting.buildTunnelPlan(
+            setOf("com.example.game", "com.direct.app"),
+            whitelist = false,
+            mapOf(
+                "com.example.game" to AppModes.ADBLOCK,
+                "com.direct.app" to AppModes.DIRECT,
+            ),
+        ) { it in installed }
+        assertFalse("ADBLOCK-приложение не должно обходить туннель", "com.example.game" in chS.disallowed)
+        assertTrue("DIRECT-приложение должно обходить туннель", "com.direct.app" in chS.disallowed)
+        assertNull(chS.allowed)
+        assertEquals(DnsPolicyKind.ALL, chS.dnsPolicy)
+        assertEquals(emptySet<String>(), chS.dnsExempt)
+
+        // БС: «Только AdBlock» входит в туннель (allowed), ошибка «нет приложений» не возникает.
+        val bS = AppRouting.buildTunnelPlan(
+            setOf("com.example.game"),
+            whitelist = true,
+            mapOf("com.example.game" to AppModes.ADBLOCK),
+        ) { it in installed }
+        assertEquals(setOf("com.example.game"), bS.allowed)
+        assertNull(AppRouting.missingTunnelAppsError(bS, selfPkg))
+
+        // «Только VPN» по-прежнему вне DNS-фильтра, «Напрямую» — вне туннеля.
+        val plan = AppRouting.buildTunnelPlan(
+            setOf("com.vpn.only", "com.direct.app"),
+            whitelist = false,
+            mapOf(
+                "com.vpn.only" to AppModes.TUNNEL,
+                "com.direct.app" to AppModes.DIRECT,
+            ),
+        ) { it in installed }
+        assertEquals(setOf("com.vpn.only"), plan.dnsExempt)
+        assertTrue("com.direct.app" in plan.disallowed)
+        assertEquals(DnsPolicyKind.PER_APP, plan.dnsPolicy)
+    }
 }

@@ -12,7 +12,7 @@ import org.json.JSONObject
  * |----------------|--------------------------|----------------------|
  * | TUNNEL_ADBLOCK | да                       | да                   |
  * | TUNNEL         | да                       | нет                  |
- * | ADBLOCK        | нет                      | да (локальный фильтр)|
+ * | ADBLOCK        | нет (да при работающем туннеле — см. buildTunnelPlan) | да (локальный фильтр)|
  * | DIRECT         | нет                      | нет                  |
  */
 internal object AppModes {
@@ -46,7 +46,9 @@ internal object AppModes {
         ),
         Option(
             ADBLOCK, "Только AdBlock (без VPN-туннеля)", "AD",
-            "Трафик идёт напрямую, мимо туннеля. Реклама блокируется локальным DNS-фильтром — он включится автоматически (раздел AdBlock → «Без туннеля»).",
+            "Без туннеля приложение идёт напрямую, рекламу режет локальный DNS-фильтр (включается сам). " +
+                "Пока запущен VPN-туннель, приложение идёт через него — фильтр продолжает блокировать рекламу, " +
+                "а локальный фильтр включится снова после отключения туннеля.",
             usesTunnel = false, usesAdBlock = true,
         ),
         Option(
@@ -318,11 +320,17 @@ internal object AppRouting {
         installed: (String) -> Boolean,
     ): AppRoutingPlan {
         val known = (selected + modes.keys).filter(installed).toSet()
+        // Android разрешает только один активный VPN: пока работает туннель, локальный
+        // фильтр «Только AdBlock» запустить параллельно нельзя. Поэтому приложения с
+        // AdBlock входят в туннель — их DNS фильтруется внутри него (и переопределение
+        // DNS для приложения срабатывает). Обходят туннель только приложения «Напрямую».
         val inTunnel = known.filter { pkg ->
-            AppModes.effective(pkg, selected, whitelist, modes)?.let(AppModes::usesTunnel) == true
+            AppModes.effective(pkg, selected, whitelist, modes)
+                ?.let { AppModes.usesTunnel(it) || AppModes.usesAdBlock(it) } == true
         }.toSet()
         val bypass = known.filter { pkg ->
-            AppModes.effective(pkg, selected, whitelist, modes)?.let { !AppModes.usesTunnel(it) } == true
+            AppModes.effective(pkg, selected, whitelist, modes)
+                ?.let { !AppModes.usesTunnel(it) && !AppModes.usesAdBlock(it) } == true
         }.toSet()
         val exempt = inTunnel.filter { modes[it] == AppModes.TUNNEL }.toSet()
         val filtered = inTunnel - exempt

@@ -210,6 +210,9 @@ func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked boo
 		if d.ctx.Err() != nil {
 			return
 		}
+		if appDNSEnabled.Load() && !ok {
+			noteAppDNSFallback("timeout: владелец DNS-запроса не ответил — запрос ушёл в DNS туннеля")
+		}
 		if adBlocked && filter != nil && ok && info.wantsFilter && !filter.disabled.Load() {
 			if replyLen, written := writeDNSBlockReply(q, adEnd); written && d.ctx.Err() == nil {
 				_, _ = tun.Write(q[:replyLen])
@@ -233,11 +236,32 @@ func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked boo
 			}
 			return
 		}
+		if appDNSEnabled.Load() && ok && info.dnsArg == "" {
+			noteAppDNSFallback("у этого пакета нет своего DNS — запрос ушёл в DNS туннеля")
+		}
 		d.stats.TotalBytesUp.Add(int64(len(q)))
 		d.tunReadCount.Add(1)
 		d.dispatchPacket(q)
 	}()
 	return true
+}
+
+var (
+	appDNSFallbackMu   sync.Mutex
+	appDNSFallbackLast time.Time
+)
+
+// noteAppDNSFallback пишет в лог (не чаще раза в 15 с), что запрос ушёл в DNS
+// туннеля вместо отдельного DNS приложения. Помогает увидеть, на каком этапе
+// срабатывает откат: таймаут владельца сокета или отсутствие переопределения.
+func noteAppDNSFallback(reason string) {
+	appDNSFallbackMu.Lock()
+	defer appDNSFallbackMu.Unlock()
+	if time.Since(appDNSFallbackLast) < 15*time.Second {
+		return
+	}
+	appDNSFallbackLast = time.Now()
+	log.Printf("[DNS-APP] %s", reason)
 }
 
 func (d *Dispatcher) resolvePerAppDNS(queryPkt []byte, dnsArg string) []byte {
