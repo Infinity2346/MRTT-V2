@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -248,5 +249,67 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 	noProxyReply := dNoProxy.resolvePerAppDNS(q, "xbox")
 	if noProxyReply == nil || noProxyReply[31]&0x0f != 2 {
 		t.Fatalf("expected SERVFAIL when tunnel proxy is absent, got %x", noProxyReply)
+	}
+}
+
+// Ответ владельца UDP-сокета приходит с задержкой (inet_diag на Android):
+// старый таймаут 150 мс обрывал ожидание при загруженном потоке логов, и
+// переопределение DNS приложения молча откатывалось в DNS туннеля.
+// Новый бюджет 400 мс должен принять ответ, отданный через 250 мс.
+func TestQueryDNSOwnerAcceptsDelayedAnswer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// queryDNSOwner читает только поля IP/UDP заголовка.
+	pkt := make([]byte, 40)
+	pkt[0] = 0x45
+	pkt[9] = 17 // UDP
+	copy(pkt[12:16], []byte{10, 0, 0, 2})
+	copy(pkt[16:20], []byte{1, 1, 1, 1})
+	binary.BigEndian.PutUint16(pkt[20:22], 12345)
+	binary.BigEndian.PutUint16(pkt[22:24], 53)
+
+	ownerMu.Lock()
+	before := make(map[uint64]bool, len(ownerPending))
+	for key := range ownerPending {
+		before[key] = true
+	}
+	ownerMu.Unlock()
+
+	type result struct {
+		info dnsOwnerInfo
+		ok   bool
+	}
+	done := make(chan result, 1)
+	go func() {
+		info, ok := queryDNSOwner(ctx, pkt)
+		done <- result{info, ok}
+	}()
+
+	var id uint64
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ownerMu.Lock()
+		for key := range ownerPending {
+			if !before[key] {
+				id = key
+			}
+		}
+		ownerMu.Unlock()
+		if id != 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if id == 0 {
+		t.Fatal("запрос DNS_OWNER не зарегистрировался в ownerPending")
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	adblockAnswerOwner(fmt.Sprintf("%d|0|xbox", id))
+
+	res := <-done
+	if !res.ok || res.info.dnsArg != "xbox" {
+		t.Fatalf("delayed owner answer mismatch: ok=%v info=%+v", res.ok, res.info)
 	}
 }

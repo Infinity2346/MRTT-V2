@@ -2178,6 +2178,10 @@ object TunnelManager {
     @Volatile
     private var dnsExemptPackages: Set<String> = emptySet()
 
+    /** Момент последней диагностики неудачного поиска UID для DNS (не чаще раза в 30 с). */
+    @Volatile
+    private var dnsOwnerDiagAtMs = 0L
+
     /** Индивидуальные переопределения DNS по имени пакета (пусто — у всех DNS по умолчанию). */
     @Volatile
     private var appDnsOverrides: Map<String, String> = emptyMap()
@@ -2222,6 +2226,18 @@ object TunnelManager {
             if (needUidForDns && packages != null) {
                 dnsArg = AppDns.pickForPackages(packages, overrides).orEmpty()
             }
+            if (needUidForDns && packages == null) {
+                // Раз в 30 с фиксируем в логе, что владельца DNS-запроса найти не удалось:
+                // без UID переопределение DNS приложения молча не применяется.
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - dnsOwnerDiagAtMs >= 30_000L) {
+                    dnsOwnerDiagAtMs = now
+                    addRawDiagLog(
+                        "[DNS-APP] UID владельца DNS-запроса не найден — используется DNS туннеля (api=${android.os.Build.VERSION.SDK_INT})",
+                        isError = true,
+                    )
+                }
+            }
         }
         val flag = if (wants) 1 else 0
         val answer = if (dnsArg.isNotEmpty()) "DNS_OWNER_ANSWER|$id|$flag|$dnsArg" else "DNS_OWNER_ANSWER|$id|$flag"
@@ -2233,11 +2249,26 @@ object TunnelManager {
         return runCatching {
             val ctx = lastContext?.get() ?: return@runCatching null
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-            val uid = cm.getConnectionOwnerUid(
+            val sport = fields[3].toIntOrNull() ?: return@runCatching null
+            val dport = fields[5].toIntOrNull() ?: return@runCatching null
+            val src = java.net.InetAddress.getByName(fields[2])
+            val dst = java.net.InetAddress.getByName(fields[4])
+            val remote = InetSocketAddress(dst, dport)
+            var uid = cm.getConnectionOwnerUid(
                 android.system.OsConstants.IPPROTO_UDP,
-                InetSocketAddress(java.net.InetAddress.getByName(fields[2]), fields[3].toInt()),
-                InetSocketAddress(java.net.InetAddress.getByName(fields[4]), fields[5].toInt()),
+                InetSocketAddress(src, sport),
+                remote,
             )
+            if (uid < 0) {
+                // Сокет мог отправлять пакеты через sendto без connect(): ядро держит
+                // локальный адрес 0.0.0.0, и точное сравнение не находит владельца.
+                // Повторяем поиск только по локальному порту (wildcard 0.0.0.0).
+                uid = cm.getConnectionOwnerUid(
+                    android.system.OsConstants.IPPROTO_UDP,
+                    InetSocketAddress(java.net.InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), sport),
+                    remote,
+                )
+            }
             if (uid < 0) return@runCatching null
             ctx.packageManager.getPackagesForUid(uid)
         }.getOrNull()

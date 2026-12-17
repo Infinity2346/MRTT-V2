@@ -221,7 +221,11 @@ func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked boo
 			case appDNSSem <- struct{}{}:
 				defer func() { <-appDNSSem }()
 			default:
-				// При перегрузке не отправляем запрос в DNS по умолчанию.
+				// При перегрузке отдаём запрос обычному DNS туннеля, чтобы приложение
+				// не теряло связь (раньше пакет молча отбрасывался).
+				d.stats.TotalBytesUp.Add(int64(len(q)))
+				d.tunReadCount.Add(1)
+				d.dispatchPacket(q)
 				return
 			}
 			if reply := d.resolvePerAppDNS(q, info.dnsArg); len(reply) > 0 && d.ctx.Err() == nil {

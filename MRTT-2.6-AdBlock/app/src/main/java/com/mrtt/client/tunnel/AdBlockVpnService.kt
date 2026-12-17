@@ -287,11 +287,20 @@ class AdBlockVpnService : VpnService() {
         if (overrides.isEmpty()) return null
         return runCatching {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val uid = cm.getConnectionOwnerUid(
+            val remote = InetSocketAddress(InetAddress.getByAddress(DNS_BYTES), 53)
+            var uid = cm.getConnectionOwnerUid(
                 OsConstants.IPPROTO_UDP,
                 InetSocketAddress(InetAddress.getByAddress(query.src), query.srcPort),
-                InetSocketAddress(InetAddress.getByAddress(DNS_BYTES), 53),
+                remote,
             )
+            if (uid < 0) {
+                // sendto без connect(): локальный адрес сокета 0.0.0.0 — ищем только по порту.
+                uid = cm.getConnectionOwnerUid(
+                    OsConstants.IPPROTO_UDP,
+                    InetSocketAddress(InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), query.srcPort),
+                    remote,
+                )
+            }
             if (uid < 0) return@runCatching null
             val packages = packageManager.getPackagesForUid(uid) ?: return@runCatching null
             AppDns.pickForPackages(packages, overrides)

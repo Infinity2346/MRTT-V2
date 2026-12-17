@@ -347,7 +347,11 @@ func queryDNSOwner(ctx context.Context, p []byte) (dnsOwnerInfo, bool) {
 		binary.BigEndian.Uint16(p[20:22]),
 		p[16], p[17], p[18], p[19],
 		binary.BigEndian.Uint16(p[22:24]))
-	timer := time.NewTimer(150 * time.Millisecond)
+	// Старая Android-сторона присылает ответ с задержкой (поиск владельца UDP-сокета
+	// через inet_diag): 150 мс не хватало при загруженном потоке логов, и переопределение
+	// DNS приложения молча откатывалось в DNS туннеля. Запас до 400 мс покрывает и
+	// повторный запрос по wildcard-адресу, оставаясь ниже DNS-таймаута приложения.
+	timer := time.NewTimer(400 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case info := <-ch:
