@@ -216,6 +216,10 @@ object GoDnsProbe {
             "1.1.1.1", "1.0.0.1" -> "cloudflare-dns.com"
             "8.8.8.8", "8.8.4.4" -> "dns.google"
             "77.88.8.8", "77.88.8.1" -> "common.dot.dns.yandex.net"
+            "9.9.9.9", "149.112.112.112" -> "dns.quad9.net"
+            "94.140.14.14", "94.140.15.15" -> "dns.adguard-dns.com"
+            "185.222.222.222", "45.11.45.11" -> "doh.dns.sb"
+            "223.5.5.5", "223.6.6.6" -> "dns.alidns.com"
             else -> null
         }
     }

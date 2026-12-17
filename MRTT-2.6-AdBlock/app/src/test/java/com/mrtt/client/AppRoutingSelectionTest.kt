@@ -56,4 +56,34 @@ class AppRoutingSelectionTest {
         val plan = AppRouting.buildTunnelPlan(emptySet(), whitelist = false, emptyMap()) { true }
         assertNull(AppRouting.missingTunnelAppsError(plan, selfPkg))
     }
+
+    @Test
+    fun selectingModeAndTogglingCheckboxPreservesAdblockAndDirect() {
+        val pkg = "com.example.browser"
+        val (sel1, modes1) = AppModes.applyModeSelection(pkg, AppModes.ADBLOCK, emptySet(), emptyMap())
+        assertTrue(pkg in sel1)
+        assertEquals(AppModes.ADBLOCK, AppModes.effective(pkg, sel1, whitelist = true, modes1))
+
+        // Имитация: у приложения уже задан ADBLOCK без галочки (из прошлой версии) — ставим галочку.
+        val (sel2, modes2) = AppModes.toggleSelection(pkg, emptySet(), mapOf(pkg to AppModes.ADBLOCK))
+        assertTrue(pkg in sel2)
+        assertEquals(AppModes.ADBLOCK, modes2[pkg])
+        assertEquals(AppModes.ADBLOCK, AppModes.effective(pkg, sel2, whitelist = true, modes2))
+
+        // То же для DIRECT.
+        val (selDirect, modesDirect) = AppModes.toggleSelection(pkg, emptySet(), mapOf(pkg to AppModes.DIRECT))
+        assertTrue(pkg in selDirect)
+        assertEquals(AppModes.DIRECT, modesDirect[pkg])
+
+        // Снятие галочки убирает приложение и сбрасывает явный режим.
+        val (sel3, modes3) = AppModes.toggleSelection(pkg, sel2, modes2)
+        assertFalse(pkg in sel3)
+        assertNull(modes3[pkg])
+        assertNull(AppModes.effective(pkg, sel3, whitelist = true, modes3))
+
+        // Повторная установка без явного режима даёт TUNNEL_ADBLOCK в БС и DIRECT в ЧС.
+        val (sel4, modes4) = AppModes.toggleSelection(pkg, sel3, modes3)
+        assertEquals(AppModes.TUNNEL_ADBLOCK, AppModes.effective(pkg, sel4, whitelist = true, modes4))
+        assertEquals(AppModes.DIRECT, AppModes.effective(pkg, sel4, whitelist = false, modes4))
+    }
 }

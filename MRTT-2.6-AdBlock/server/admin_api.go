@@ -119,9 +119,37 @@ type adminPasswordView struct {
 	SubscriptionSlots []string `json:"subscription_slots,omitempty"`
 	GroupID           string   `json:"group_id,omitempty"`
 	// Старые версии приложения эти поля игнорируют.
-	DiagKey    string `json:"diag_key,omitempty"`
-	RawPort    int    `json:"raw_port,omitempty"`
-	DirectPort int    `json:"direct_port,omitempty"`
+	DiagKey       string            `json:"diag_key,omitempty"`
+	RawPort       int               `json:"raw_port,omitempty"`
+	DirectPort    int               `json:"direct_port,omitempty"`
+	Bindings      map[string]string `json:"bindings,omitempty"`
+	BindingsKnown bool              `json:"bindings_known,omitempty"`
+}
+
+func attachPasswordBindings(path string, views ...*adminPasswordView) {
+	if len(views) == 0 {
+		return
+	}
+	passwords := make([]string, len(views))
+	for i, view := range views {
+		if view != nil {
+			passwords[i] = view.Password
+		}
+	}
+	listed, err := lookupConfigBindings(path, passwords)
+	if err != nil {
+		log.Printf("[TURN] Не удалось прочитать привязки конфигов: %v", err)
+		return
+	}
+	for i, view := range views {
+		if view == nil {
+			continue
+		}
+		view.BindingsKnown = true
+		if len(listed[i]) > 0 {
+			view.Bindings = listed[i]
+		}
+	}
 }
 
 func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
@@ -192,6 +220,12 @@ func handleAdminListPasswords(w http.ResponseWriter, r *http.Request) {
 		views = append(views, toAdminPasswordView(pass, entry))
 	}
 	dbMutex.Unlock()
+
+	ptrs := make([]*adminPasswordView, len(views))
+	for i := range views {
+		ptrs[i] = &views[i]
+	}
+	attachPasswordBindings(turnBindingsPath, ptrs...)
 
 	writeAdminJSON(w, http.StatusOK, map[string]interface{}{"passwords": views})
 }
@@ -280,6 +314,12 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	view := toAdminPasswordView(newPass, entry)
 	dbMutex.Unlock()
+
+	// Новый конфиг создаётся без привязанного аккаунта: убираем возможную устаревшую запись.
+	if err := revokeConfigBindings(turnBindingsPath, newPass); err != nil {
+		log.Printf("[TURN] Не удалось очистить привязки нового конфига: %v", err)
+	}
+	attachPasswordBindings(turnBindingsPath, &view)
 
 	writeAdminJSON(w, http.StatusOK, view)
 }
@@ -413,6 +453,7 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	attachPasswordBindings(turnBindingsPath, &view)
 	writeAdminJSON(w, http.StatusOK, view)
 }
 
@@ -457,6 +498,7 @@ func handleAdminDeactivatePassword(w http.ResponseWriter, r *http.Request) {
 	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
 
+	attachPasswordBindings(turnBindingsPath, &view)
 	writeAdminJSON(w, http.StatusOK, view)
 }
 
@@ -507,6 +549,7 @@ func handleAdminActivatePassword(w http.ResponseWriter, r *http.Request) {
 	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
 
+	attachPasswordBindings(turnBindingsPath, &view)
 	writeAdminJSON(w, http.StatusOK, view)
 }
 
@@ -547,6 +590,10 @@ func handleAdminDeletePassword(w http.ResponseWriter, r *http.Request) {
 	disconnectCredentialConnections(pass)
 	serverWrapKeys.RemovePassword(pass)
 	dbMutex.Unlock()
+
+	if err := revokeConfigBindings(turnBindingsPath, pass); err != nil {
+		log.Printf("[TURN] Не удалось удалить привязки удалённого конфига: %v", err)
+	}
 
 	writeAdminJSON(w, http.StatusOK, map[string]bool{"success": true})
 }
@@ -596,6 +643,7 @@ func handleAdminUnbindDevice(w http.ResponseWriter, r *http.Request) {
 	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
 
+	attachPasswordBindings(turnBindingsPath, &view)
 	writeAdminJSON(w, http.StatusOK, view)
 }
 

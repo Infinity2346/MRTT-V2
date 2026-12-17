@@ -266,31 +266,79 @@ class SettingsStore(context: Context) {
             }
         }
 
+        data class DnsPreset(
+            val id: String,
+            val label: String,
+            val addresses: List<String>,
+            val isDoh: Boolean = false,
+            val displayTitle: String = label,
+            val displayServers: List<String> = addresses,
+        )
+
+        /** Встроенные DNS-пресеты (синхронизированы с go_client/creds.go и go_client/doh.go). */
+        val DNS_PRESETS: List<DnsPreset> = listOf(
+            // UDP DNS (РФ и глобальные)
+            DnsPreset("yandex", "Яндекс", listOf("77.88.8.8", "77.88.8.1"), displayTitle = "Яндекс DNS"),
+            DnsPreset("yandex-safe", "Яндекс (безопасный)", listOf("77.88.8.88", "77.88.8.2"), displayTitle = "Яндекс DNS (безопасный)"),
+            DnsPreset("yandex-family", "Яндекс (семейный)", listOf("77.88.8.7", "77.88.8.3"), displayTitle = "Яндекс DNS (семейный)"),
+            DnsPreset("nsdi", "НСДИ (РФ)", listOf("195.208.4.1", "195.208.5.1")),
+            DnsPreset("msk-ix", "MSK-IX (РФ)", listOf("62.76.76.62", "62.76.62.76")),
+            DnsPreset("skydns", "SkyDNS", listOf("193.58.251.251")),
+            DnsPreset("comss", "Comss.one", listOf("83.220.169.155", "212.109.195.93")),
+            DnsPreset("cloudflare", "Cloudflare", listOf("1.1.1.1", "1.0.0.1")),
+            DnsPreset("cloudflare-security", "Cloudflare (защита)", listOf("1.1.1.2", "1.0.0.2")),
+            DnsPreset("google", "Google", listOf("8.8.8.8", "8.8.4.4"), displayTitle = "Google DNS"),
+            DnsPreset("quad9", "Quad9", listOf("9.9.9.9", "149.112.112.112")),
+            DnsPreset("adguard", "AdGuard (с защитой)", listOf("94.140.14.14", "94.140.15.15"), displayTitle = "AdGuard DNS"),
+            DnsPreset("adguard-unfiltered", "AdGuard (без фильтра)", listOf("94.140.14.140", "94.140.14.141")),
+            DnsPreset("opendns", "OpenDNS (Cisco)", listOf("208.67.222.222", "208.67.220.220"), displayTitle = "OpenDNS"),
+            DnsPreset("dns-sb", "DNS.SB", listOf("185.222.222.222", "45.11.45.11")),
+            DnsPreset("controld", "Control D", listOf("76.76.2.0", "76.76.10.0")),
+            DnsPreset("controld-p2", "Control D (без рекламы)", listOf("76.76.2.2", "76.76.10.2")),
+            DnsPreset("gcore", "Gcore", listOf("95.85.95.85", "2.56.220.2"), displayTitle = "Gcore DNS"),
+            DnsPreset("alidns", "AliDNS", listOf("223.5.5.5", "223.6.6.6")),
+            DnsPreset("cleanbrowsing", "CleanBrowsing (защита)", listOf("185.228.168.9", "185.228.169.9"), displayTitle = "CleanBrowsing"),
+            // DNS-over-HTTPS (DoH)
+            DnsPreset("doh-yandex", "Яндекс (DoH)", listOf("https://common.dot.dns.yandex.net/dns-query"), isDoh = true, displayTitle = "Яндекс DoH", displayServers = listOf("common.dot.dns.yandex.net")),
+            DnsPreset("doh-yandex-safe", "Яндекс безопасный (DoH)", listOf("https://safe.dot.dns.yandex.net/dns-query"), isDoh = true, displayTitle = "Яндекс DoH (безопасный)"),
+            DnsPreset("doh-yandex-family", "Яндекс семейный (DoH)", listOf("https://family.dot.dns.yandex.net/dns-query"), isDoh = true, displayTitle = "Яндекс DoH (семейный)"),
+            DnsPreset("doh-comss", "Comss.one (DoH)", listOf("https://dns.comss.one/dns-query"), isDoh = true, displayTitle = "Comss.one DoH"),
+            DnsPreset("doh-cloudflare", "Cloudflare (DoH)", listOf("https://cloudflare-dns.com/dns-query"), isDoh = true, displayTitle = "Cloudflare DoH", displayServers = listOf("cloudflare-dns.com")),
+            DnsPreset("doh-cloudflare-security", "Cloudflare защита (DoH)", listOf("https://security.cloudflare-dns.com/dns-query"), isDoh = true, displayTitle = "Cloudflare DoH (защита)"),
+            DnsPreset("doh-google", "Google (DoH)", listOf("https://dns.google/dns-query"), isDoh = true, displayTitle = "Google DoH", displayServers = listOf("dns.google")),
+            DnsPreset("doh-quad9", "Quad9 (DoH)", listOf("https://dns.quad9.net/dns-query"), isDoh = true, displayTitle = "Quad9 DoH"),
+            DnsPreset("doh-adguard", "AdGuard (DoH)", listOf("https://dns.adguard-dns.com/dns-query"), isDoh = true, displayTitle = "AdGuard DoH"),
+            DnsPreset("doh-adguard-unfiltered", "AdGuard без фильтра (DoH)", listOf("https://unfiltered.adguard-dns.com/dns-query"), isDoh = true, displayTitle = "AdGuard DoH (без фильтра)"),
+            DnsPreset("doh-mullvad", "Mullvad (DoH)", listOf("https://dns.mullvad.net/dns-query"), isDoh = true, displayTitle = "Mullvad DoH"),
+            DnsPreset("doh-mullvad-adblock", "Mullvad AdBlock (DoH)", listOf("https://adblock.dns.mullvad.net/dns-query"), isDoh = true, displayTitle = "Mullvad AdBlock DoH"),
+            DnsPreset("doh-opendns", "OpenDNS (DoH)", listOf("https://doh.opendns.com/dns-query"), isDoh = true, displayTitle = "OpenDNS DoH"),
+            DnsPreset("doh-dns-sb", "DNS.SB (DoH)", listOf("https://doh.dns.sb/dns-query"), isDoh = true, displayTitle = "DNS.SB DoH"),
+            DnsPreset("doh-controld", "Control D (DoH)", listOf("https://freedns.controld.com/p0"), isDoh = true, displayTitle = "Control D DoH"),
+            DnsPreset("doh-controld-p2", "Control D без рекламы (DoH)", listOf("https://freedns.controld.com/p2"), isDoh = true, displayTitle = "Control D DoH (без рекламы)"),
+            DnsPreset("doh-alidns", "AliDNS (DoH)", listOf("https://dns.alidns.com/dns-query"), isDoh = true, displayTitle = "AliDNS DoH"),
+        )
+
+        private val DNS_PRESETS_BY_ID: Map<String, DnsPreset> = DNS_PRESETS.associateBy { it.id }
+
+        fun dnsPresetById(id: String?): DnsPreset? = id?.trim()?.lowercase()?.let(DNS_PRESETS_BY_ID::get)
+
         /** DNS для Go-резолвера (login.vk.ru, api.vk.me). */
         fun normalizeGoDnsPreset(preset: String?): String {
-            return when (preset?.trim()?.lowercase()) {
-                "yandex", "cloudflare", "google", "custom", "operator",
-                "doh-yandex", "doh-cloudflare", "doh-google", "doh-custom" -> preset.trim().lowercase()
-                else -> "operator"
-            }
+            val key = preset?.trim()?.lowercase() ?: return "operator"
+            return if (key == "operator" || key == "custom" || key == "doh-custom" || key in DNS_PRESETS_BY_ID) key else "operator"
         }
 
         fun isDohGoDnsPreset(preset: String?): Boolean {
             return normalizeGoDnsPreset(preset).startsWith("doh")
         }
 
-        fun mdttResolversFor(preset: String, custom: String = ""): String = when (preset) {
-            "yandex" -> "77.88.8.8,77.88.8.1"
-            "google" -> "8.8.8.8,8.8.4.4"
-            "cloudflare" -> "1.1.1.1,1.0.0.1"
-            "custom" -> normalizeCustomDns(custom)
-            "doh-yandex" -> "https://common.dot.dns.yandex.net/dns-query"
-            "doh-cloudflare" -> "https://cloudflare-dns.com/dns-query"
-            "doh-google" -> "https://dns.google/dns-query"
-            else -> ""
+        fun mdttResolversFor(preset: String, custom: String = ""): String {
+            val key = preset.trim().lowercase()
+            if (key == "custom") return normalizeCustomDns(custom)
+            return DNS_PRESETS_BY_ID[key]?.addresses?.joinToString(",") ?: ""
         }
 
-        /** DNS MDTT из профиля: operator, yandex, google, cloudflare или custom:IP,IP. */
+        /** DNS MDTT из профиля: operator, встроенный пресет, custom:IP,IP или doh:URL. */
         fun profileMdttResolvers(code: String): String {
             val value = code.trim()
             return if (value.startsWith("custom:", ignoreCase = true)) normalizeCustomDns(value.substringAfter(':'))
@@ -301,13 +349,14 @@ class SettingsStore(context: Context) {
         /** DNS для VK из профиля в виде аргумента -go-dns; null — непригодное значение, берётся из настроек. */
         fun profileGoDnsArg(code: String): String? {
             val value = code.trim()
+            val lower = value.lowercase()
             return when {
                 value.isEmpty() -> null
-                value.startsWith("custom:", ignoreCase = true) ->
+                lower.startsWith("custom:") ->
                     normalizeCustomDns(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "custom:$it" }
-                value.startsWith("doh:", ignoreCase = true) ->
+                lower.startsWith("doh:") ->
                     normalizeGoDnsDohUrls(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "doh:$it" }
-                value.lowercase() in listOf("yandex", "cloudflare", "google", "operator", "doh-yandex", "doh-cloudflare", "doh-google") -> value.lowercase()
+                lower == "operator" || lower in DNS_PRESETS_BY_ID -> lower
                 else -> null
             }
         }
@@ -367,12 +416,8 @@ class SettingsStore(context: Context) {
         )
 
         fun goDnsDisplay(preset: String, customRaw: String = ""): GoDnsDisplay {
-            return when (normalizeGoDnsPreset(preset)) {
-                "cloudflare" -> GoDnsDisplay("cloudflare", "Cloudflare", listOf("1.1.1.1", "1.0.0.1"))
-                "google" -> GoDnsDisplay("google", "Google DNS", listOf("8.8.8.8", "8.8.4.4"))
-                "doh-yandex" -> GoDnsDisplay("doh-yandex", "Яндекс DoH", listOf("common.dot.dns.yandex.net"))
-                "doh-cloudflare" -> GoDnsDisplay("doh-cloudflare", "Cloudflare DoH", listOf("cloudflare-dns.com"))
-                "doh-google" -> GoDnsDisplay("doh-google", "Google DoH", listOf("dns.google"))
+            val normalized = normalizeGoDnsPreset(preset)
+            return when (normalized) {
                 "doh-custom" -> {
                     val urls = normalizeGoDnsDohUrls(customRaw)
                         .split(",")
@@ -387,7 +432,10 @@ class SettingsStore(context: Context) {
                 }
                 // Адреса берутся у текущей сети в момент подключения (NetworkDns).
                 "operator" -> GoDnsDisplay("operator", "Операторский DNS", emptyList())
-                else -> GoDnsDisplay("yandex", "Яндекс DNS", listOf("77.88.8.8", "77.88.8.1"))
+                else -> {
+                    val entry = DNS_PRESETS_BY_ID[normalized] ?: DNS_PRESETS_BY_ID.getValue("yandex")
+                    GoDnsDisplay(entry.id, entry.displayTitle, entry.displayServers)
+                }
             }
         }
 
@@ -1043,6 +1091,32 @@ class SettingsStore(context: Context) {
             if (prefs[IS_WHITELIST] == null) prefs[IS_WHITELIST] = resolveIsWhitelist(prefs)
             val modes = AppModes.parse(prefs[APP_MODES] ?: "").toMutableMap()
             if (modes.remove(packageName) != null) prefs[APP_MODES] = AppModes.pack(modes)
+        }
+    }
+
+    /** Атомарно сохраняет режим приложения и отмечает его флажком в списке. */
+    suspend fun saveAppModeSelection(packageName: String, mode: String) {
+        dataStore.edit { prefs ->
+            if (prefs[IS_WHITELIST] == null) prefs[IS_WHITELIST] = resolveIsWhitelist(prefs)
+            val selected = (prefs[EXCLUDED_APPS] ?: "").split(',').map(String::trim).filter(String::isNotEmpty).toSet()
+            val modes = AppModes.parse(prefs[APP_MODES] ?: "")
+            val (nextSelected, nextModes) = AppModes.applyModeSelection(packageName, mode, selected, modes)
+            prefs[EXCLUDED_APPS] = nextSelected.sorted().joinToString(",")
+            prefs[APP_MODES] = AppModes.pack(nextModes)
+            prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
+        }
+    }
+
+    /** Атомарно переключает флажок приложения, сохраняя явно выбранный режим при включении. */
+    suspend fun toggleAppSelection(packageName: String) {
+        dataStore.edit { prefs ->
+            if (prefs[IS_WHITELIST] == null) prefs[IS_WHITELIST] = resolveIsWhitelist(prefs)
+            val selected = (prefs[EXCLUDED_APPS] ?: "").split(',').map(String::trim).filter(String::isNotEmpty).toSet()
+            val modes = AppModes.parse(prefs[APP_MODES] ?: "")
+            val (nextSelected, nextModes) = AppModes.toggleSelection(packageName, selected, modes)
+            prefs[EXCLUDED_APPS] = nextSelected.sorted().joinToString(",")
+            prefs[APP_MODES] = AppModes.pack(nextModes)
+            prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
         }
     }
     

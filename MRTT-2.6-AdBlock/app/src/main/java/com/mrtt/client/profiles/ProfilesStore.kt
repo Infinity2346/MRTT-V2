@@ -136,6 +136,29 @@ class ProfilesStore(context: Context) {
         .distinctUntilChanged()
         .flowOn(Dispatchers.IO)
 
+    /** Провайдеры привязанного серверного аккаунта (vk/max) для каждого профиля; пусто — без привязки. */
+    internal val boundProvidersByProfile: Flow<Map<String, List<String>>> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs ->
+            val idsRaw = prefs[idsKey()] ?: ""
+            if (idsRaw.isBlank()) return@map emptyMap()
+            idsRaw.split(',').map(String::trim).filter(String::isNotEmpty).associateWith { id ->
+                (prefs[serverAccessKey(id)] ?: "") to prefs[bindingKey(id)]
+            }
+        }
+        .distinctUntilChanged()
+        .map { raw ->
+            raw.mapValues { (_, pair) ->
+                val access = if (pair.first.isNotEmpty()) secureStore.decrypt(pair.first) ?: "" else ""
+                val stored = pair.second?.let { enc ->
+                    runCatching { secureStore.decrypt(enc)?.let(ProfileTurnBindings::parse) }.getOrNull()
+                }
+                displayBoundProviders(access, stored)
+            }
+        }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.IO)
+
     val groups: Flow<List<ProfileGroup>> = dataStore.data
         .catch { emit(emptyPreferences()) }
         .map { prefs ->

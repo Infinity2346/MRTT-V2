@@ -111,6 +111,8 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     var passwords by remember { mutableStateOf<List<AdminApiClient.AdminPassword>>(emptyList()) }
     // Какие аккаунты VK/MAX сервер выдаёт каждому конфигу (пароль → провайдер → аккаунт).
     var bindings by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
+    var bindingsLoaded by remember { mutableStateOf(false) }
+    var bindingsError by remember { mutableStateOf<String?>(null) }
     // Выходы каскада сервера и выход каждого конфига.
     var exitState by remember { mutableStateOf(ExitState()) }
     // Лимиты потоков серверной привязки: аккаунты и каждый конфиг.
@@ -154,7 +156,24 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                     passwords = result.value
                     errorMessage = null
                     val list = result.value.map { it.password }
-                    bindings = runCatching { list.zip(configBindings(context, server, list)).toMap() }.getOrDefault(bindings)
+                    val apiBindings = result.value.mapNotNull { entry -> entry.bindings?.let { entry.password to it } }.toMap()
+                    if (apiBindings.size == result.value.size) {
+                        bindings = apiBindings
+                        bindingsLoaded = true
+                        bindingsError = null
+                    } else {
+                        if (apiBindings.isNotEmpty()) bindings = bindings + apiBindings
+                        runCatching { list.zip(configBindings(context, server, list)).toMap() }
+                            .onSuccess {
+                                bindings = it
+                                bindingsLoaded = true
+                                bindingsError = null
+                            }
+                            .onFailure { err ->
+                                if (err is kotlinx.coroutines.CancellationException) throw err
+                                bindingsError = "Не удалось загрузить привязки аккаунтов по SSH. Проверьте SSH или обновите MRTT на сервере."
+                            }
+                    }
                     exitState = runCatching { loadExits(context, server, list) }.getOrDefault(exitState)
                     workerLimits = runCatching { loadWorkerLimits(context, server, list) }.getOrDefault(workerLimits)
                 }
@@ -168,6 +187,14 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
 
     LaunchedEffect(deployIp, adminToken, adminCertPin, serverPort) {
         refresh()
+    }
+    var lastSection by remember { mutableStateOf(section) }
+    LaunchedEffect(section) {
+        if (section != lastSection) {
+            lastSection = section
+            if (section != 1) createSubscriptionOnEntry = false
+            if (section == 0) refresh()
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -321,6 +348,18 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         )
                     }
                 }
+                if (!subscriptionsShown && !bindingsLoaded && bindingsError != null) {
+                    AppSectionCard(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Text(
+                            bindingsError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
 
                 if (subscriptionsShown) {
                     AccessSubscriptions(server, servers, passwords, exitState, createSubscriptionOnEntry,
@@ -366,7 +405,8 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         items(filteredPasswords, key = { it.password }) { entry ->
                             AdminPasswordCard(
                                 entry = entry,
-                                accounts = bindings[entry.password].orEmpty(),
+                                accounts = bindings[entry.password] ?: entry.bindings.orEmpty(),
+                                bindingsLoaded = bindingsLoaded || entry.bindings != null,
                                 exit = exitLabel(exitState, entry.password, server.ip),
                                 isBusy = busyPassword == entry.password,
                                 onOpenDetails = { detailsEntry = entry },
@@ -423,21 +463,27 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             is AdminApiClient.Result.Failure -> failure = result.message
                             is AdminApiClient.Result.Success -> {
                                 val entry = result.value
+                                val chosenProvider = if (provider in accounts) provider else accounts.keys.firstOrNull() ?: "vk"
                                 try {
                                     if (exit.isNotEmpty()) setConfigExit(context, server, entry.password, exit)
                                     if (accounts.isNotEmpty()) {
                                         bindConfigAccounts(context, server, accounts, lifetime, entry.password)
-                                        setConfigDefaultProvider(context, server, entry.password, provider)
-                                        // Окно деталей строит ссылку из workerLimits; refresh() ещё не
-                                        // успел их перечитать, и первая ссылка выходила без prov:max.
-                                        workerLimits = workerLimits.copy(defaults = workerLimits.defaults + (entry.password to provider))
-
+                                        setConfigDefaultProvider(context, server, entry.password, chosenProvider)
                                     }
                                 } catch (e: Exception) {
                                     withContext(kotlinx.coroutines.NonCancellable) {
                                         AdminApiClient.deletePassword(deployIp, serverPort, adminToken, entry.password)
                                     }
                                     throw e
+                                }
+                                // Окно деталей сразу показывает привязанные аккаунты и строит ссылку с верным bound/prov,
+                                // не дожидаясь завершения фонового refresh().
+                                bindings = bindings + (entry.password to accounts)
+                                bindingsLoaded = true
+                                workerLimits = if (accounts.isNotEmpty()) {
+                                    workerLimits.copy(defaults = workerLimits.defaults + (entry.password to chosenProvider))
+                                } else {
+                                    workerLimits.copy(defaults = workerLimits.defaults - entry.password)
                                 }
                                 showCreateSheet = false
                                 detailsEntry = entry
@@ -455,12 +501,16 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     editEntry?.let { entry ->
         var saving by remember(entry.password) { mutableStateOf(false) }
         var failure by remember(entry.password) { mutableStateOf("") }
+        val entryKnownBindings = bindingsLoaded || entry.bindings != null
+        val entryInitialAccounts = bindings[entry.password] ?: entry.bindings.orEmpty()
         PasswordFormSheet(
             existing = entry,
             server = server,
             saving = saving,
             failure = failure,
-            initialAccounts = bindings[entry.password].orEmpty(),
+            initialAccounts = entryInitialAccounts,
+            bindingsLoaded = entryKnownBindings,
+            bindingsError = bindingsError,
             exits = exitState.exits,
             initialExit = exitState.configs[entry.password].orEmpty(),
             initialDefault = workerLimits.defaults[entry.password].orEmpty(),
@@ -488,14 +538,24 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         failure = result.message
                     } else {
                         apiSaved = true
-                        // Ссылка конфига не меняется: меняется только то, какой аккаунт сервер выдаёт этому паролю.
-                        if (accounts != bindings[entry.password].orEmpty()) {
+                        // Меняем привязки только когда текущее состояние привязок известно,
+                        // чтобы сбой SSH не стёр и не пропустил отвязку существующего аккаунта.
+                        if (entryKnownBindings && accounts != entryInitialAccounts) {
                             bindConfigAccounts(context, server, accounts, days ?: remaining, entry.password)
                         }
                         if (exit != exitState.configs[entry.password].orEmpty()) setConfigExit(context, server, entry.password, exit)
-                        if (accounts.isNotEmpty()) {
-                            if (provider != workerLimits.defaults[entry.password]) setConfigDefaultProvider(context, server, entry.password, provider)
-
+                        if (entryKnownBindings) {
+                            if (accounts.isNotEmpty()) {
+                                val chosenProvider = if (provider in accounts) provider else accounts.keys.first()
+                                if (chosenProvider != workerLimits.defaults[entry.password]) {
+                                    setConfigDefaultProvider(context, server, entry.password, chosenProvider)
+                                }
+                                workerLimits = workerLimits.copy(defaults = workerLimits.defaults + (entry.password to chosenProvider))
+                            } else if (workerLimits.defaults[entry.password].orEmpty().isNotEmpty()) {
+                                clearConfigDefaultProvider(context, server, entry.password)
+                                workerLimits = workerLimits.copy(defaults = workerLimits.defaults - entry.password)
+                            }
+                            bindings = bindings + (entry.password to accounts)
                         }
                         editEntry = null
                         refresh()
@@ -516,6 +576,9 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     }
 
     detailsEntry?.let { entry ->
+        val entryAccounts = bindings[entry.password] ?: entry.bindings.orEmpty()
+        val entryKnown = bindingsLoaded || entry.bindings != null
+        val entryBound = if (entryKnown) entryAccounts.keys else null
         PasswordDetailsSheet(
             entry = entry,
             server = server,
@@ -524,11 +587,15 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
             port = serverPort,
             peerPort = if (server.manualPortsEnabled) server.dtlsPort else 56000,
             adminPassword = adminToken,
-            access = serverAccessJson(server, workerLimits.defaults[entry.password]),
+            access = serverAccessJson(server, workerLimits.defaults[entry.password], entryBound),
+            accounts = entryAccounts,
+            bindingsLoaded = entryKnown,
+            defaultProvider = workerLimits.defaults[entry.password].orEmpty(),
             onDismiss = { detailsEntry = null },
             onEntryUpdated = { updated ->
                 detailsEntry = updated
                 passwords = passwords.map { if (it.password == updated.password) updated else it }
+                updated.bindings?.let { bindings = bindings + (updated.password to it) }
             },
             onError = { msg -> errorMessage = msg },
         )
@@ -567,6 +634,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
 private fun AdminPasswordCard(
     entry: AdminApiClient.AdminPassword,
     accounts: Map<String, String>,
+    bindingsLoaded: Boolean = true,
     exit: String,
     isBusy: Boolean,
     onOpenDetails: () -> Unit,
@@ -594,6 +662,13 @@ private fun AdminPasswordCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (accounts.isNotEmpty()) {
+                        BoundAccountDot(
+                            size = 14.dp,
+                            description = "Привязан аккаунт ${formatBoundProviders(accounts.keys)}",
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                    }
                     Text(
                         titleText,
                         style = MaterialTheme.typography.titleMedium,
@@ -616,9 +691,10 @@ private fun AdminPasswordCard(
         }
 
         // Настройки конфига отдельными строками на всю ширину: ничего не обрезается.
+        val emptyAccountLabel = if (bindingsLoaded) "нет" else "…"
         Row(Modifier.fillMaxWidth()) {
-            InfoStat(label = "Аккаунт VK", value = accounts["vk"] ?: "нет", modifier = Modifier.weight(1f))
-            InfoStat(label = "Аккаунт MAX", value = accounts["max"] ?: "нет", modifier = Modifier.weight(1f))
+            InfoStat(label = "Аккаунт VK", value = accounts["vk"] ?: emptyAccountLabel, modifier = Modifier.weight(1f))
+            InfoStat(label = "Аккаунт MAX", value = accounts["max"] ?: emptyAccountLabel, modifier = Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth()) {
             InfoStat(label = "Выход по умолчанию", value = exit, modifier = Modifier.weight(1f))
@@ -696,6 +772,8 @@ private fun PasswordFormSheet(
     failure: String = "",
     onDismiss: () -> Unit,
     initialAccounts: Map<String, String> = emptyMap(),
+    bindingsLoaded: Boolean = true,
+    bindingsError: String? = null,
     exits: List<ServerExit> = emptyList(),
     initialExit: String = "",
     initialDefault: String = "",
@@ -768,7 +846,14 @@ private fun PasswordFormSheet(
             }
 
             if (server != null) {
-                AccountSlots(server, accounts, provider, !saving, { accounts = it }, { provider = it })
+                AccountSlots(server, accounts, provider, !saving && (!isEdit || bindingsLoaded), { accounts = it }, { provider = it })
+                if (isEdit && !bindingsLoaded) {
+                    Text(
+                        bindingsError ?: "Привязки аккаунтов ещё загружаются — изменение аккаунтов временно недоступно.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 MrttChoice("Выходной IP", exit, listOf("" to "Как на сервере", EXIT_DIRECT to "Этот сервер") +
                     exits.map { it.id to it.name }, !saving) { exit = it }
                 if (isEdit && accounts.isNotEmpty()) Text("Для выбранных аккаунтов будет создана новая ссылка.",
@@ -807,6 +892,9 @@ private fun PasswordDetailsSheet(
     peerPort: Int,
     adminPassword: String,
     access: String,
+    accounts: Map<String, String> = emptyMap(),
+    bindingsLoaded: Boolean = true,
+    defaultProvider: String = "",
     onDismiss: () -> Unit,
     onEntryUpdated: (AdminApiClient.AdminPassword) -> Unit,
     onError: (String) -> Unit,
@@ -817,7 +905,7 @@ private fun PasswordDetailsSheet(
     val clipboard = LocalClipboardManager.current
     var unbindingDeviceId by remember(entry.password) { mutableStateOf<String?>(null) }
 
-    val link by produceState<String?>(null, entry, host, peerPort) {
+    val link by produceState<String?>(null, entry, host, peerPort, access) {
         value = withContext(Dispatchers.IO) {
             accessProfileLink(entry, host, peerPort, access)
         }
@@ -838,6 +926,36 @@ private fun PasswordDetailsSheet(
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
             InfoStat(label = "Пароль", value = entry.password)
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (accounts.isNotEmpty()) {
+                    BoundAccountDot(size = 12.dp, description = "Привязан аккаунт ${formatBoundProviders(accounts.keys)}")
+                }
+                Text(
+                    when {
+                        accounts.isNotEmpty() -> "Привязанный серверный аккаунт"
+                        bindingsLoaded -> "Серверная привязка: нет"
+                        else -> "Серверная привязка: загрузка…"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (accounts.isNotEmpty()) MRTTColors.connected else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val emptyAccount = if (bindingsLoaded) "нет" else "…"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                InfoStat(label = "Аккаунт VK", value = accounts["vk"] ?: emptyAccount, modifier = Modifier.weight(1f))
+                InfoStat(label = "Аккаунт MAX", value = accounts["max"] ?: emptyAccount, modifier = Modifier.weight(1f))
+            }
+            if (accounts.isNotEmpty() && (defaultProvider == "vk" || defaultProvider == "max")) {
+                InfoStat(label = "Сервис по умолчанию", value = defaultProvider.uppercase())
+            }
             Spacer(modifier = Modifier.height(4.dp))
 
             Row(
@@ -934,12 +1052,26 @@ internal fun accessProfileLink(entry: AdminApiClient.AdminPassword, host: String
  * Что кладётся в ссылку конфига, чтобы получать TURN без прямой связи с VPS:
  * отпечаток сертификата API и параметры DNS-туннеля, если он установлен.
  */
-internal fun serverAccessJson(server: ManagedServer, provider: String? = null): String {
+internal fun serverAccessJson(
+    server: ManagedServer,
+    provider: String? = null,
+    boundProviders: Collection<String>? = null,
+): String {
     if (server.adminCertPin.isBlank()) return ""
     val access = org.json.JSONObject().put("pin", server.adminCertPin)
     // Порт API, если он не стандартный: по нему приложение получает TURN от сервера.
     if (server.apiPort != BINDING_PORT) access.put("bp", server.apiPort)
-    if (provider == "vk" || provider == "max") access.put("prov", provider)
+    val validBound = boundProviders
+        ?.mapNotNull { it.takeIf { p -> p == "vk" || p == "max" } }
+        ?.distinct()
+        ?.sortedBy { if (it == "vk") 0 else 1 }
+    val effectiveProvider = if (validBound != null) {
+        provider?.takeIf { it in validBound } ?: validBound.firstOrNull()
+    } else {
+        provider?.takeIf { it == "vk" || it == "max" }
+    }
+    if (effectiveProvider != null) access.put("prov", effectiveProvider)
+    if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
     if (server.dnsDomain.isNotBlank() && server.dnsKey.isNotBlank()) access.put("dns", server.dnsDomain).put("dk", server.dnsKey)
     return access.toString()
 }
@@ -1021,7 +1153,12 @@ private fun ApplyAccountsToAllCard(
                             val days = if (entry.expiresAt == 0L) 365 else
                                 ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
                             bindConfigAccounts(context, server, accounts, days, entry.password)
-                            setConfigDefaultProvider(context, server, entry.password, provider)
+                            if (accounts.isNotEmpty()) {
+                                val chosenProvider = if (provider in accounts) provider else accounts.keys.first()
+                                setConfigDefaultProvider(context, server, entry.password, chosenProvider)
+                            } else {
+                                clearConfigDefaultProvider(context, server, entry.password)
+                            }
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (_: Exception) {

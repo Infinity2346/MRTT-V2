@@ -118,7 +118,15 @@ internal data class ProfileTurnBindings(
         val managed = managedProviders(previous)
         if (managed.isEmpty()) return this
         val fresh = checkNotNull(deriveProfileBindings(updated, active.peer, selected))
-        return copy(derivedProviders = managed, grants = grants.map { saved ->
+        val prevBound = serverAccessBoundProviders(previous.serverAccess)
+        val nextBound = serverAccessBoundProviders(updated.serverAccess)
+        val nextServerSelected = if (nextBound != null && nextBound.isEmpty() && prevBound != nextBound &&
+            grants.all { it.provider in managed }) {
+            false
+        } else {
+            serverSelected
+        }
+        return copy(serverSelected = nextServerSelected, derivedProviders = managed, grants = grants.map { saved ->
             if (saved.provider in managed) fresh.grants.first { it.provider == saved.provider } else saved
         })
     }
@@ -160,6 +168,63 @@ private fun deriveProfileBindings(profile: ConnectionProfile, peer: String, prov
             .put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey).toString())
     }
     return ProfileTurnBindings(provider, grants, serverSelected = false, derivedProviders = setOf("vk", "max"))
+}
+
+/**
+ * Провайдеры серверной привязки, явно указанные в serverAccess ("bound").
+ * null — старая ссылка без поля "bound".
+ */
+internal fun serverAccessBoundProviders(serverAccess: String): Set<String>? {
+    if (serverAccess.isBlank()) return null
+    val access = runCatching { JSONObject(serverAccess) }.getOrNull() ?: return null
+    if (!access.has("bound")) return null
+    val array = access.optJSONArray("bound") ?: return emptySet()
+    return buildSet {
+        for (i in 0 until array.length()) {
+            when (val item = array.optString(i)) {
+                "vk", "max" -> add(item)
+            }
+        }
+    }
+}
+
+/** Нужно ли автоматически включать «Серверную привязку» при первом импорте ссылки с serverAccess. */
+internal fun shouldAutoSelectServerBinding(serverAccess: String): Boolean {
+    if (serverAccess.isBlank()) return false
+    val access = runCatching { JSONObject(serverAccess) }.getOrNull() ?: return false
+    if (access.optString("dk").isBlank()) return false
+    val bound = serverAccessBoundProviders(serverAccess)
+    if (bound != null) return bound.isNotEmpty()
+    // Старые ссылки без "bound": включаем привязку только если сервер явно указал сервис по умолчанию.
+    return access.optString("prov").let { it == "vk" || it == "max" }
+}
+
+/**
+ * Провайдеры привязанного серверного аккаунта для отображения в UI (индикатор и подпись).
+ * Пустой список — у конфига нет привязанного серверного аккаунта.
+ */
+internal fun displayBoundProviders(serverAccess: String, stored: ProfileTurnBindings?): List<String> {
+    val explicitGrants = if (stored != null && stored.derivedProviders != null) {
+        stored.grants.filter { it.provider !in stored.derivedProviders }.map { it.provider }
+    } else {
+        emptyList()
+    }
+    val declared = serverAccessBoundProviders(serverAccess)
+    val providers = when {
+        declared != null -> declared + explicitGrants
+        explicitGrants.isNotEmpty() -> explicitGrants
+        stored != null && stored.serverSelected -> {
+            val prov = runCatching { JSONObject(serverAccess).optString("prov") }.getOrNull()
+                ?.takeIf { it == "vk" || it == "max" }
+            when {
+                prov != null -> listOf(prov)
+                stored.derivedProviders == null -> stored.grants.map { it.provider }
+                else -> listOf(stored.selected)
+            }
+        }
+        else -> emptyList()
+    }
+    return providers.distinct().sortedBy { if (it == "vk") 0 else 1 }
 }
 
 internal class TurnBindings(context: Context) {
@@ -238,13 +303,19 @@ internal class TurnBindings(context: Context) {
 
     /**
      * Сервис по умолчанию из ссылки применяется при импорте и когда сервер его сменил.
-     * Первый импорт ссылки с MDTT ещё включает серверную привязку; уже настроенную не трогает.
+     * Первый импорт включает серверную привязку только если в ссылке реально привязан аккаунт (VK/MAX)
+     * и настроен MDTT; уже настроенную привязку не трогает.
      */
     suspend fun adoptServerAccess(profileId: String) {
         val profile = profiles.getProfileOnce(profileId) ?: return
         val access = runCatching { JSONObject(profile.serverAccess) }.getOrNull() ?: return
-        access.optString("prov").takeIf { it == "vk" || it == "max" }?.let { settings.adoptServerProvider(profileId, it) }
-        if (access.optString("dk").isBlank() || profiles.encryptedBinding(profileId) != null) return
+        val bound = serverAccessBoundProviders(profile.serverAccess)
+        val provider = access.optString("prov").takeIf { it == "vk" || it == "max" }
+            ?.takeIf { bound == null || it in bound }
+            ?: bound?.sortedBy { if (it == "vk") 0 else 1 }?.firstOrNull()
+        provider?.let { settings.adoptServerProvider(profileId, it) }
+        if (profiles.encryptedBinding(profileId) != null) return
+        if (!shouldAutoSelectServerBinding(profile.serverAccess)) return
         val options = derivedOptions(profileId, profile.peer) ?: return
         profiles.initDerivedBinding(profile, secrets.encrypt(options.copy(serverSelected = true).encode()))
     }

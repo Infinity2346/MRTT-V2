@@ -39,6 +39,8 @@ object AdminApiClient {
         val subscriptionSlots: List<String> = emptyList(),
         /** Группа конфига (её правило маршрутизации), пусто — без группы. */
         val groupId: String = "",
+        /** Привязки серверных аккаунтов (vk/max -> id); null — старый сервер без этого поля или ошибка чтения. */
+        val bindings: Map<String, String>? = null,
     )
 
     sealed class Result<out T> {
@@ -131,6 +133,18 @@ object AdminApiClient {
             rawPort = o.optInt("raw_port", 0),
             directPort = o.optInt("direct_port", 0),
             groupId = o.optString("group_id", ""),
+            bindings = if (o.optBoolean("bindings_known", false)) {
+                o.optJSONObject("bindings")?.let { obj ->
+                    buildMap {
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            val value = obj.optString(key, "")
+                            if (value.isNotBlank()) put(key, value)
+                        }
+                    }
+                }.orEmpty()
+            } else null,
         )
     }
 

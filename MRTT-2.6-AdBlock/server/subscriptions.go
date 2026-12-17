@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"log"
 	"maps"
 	"net/http"
 	"slices"
@@ -168,6 +169,16 @@ func subscriptionViewsLocked() []managedSubscriptionView {
 	return views
 }
 
+func attachSubscriptionBindings(path string, views []managedSubscriptionView) {
+	var ptrs []*adminPasswordView
+	for i := range views {
+		for j := range views[i].Members {
+			ptrs = append(ptrs, &views[i].Members[j].adminPasswordView)
+		}
+	}
+	attachPasswordBindings(path, ptrs...)
+}
+
 func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		managedSubscription
@@ -181,9 +192,18 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dbMutex.Lock()
-	defer dbMutex.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			dbMutex.Unlock()
+		}
+	}()
 	if r.Method == http.MethodGet {
-		writeAdminJSON(w, http.StatusOK, map[string]any{"subscriptions": subscriptionViewsLocked()})
+		views := subscriptionViewsLocked()
+		locked = false
+		dbMutex.Unlock()
+		attachSubscriptionBindings(turnBindingsPath, views)
+		writeAdminJSON(w, http.StatusOK, map[string]any{"subscriptions": views})
 		return
 	}
 	in.ID = strings.TrimSpace(in.ID)
@@ -341,7 +361,9 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	removed := make([]string, 0, len(existing))
 	for _, pass := range existing {
+		removed = append(removed, pass)
 		for _, id := range entryDeviceIDs(db.Passwords[pass]) {
 			if owner, valid := deviceOwnerIDLocked(id); valid && owner == wrapKeyID(pass) {
 				delete(next.Devices, id)
@@ -388,5 +410,14 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 			serverWrapKeys.RemovePassword(pass)
 		}
 	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"subscriptions": subscriptionViewsLocked()})
+	views := subscriptionViewsLocked()
+	locked = false
+	dbMutex.Unlock()
+	if len(removed) > 0 {
+		if err := revokeConfigBindings(turnBindingsPath, removed...); err != nil {
+			log.Printf("[TURN] Не удалось удалить привязки удалённых участников подписки: %v", err)
+		}
+	}
+	attachSubscriptionBindings(turnBindingsPath, views)
+	writeAdminJSON(w, http.StatusOK, map[string]any{"subscriptions": views})
 }

@@ -19,16 +19,44 @@ func goDNSIsDoH(arg string) bool {
 
 func goDoHEndpointsForPreset(preset string) []string {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "doh-yandex-safe":
+		return []string{"https://safe.dot.dns.yandex.net/dns-query"}
+	case "doh-yandex-family":
+		return []string{"https://family.dot.dns.yandex.net/dns-query"}
+	case "doh-comss":
+		return []string{"https://dns.comss.one/dns-query"}
 	case "doh-cloudflare":
 		return []string{
 			"https://1.1.1.1/dns-query",
 			"https://cloudflare-dns.com/dns-query",
 		}
+	case "doh-cloudflare-security":
+		return []string{"https://security.cloudflare-dns.com/dns-query"}
 	case "doh-google":
 		return []string{
 			"https://8.8.8.8/dns-query",
 			"https://dns.google/dns-query",
 		}
+	case "doh-quad9":
+		return []string{"https://dns.quad9.net/dns-query"}
+	case "doh-adguard":
+		return []string{"https://dns.adguard-dns.com/dns-query"}
+	case "doh-adguard-unfiltered":
+		return []string{"https://unfiltered.adguard-dns.com/dns-query"}
+	case "doh-mullvad":
+		return []string{"https://dns.mullvad.net/dns-query"}
+	case "doh-mullvad-adblock":
+		return []string{"https://adblock.dns.mullvad.net/dns-query"}
+	case "doh-opendns":
+		return []string{"https://doh.opendns.com/dns-query"}
+	case "doh-dns-sb":
+		return []string{"https://doh.dns.sb/dns-query"}
+	case "doh-controld":
+		return []string{"https://freedns.controld.com/p0"}
+	case "doh-controld-p2":
+		return []string{"https://freedns.controld.com/p2"}
+	case "doh-alidns":
+		return []string{"https://dns.alidns.com/dns-query"}
 	default:
 		return []string{
 			"https://77.88.8.8/dns-query",
@@ -97,6 +125,14 @@ func dohHostHeader(endpoint string) string {
 		return "dns.google"
 	case "77.88.8.8", "77.88.8.1":
 		return "common.dot.dns.yandex.net"
+	case "9.9.9.9", "149.112.112.112":
+		return "dns.quad9.net"
+	case "94.140.14.14", "94.140.15.15":
+		return "dns.adguard-dns.com"
+	case "185.222.222.222", "45.11.45.11":
+		return "doh.dns.sb"
+	case "223.5.5.5", "223.6.6.6":
+		return "dns.alidns.com"
 	default:
 		return ""
 	}

@@ -317,18 +317,25 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
             }
         } ?: searched
         matchingApps.sortedWith(
-            compareByDescending<AppItem> { it.packageName in selectedPackages }
+            compareByDescending<AppItem> { it.packageName in selectedPackages || it.packageName in appModes }
                 .thenBy { it.name.lowercase(Locale.getDefault()) }
                 .thenBy { it.packageName }
         )
     }
 
     if (pane == ExceptionsPane.Overview) {
+        val configuredApps = selectedPackages + appModes.keys
+        val primaryApps = configuredApps.count { pkg ->
+            val mode = AppModes.effective(pkg, selectedPackages, isWhitelist, appModes) ?: return@count false
+            if (isWhitelist) AppModes.usesTunnel(mode) else !AppModes.usesTunnel(mode)
+        }
+        val extraModeApps = configuredApps.size - primaryApps
         RoutingOverview(
             appsListName = if (isWhitelist) "Белый список" else "Чёрный список",
             domainsListName = if (routeWhitelist) "Белый список" else "Чёрный список",
             addressesListName = if (addressWhitelist) "Белый список" else "Чёрный список",
-            apps = selectedPackages.size,
+            apps = primaryApps,
+            extraModeApps = extraModeApps,
             domains = bypassRules.count { !BypassRoutes.isAddressRule(it) },
             addresses = bypassRules.count { BypassRoutes.isAddressRule(it) },
             busy = shareBusy || bypassBusy,
@@ -614,8 +621,8 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                     fontWeight = FontWeight.Medium
                                 )
                                 Text(
-                                    if (isWhitelist) "БС: только выбранные через VPN"
-                                    else "ЧС: выбранные мимо VPN",
+                                    if (isWhitelist) "БС: выбранные — через VPN или по своему режиму"
+                                    else "ЧС: выбранные — мимо VPN или по своему режиму",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.onSurfaceVariant
                                 )
@@ -699,15 +706,10 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                         } else null,
                                         onLongPress = { modeApp = app },
                                         onClick = {
-                                            val newList = if (isSelected) {
-                                                selectedPackages - app.packageName
-                                            } else {
-                                                selectedPackages + app.packageName
-                                            }
                                             scope.launch {
-                                                // Явный режим сбрасываем: флажок снова задаёт поведение по умолчанию.
-                                                settingsStore.clearAppMode(app.packageName)
-                                                settingsStore.saveExcludedApps(newList.joinToString(","))
+                                                // При установке галочки сохраняем явно выбранный режим (например, «Только AdBlock»);
+                                                // при снятии — убираем приложение и сбрасываем его режим.
+                                                settingsStore.toggleAppSelection(app.packageName)
                                             }
                                         }
                                     )
@@ -751,12 +753,9 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                 ?: if (isWhitelist) AppModes.DIRECT else AppModes.TUNNEL_ADBLOCK,
             onSelect = { mode ->
                 scope.launch {
-                    settingsStore.saveAppMode(app.packageName, mode)
-                    // Флажок в списке согласуем с режимом: «выбрано» = не совпадает с поведением остальных.
-                    val inTunnel = AppModes.usesTunnel(mode)
-                    val shouldSelect = if (isWhitelist) inTunnel else !inTunnel
-                    val updated = if (shouldSelect) selectedPackages + app.packageName else selectedPackages - app.packageName
-                    settingsStore.saveExcludedApps(updated.joinToString(","))
+                    // Сохраняем выбранный режим и сразу отмечаем приложение галочкой,
+                    // чтобы пользователь видел его активным и не сбрасывал режим повторным нажатием.
+                    settingsStore.saveAppModeSelection(app.packageName, mode)
                 }
             },
             onClose = { modeApp = null },
@@ -1271,6 +1270,7 @@ private fun RoutingOverview(
     domainsListName: String,
     addressesListName: String,
     apps: Int,
+    extraModeApps: Int = 0,
     domains: Int,
     addresses: Int,
     busy: Boolean,
@@ -1280,12 +1280,16 @@ private fun RoutingOverview(
     onImport: () -> Unit,
 ) {
     fun direction(name: String) = if (name == "Белый список") "через VPN" else "мимо VPN"
+    val appsSummary = buildString {
+        append("$appsListName: $apps ${direction(appsListName)}")
+        if (extraModeApps > 0) append(" · ещё $extraModeApps с особым режимом")
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        RoutingCard("Маршрутизация приложений", "$appsListName: $apps ${direction(appsListName)}", Icons.Filled.Apps, "Список приложений", onApps)
+        RoutingCard("Маршрутизация приложений", appsSummary, Icons.Filled.Apps, "Список приложений", onApps)
         RoutingCard("Маршрутизация доменов", "$domainsListName: $domains ${direction(domainsListName)}", Icons.Filled.Language, "Список доменов", onRoutes)
         RoutingCard("Маршрутизация адресов", "$addressesListName: $addresses ${direction(addressesListName)}", Icons.Filled.Dns, "Список адресов", onRoutes)
         AppSectionCard(verticalArrangement = Arrangement.spacedBy(12.dp)) {

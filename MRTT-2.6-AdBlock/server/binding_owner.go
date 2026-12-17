@@ -70,9 +70,12 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 	result := make(map[string]string)
 	now := time.Now()
 	passwordID := wrapKeyID(request.Password)
+	vkDigest := configBindingDigest("vk", request.Password)
+	maxDigest := configBindingDigest("max", request.Password)
 	for key, grant := range registry.Grants {
-		// The config's accounts are replaced as a whole; an empty list unbinds it.
-		if grant.ExpiresAt <= now.Unix() || grant.PasswordID == passwordID {
+		// The config's accounts are replaced as a whole; an empty list unbinds it
+		// (including any legacy grant stored under the derived key without PasswordID).
+		if grant.ExpiresAt <= now.Unix() || grant.PasswordID == passwordID || key == vkDigest || key == maxDigest {
 			delete(registry.Grants, key)
 		}
 	}
@@ -153,6 +156,60 @@ func bindingSecret(provider, password string) [32]byte {
 	return sha256.Sum256([]byte("mrtt-turn-binding\x00" + provider + "\x00" + password))
 }
 
+func configBindingDigest(provider, password string) string {
+	secret := bindingSecret(provider, password)
+	digest := sha256.Sum256(secret[:])
+	return hex.EncodeToString(digest[:])
+}
+
+// revokeConfigBindings removes any grants belonging to the given config passwords
+// (by PasswordID or legacy derived-key digest) so deleted or newly issued configs
+// never inherit stale server accounts.
+func revokeConfigBindings(path string, passwords ...string) error {
+	if path == "" || len(passwords) == 0 {
+		return nil
+	}
+	ids := make(map[string]bool, len(passwords))
+	digests := make(map[string]bool, len(passwords)*2)
+	for _, password := range passwords {
+		if password == "" {
+			continue
+		}
+		ids[wrapKeyID(password)] = true
+		digests[configBindingDigest("vk", password)] = true
+		digests[configBindingDigest("max", password)] = true
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	lock, err := lockServerFileWait(path+".lock", 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	registry, err := readBindingRegistry(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	changed := false
+	for key, grant := range registry.Grants {
+		if (grant.PasswordID != "" && ids[grant.PasswordID]) || digests[key] {
+			delete(registry.Grants, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return writeBindingRegistry(path, registry)
+}
+
 // migrateBindingKeys moves grants issued with random keys (the old links) under
 // the key derived from their config password, so the app finds them from an
 // ordinary config link. Grants whose password is gone are left untouched.
@@ -211,11 +268,27 @@ func listConfigBindings(path string, input io.Reader) ([]map[string]string, erro
 	if json.NewDecoder(io.LimitReader(input, 1<<20)).Decode(&request) != nil || len(request.Passwords) > 4096 {
 		return nil, errors.New("invalid binding list request")
 	}
-	result := make([]map[string]string, len(request.Passwords))
-	index := make(map[string]int, len(request.Passwords))
-	for i, password := range request.Passwords {
+	return lookupConfigBindings(path, request.Passwords)
+}
+
+func lookupConfigBindings(path string, passwords []string) ([]map[string]string, error) {
+	result := make([]map[string]string, len(passwords))
+	byID := make(map[string][]int, len(passwords))
+	byDigest := make(map[string][]int, len(passwords)*2)
+	for i, password := range passwords {
 		result[i] = map[string]string{}
-		index[wrapKeyID(password)] = i
+		if password == "" {
+			continue
+		}
+		id := wrapKeyID(password)
+		byID[id] = append(byID[id], i)
+		vkDigest := configBindingDigest("vk", password)
+		maxDigest := configBindingDigest("max", password)
+		byDigest[vkDigest] = append(byDigest[vkDigest], i)
+		byDigest[maxDigest] = append(byDigest[maxDigest], i)
+	}
+	if path == "" || len(passwords) == 0 {
+		return result, nil
 	}
 	registry, err := readBindingRegistry(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -225,8 +298,17 @@ func listConfigBindings(path string, input io.Reader) ([]map[string]string, erro
 		return nil, err
 	}
 	now := time.Now().Unix()
-	for _, grant := range registry.Grants {
-		if i, ok := index[grant.PasswordID]; ok && grant.PasswordID != "" && grant.ExpiresAt > now {
+	for key, grant := range registry.Grants {
+		if grant.Account == "" || grant.ExpiresAt <= now {
+			continue
+		}
+		var indices []int
+		if grant.PasswordID != "" {
+			indices = byID[grant.PasswordID]
+		} else {
+			indices = byDigest[key]
+		}
+		for _, i := range indices {
 			result[i][grant.Provider] = grant.Account
 		}
 	}

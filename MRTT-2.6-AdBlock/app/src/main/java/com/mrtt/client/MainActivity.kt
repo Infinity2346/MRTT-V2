@@ -331,8 +331,14 @@ fun MainScreen(
     val servers by serversStore.servers.collectAsStateWithLifecycle<List<ManagedServer>?>(null)
     val profilesStore = remember(context) { ProfilesStore(context) }
     val profileList by remember(profilesStore, settingsStore) {
-        combine(profilesStore.profiles, profilesStore.groups, profilesStore.subscriptions, settingsStore.currentProfileId) {
-            profiles, groups, subscriptions, active -> ProfileListState(profiles, groups, subscriptions, active)
+        combine(
+            profilesStore.profiles,
+            profilesStore.groups,
+            profilesStore.subscriptions,
+            settingsStore.currentProfileId,
+            profilesStore.boundProvidersByProfile,
+        ) { profiles, groups, subscriptions, active, boundProviders ->
+            ProfileListState(profiles, groups, subscriptions, active, boundProviders)
         }
     }.collectAsStateWithLifecycle<ProfileListState?>(null)
     val hideProfileAddress by settingsStore.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)

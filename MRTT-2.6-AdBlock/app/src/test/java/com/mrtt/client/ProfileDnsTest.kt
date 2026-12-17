@@ -45,4 +45,36 @@ class ProfileDnsTest {
         assertEquals(addresses, SettingsStore.profileMdttResolvers(profile))
         assertEquals("custom" to "https://dns.google/dns-query", profileDnsChoice("doh:https://dns.google/dns-query"))
     }
+
+    @Test
+    fun expandedDnsPresetsNormalizeAndExposeResolvers() {
+        val ids = SettingsStore.DNS_PRESETS.map { it.id }
+        assertEquals(ids.distinct(), ids)
+        assertEquals("nsdi", SettingsStore.normalizeGoDnsPreset("NSDI"))
+        assertEquals("195.208.4.1,195.208.5.1", SettingsStore.mdttResolversFor("nsdi"))
+        assertEquals("adguard", SettingsStore.profileGoDnsArg("adguard"))
+        assertEquals("94.140.14.14,94.140.15.15", SettingsStore.profileMdttResolvers("adguard"))
+        assertEquals("doh-controld-p2", SettingsStore.normalizeGoDnsPreset("doh-controld-p2"))
+        assertEquals(
+            listOf("https://freedns.controld.com/p2"),
+            SettingsStore.goDnsDisplay("doh-controld-p2").servers,
+        )
+        assertEquals(
+            "https://adblock.dns.mullvad.net/dns-query",
+            SettingsStore.mdttResolversFor("doh-mullvad-adblock"),
+        )
+        // Сохраняем прежний формат отображения для трёх исходных DoH-пресетов.
+        assertEquals(listOf("common.dot.dns.yandex.net"), SettingsStore.goDnsDisplay("doh-yandex").servers)
+        assertEquals(listOf("cloudflare-dns.com"), SettingsStore.goDnsDisplay("doh-cloudflare").servers)
+        assertEquals(listOf("dns.google"), SettingsStore.goDnsDisplay("doh-google").servers)
+        // Все встроенные пресеты присутствуют в dnsOptions.
+        val optionIds = com.mrtt.client.ui.dnsOptions.map { it.first }.toSet()
+        for (preset in SettingsStore.DNS_PRESETS) {
+            assertEquals(true, preset.id in optionIds)
+            assertEquals(preset.id, SettingsStore.normalizeGoDnsPreset(preset.id))
+            assertEquals(preset.isDoh, SettingsStore.isDohGoDnsPreset(preset.id))
+            assertEquals(preset.id, SettingsStore.profileGoDnsArg(preset.id))
+            assertEquals(preset.addresses.joinToString(","), SettingsStore.mdttResolversFor(preset.id))
+        }
+    }
 }

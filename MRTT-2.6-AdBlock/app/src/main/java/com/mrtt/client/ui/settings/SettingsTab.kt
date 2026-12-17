@@ -42,6 +42,7 @@ import kotlin.math.roundToInt
 internal class TransportDetails {
     var bindingResult by mutableStateOf<Result<ProfileTurnBindings?>?>(null)
     var hasMdtt by mutableStateOf(false)
+    var serverAccess by mutableStateOf("")
     var maxGroup by mutableStateOf<String?>(null)
     var vkSignedIn by mutableStateOf(false)
     var vkId by mutableStateOf<String?>(null)
@@ -63,15 +64,16 @@ internal fun rememberTransportDetails(profileId: String, endpoint: String): Tran
         details.vkSignedIn = signedIn
         details.vkId = vkId
         profiles.transportBindingChanges(profileId).collectLatest {
-            val (bindings, hasMdtt) = withContext(Dispatchers.IO) {
+            val (bindings, access, hasMdtt) = withContext(Dispatchers.IO) {
                 val options = runCatching { TurnBindings(context).storedOptions(profileId, endpoint) }
+                val rawAccess = profiles.getProfileOnce(profileId)?.serverAccess.orEmpty()
                 val available = runCatching {
-                    org.json.JSONObject(profiles.getProfileOnce(profileId)?.serverAccess.orEmpty())
-                        .optString("dk").isNotBlank()
+                    org.json.JSONObject(rawAccess).optString("dk").isNotBlank()
                 }.getOrDefault(false)
-                options to available
+                Triple(options, rawAccess, available)
             }
             details.bindingResult = bindings
+            details.serverAccess = access
             details.hasMdtt = hasMdtt
             details.loaded = true
         }
@@ -174,12 +176,30 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     }
                 },
             )
+            val declaredBound = remember(details.serverAccess) { serverAccessBoundProviders(details.serverAccess) }
+            val boundProviders = remember(details.serverAccess, bindings) { displayBoundProviders(details.serverAccess, bindings) }
+            if (boundProviders.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BoundAccountDot(size = 12.dp, description = "Привязан аккаунт ${formatBoundProviders(boundProviders)}")
+                    Text(
+                        "Серверная привязка в профиле: ${formatBoundProviders(boundProviders)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MRTTColors.connected,
+                    )
+                }
+            }
             val warning = when {
                 pendingSource != null -> null
                 ready && !hasMdtt -> "Серверная привязка работает через MDTT. Попросите у владельца сервера новую ссылку на конфиг."
                 bindingResult?.isFailure == true -> "Не удалось прочитать привязку. Импортируйте ссылку повторно."
                 serverSelected && !bindingMatches -> "Серверный доступ выдан на другой адрес или порт."
                 binding == null && serverSelected -> "В ссылке нет привязки ${provider.uppercase()}."
+                serverSelected && declaredBound != null && provider !in declaredBound ->
+                    "В ссылке конфига не указан серверный аккаунт ${provider.uppercase()}. Если владелец привязал его позже, нажмите «Проверить привязку»."
                 else -> null
             }
             warning?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -406,10 +426,11 @@ private fun SocksOptions(store: SettingsStore, enabled: Boolean) {
     }
 }
 
-/** Через какие DNS-серверы MDTT получает TURN, когда VPS напрямую недоступен. */
-internal val dnsOptions = listOf("operator" to "Оператор", "yandex" to "Яндекс", "cloudflare" to "Cloudflare",
-    "google" to "Google", "doh-yandex" to "Яндекс (DoH)", "doh-cloudflare" to "Cloudflare (DoH)",
-    "doh-google" to "Google (DoH)", "custom" to "Свой DNS")
+/** Через какие DNS-серверы работают Go-клиент и MDTT (источник — SettingsStore.DNS_PRESETS). */
+internal val dnsOptions: List<Pair<String, String>> =
+    listOf("operator" to "Оператор") +
+        SettingsStore.DNS_PRESETS.map { it.id to it.label } +
+        ("custom" to "Свой DNS")
 
 @Composable
 private fun MdttDnsChoice(store: SettingsStore, enabled: Boolean) {
@@ -442,7 +463,27 @@ private fun DnsChoice(title: String, preset: String, custom: String, enabled: Bo
     MrttChoice(title, preset, dnsOptions, enabled) {
         if (it == "custom") editing = true else save(it, null)
     }
+    val presetSummary = remember(preset) { SettingsStore.dnsPresetById(preset)?.addresses?.joinToString(", ") }
+    if (!presetSummary.isNullOrBlank()) {
+        Text(
+            presetSummary,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(bottom = 2.dp),
+        )
+    }
     if (preset == "custom") {
+        if (custom.isNotBlank()) {
+            Text(
+                custom,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         TextButton(enabled = enabled, onClick = { editing = true }) { Text("Изменить адрес DNS") }
     }
     if (editing) {

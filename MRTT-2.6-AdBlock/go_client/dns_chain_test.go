@@ -245,6 +245,22 @@ func TestBuildDNSUpstreams(t *testing.T) {
 	if ups := buildDNSUpstreams("yandex", nil); len(ups) != 2 {
 		t.Fatalf("no network DNS: only the preset; got %+v", ups)
 	}
+
+	if got := goDNSServersForPreset("nsdi"); len(got) != 2 || got[0] != "195.208.4.1:53" {
+		t.Fatalf("nsdi preset mismatch: %v", got)
+	}
+	if got := goDNSServersForPreset("adguard"); len(got) != 2 || got[0] != "94.140.14.14:53" {
+		t.Fatalf("adguard preset mismatch: %v", got)
+	}
+	if got := goDoHEndpointsForPreset("doh-controld-p2"); len(got) != 1 || got[0] != "https://freedns.controld.com/p2" {
+		t.Fatalf("doh-controld-p2 preset mismatch: %v", got)
+	}
+	if got := goDoHEndpointsForPreset("doh-mullvad-adblock"); len(got) != 1 || got[0] != "https://adblock.dns.mullvad.net/dns-query" {
+		t.Fatalf("doh-mullvad-adblock preset mismatch: %v", got)
+	}
+	if ep, ok := normalizeDoHEndpoint("https://freedns.controld.com/p0"); !ok || ep != "https://freedns.controld.com/p0" {
+		t.Fatalf("normalizeDoHEndpoint dropped /p0 path: %q %v", ep, ok)
+	}
 }
 
 func TestCustomDNSAcceptsMixedTransports(t *testing.T) {

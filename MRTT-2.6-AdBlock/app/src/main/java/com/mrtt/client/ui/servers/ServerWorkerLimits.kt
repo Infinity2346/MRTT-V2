@@ -27,3 +27,10 @@ internal suspend fun loadWorkerLimits(context: Context, server: ManagedServer, p
 internal suspend fun setConfigDefaultProvider(context: Context, server: ManagedServer, password: String, provider: String) {
     limitsRequest(context, server, JSONObject().put("op", "default").put("password", password).put("provider", provider))
 }
+
+/** Снимает сервис по умолчанию, когда у конфига отвязаны все аккаунты (на старом сервере безопасно игнорируется). */
+internal suspend fun clearConfigDefaultProvider(context: Context, server: ManagedServer, password: String) {
+    runCatching {
+        limitsRequest(context, server, JSONObject().put("op", "default").put("password", password).put("provider", ""))
+    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+}

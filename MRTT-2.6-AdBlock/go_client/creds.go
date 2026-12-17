@@ -800,10 +800,44 @@ func GetCreds(ctx context.Context, link string, streamID int) (string, string, [
 
 func goDNSServersForPreset(preset string) []string {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "yandex-safe":
+		return []string{"77.88.8.88:53", "77.88.8.2:53"}
+	case "yandex-family":
+		return []string{"77.88.8.7:53", "77.88.8.3:53"}
+	case "nsdi":
+		return []string{"195.208.4.1:53", "195.208.5.1:53"}
+	case "msk-ix":
+		return []string{"62.76.76.62:53", "62.76.62.76:53"}
+	case "skydns":
+		return []string{"193.58.251.251:53"}
+	case "comss":
+		return []string{"83.220.169.155:53", "212.109.195.93:53"}
 	case "cloudflare":
 		return []string{"1.1.1.1:53", "1.0.0.1:53"}
+	case "cloudflare-security":
+		return []string{"1.1.1.2:53", "1.0.0.2:53"}
 	case "google":
 		return []string{"8.8.8.8:53", "8.8.4.4:53"}
+	case "quad9":
+		return []string{"9.9.9.9:53", "149.112.112.112:53"}
+	case "adguard":
+		return []string{"94.140.14.14:53", "94.140.15.15:53"}
+	case "adguard-unfiltered":
+		return []string{"94.140.14.140:53", "94.140.14.141:53"}
+	case "opendns":
+		return []string{"208.67.222.222:53", "208.67.220.220:53"}
+	case "dns-sb":
+		return []string{"185.222.222.222:53", "45.11.45.11:53"}
+	case "controld":
+		return []string{"76.76.2.0:53", "76.76.10.0:53"}
+	case "controld-p2":
+		return []string{"76.76.2.2:53", "76.76.10.2:53"}
+	case "gcore":
+		return []string{"95.85.95.85:53", "2.56.220.2:53"}
+	case "alidns":
+		return []string{"223.5.5.5:53", "223.6.6.6:53"}
+	case "cleanbrowsing":
+		return []string{"185.228.168.9:53", "185.228.169.9:53"}
 	default:
 		return []string{"77.88.8.8:53", "77.88.8.1:53"}
 	}
@@ -853,16 +887,78 @@ func goDNSLabel(arg string) string {
 		return "Свой DoH"
 	}
 	switch strings.ToLower(arg) {
+	case "yandex-safe":
+		return "Яндекс DNS (безопасный)"
+	case "yandex-family":
+		return "Яндекс DNS (семейный)"
+	case "nsdi":
+		return "НСДИ (РФ)"
+	case "msk-ix":
+		return "MSK-IX (РФ)"
+	case "skydns":
+		return "SkyDNS"
+	case "comss":
+		return "Comss.one"
 	case "cloudflare":
 		return "Cloudflare"
+	case "cloudflare-security":
+		return "Cloudflare (защита)"
 	case "google":
 		return "Google DNS"
-	case "doh-cloudflare":
-		return "Cloudflare DoH"
-	case "doh-google":
-		return "Google DoH"
+	case "quad9":
+		return "Quad9"
+	case "adguard":
+		return "AdGuard DNS"
+	case "adguard-unfiltered":
+		return "AdGuard (без фильтра)"
+	case "opendns":
+		return "OpenDNS"
+	case "dns-sb":
+		return "DNS.SB"
+	case "controld":
+		return "Control D"
+	case "controld-p2":
+		return "Control D (без рекламы)"
+	case "gcore":
+		return "Gcore DNS"
+	case "alidns":
+		return "AliDNS"
+	case "cleanbrowsing":
+		return "CleanBrowsing"
 	case "doh-yandex":
 		return "Яндекс DoH"
+	case "doh-yandex-safe":
+		return "Яндекс DoH (безопасный)"
+	case "doh-yandex-family":
+		return "Яндекс DoH (семейный)"
+	case "doh-comss":
+		return "Comss.one DoH"
+	case "doh-cloudflare":
+		return "Cloudflare DoH"
+	case "doh-cloudflare-security":
+		return "Cloudflare DoH (защита)"
+	case "doh-google":
+		return "Google DoH"
+	case "doh-quad9":
+		return "Quad9 DoH"
+	case "doh-adguard":
+		return "AdGuard DoH"
+	case "doh-adguard-unfiltered":
+		return "AdGuard DoH (без фильтра)"
+	case "doh-mullvad":
+		return "Mullvad DoH"
+	case "doh-mullvad-adblock":
+		return "Mullvad AdBlock DoH"
+	case "doh-opendns":
+		return "OpenDNS DoH"
+	case "doh-dns-sb":
+		return "DNS.SB DoH"
+	case "doh-controld":
+		return "Control D DoH"
+	case "doh-controld-p2":
+		return "Control D DoH (без рекламы)"
+	case "doh-alidns":
+		return "AliDNS DoH"
 	default:
 		return "Яндекс DNS"
 	}

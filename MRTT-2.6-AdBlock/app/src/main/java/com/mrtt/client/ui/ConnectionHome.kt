@@ -9,6 +9,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -49,6 +50,8 @@ import kotlinx.coroutines.withContext
 import com.mrtt.client.ui.mrttGlass
 import com.mrtt.client.ui.MrttDialog
 import com.mrtt.client.ui.ConnectionAdBlockCard
+import com.mrtt.client.ui.BoundAccountDot
+import com.mrtt.client.ui.formatBoundProviders
 
 @Composable
 internal fun ConnectionHome(
@@ -66,7 +69,9 @@ internal fun ConnectionHome(
     val loadedProfileId by settingsStore.currentProfileId.collectAsStateWithLifecycle<String?>(initialValue = null)
     val profilesStore = remember(context) { ProfilesStore(context) }
     val profiles by profilesStore.profiles.collectAsStateWithLifecycle<List<ConnectionProfile>?>(initialValue = null)
+    val boundByProfile by profilesStore.boundProvidersByProfile.collectAsStateWithLifecycle(initialValue = emptyMap())
     val profile = profiles?.firstOrNull { it.id == loadedProfileId }
+    val activeBound = profile?.let { boundByProfile[it.id] }.orEmpty()
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     val starting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
     val reconnecting by TunnelManager.isReconnecting.collectAsStateWithLifecycle()
@@ -147,8 +152,30 @@ internal fun ConnectionHome(
         Surface(onClick = openProfiles, modifier = Modifier.fillMaxWidth().mrttGlass(profileShape),
             shape = profileShape, color = Color.Transparent, contentColor = colors.onSurface) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
-                Text(profile?.name ?: if (loadingProfile) "" else "Профиль не выбран", style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (activeBound.isNotEmpty()) {
+                        BoundAccountDot(size = 12.dp, description = "Привязан аккаунт ${formatBoundProviders(activeBound)}")
+                    }
+                    Text(
+                        profile?.name ?: if (loadingProfile) "" else "Профиль не выбран",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (activeBound.isNotEmpty()) {
+                        Text(
+                            formatBoundProviders(activeBound),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MRTTColors.connected,
+                            maxLines = 1,
+                        )
+                    }
+                }
                 Text(if (hideAddress && profile != null && android.os.Build.VERSION.SDK_INT < 31) "••••••••"
                     else profile?.peer ?: if (loadingProfile) "" else "Нажмите, чтобы выбрать", style = MaterialTheme.typography.bodyMedium,
                     modifier = if (hideAddress && profile != null) Modifier.blur(7.dp).clearAndSetSemantics {} else Modifier,

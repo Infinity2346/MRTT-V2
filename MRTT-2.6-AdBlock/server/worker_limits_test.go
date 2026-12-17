@@ -26,4 +26,15 @@ func TestWorkerDefaultsUpgradeIgnoresLegacyLimits(t *testing.T) {
 	if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":"vk"}`)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":""}`)); err != nil {
+		t.Fatalf("clearing default service failed: %v", err)
+	}
+	after, err := manageWorkerLimits(path, strings.NewReader(`{"op":"get","passwords":["p1","p2"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := after.(map[string]any)["defaults"].([]string)
+	if defaults[0] != "" || defaults[1] != "max" {
+		t.Fatalf("expected cleared p1 default and preserved p2 default, got %v", defaults)
+	}
 }

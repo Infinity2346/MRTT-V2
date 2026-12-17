@@ -426,7 +426,7 @@ private fun ServerOverviewScreen(
             if (section == 3) ServerCascadeSection(server, servers)
             else if (section == 4) ServerRoutingSection(server, servers)
             else if (section == 5) ServerOutboundsSection(server, servers)
-            else key(section) { AccessListScreen(server = server, servers = servers, onBack = onBack, section = section) }
+            else key(server.id) { AccessListScreen(server = server, servers = servers, onBack = onBack, section = section) }
         }
     }
 }

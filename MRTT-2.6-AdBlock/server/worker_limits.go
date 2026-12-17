@@ -44,7 +44,8 @@ func manageWorkerLimits(path string, input io.Reader) (any, error) {
 		}
 		return map[string]any{"defaults": defaults}, nil
 	case "default":
-		if request.Password == "" || len(request.Password) > 256 || (request.Provider != "vk" && request.Provider != "max") {
+		if request.Password == "" || len(request.Password) > 256 ||
+			(request.Provider != "" && request.Provider != "vk" && request.Provider != "max") {
 			return nil, errors.New("invalid default service")
 		}
 	default:
@@ -53,7 +54,11 @@ func manageWorkerLimits(path string, input io.Reader) (any, error) {
 	if settings.Defaults == nil {
 		settings.Defaults = make(map[string]string)
 	}
-	settings.Defaults[wrapKeyID(request.Password)] = request.Provider
+	if request.Provider == "" {
+		delete(settings.Defaults, wrapKeyID(request.Password))
+	} else {
+		settings.Defaults[wrapKeyID(request.Password)] = request.Provider
+	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".worker-limits-")
 	if err != nil {
 		return nil, err

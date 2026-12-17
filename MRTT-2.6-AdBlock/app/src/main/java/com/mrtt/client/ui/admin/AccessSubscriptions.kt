@@ -19,10 +19,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.AdminApiClient
 import com.mrtt.client.LegacyMrttLink
+import com.mrtt.client.MRTTColors
 import com.mrtt.client.ManagedServer
 import com.mrtt.client.PeerAddress
 import com.mrtt.client.SecureStringStore
@@ -51,7 +54,29 @@ private data class AccessSubscription(
     val devices: List<String> = emptyList(),
     val admission: JSONObject? = null,
     val nodes: List<String> = emptyList(),
+    val memberBindings: Map<String, Map<String, String>> = emptyMap(),
 )
+
+private fun effectiveSubscriptionAccounts(
+    subscription: AccessSubscription,
+    extraMemberBindings: Map<String, Map<String, String>> = emptyMap(),
+): Map<String, Set<String>> {
+    val merged = linkedMapOf<String, MutableSet<String>>()
+    fun add(provider: String, id: String) {
+        if ((provider == "vk" || provider == "max") && id.isNotBlank()) {
+            merged.getOrPut(provider) { linkedSetOf() }.add(id)
+        }
+    }
+    val memberPasswords = subscription.members.mapTo(hashSetOf()) { it.password }
+    val resolved = subscription.memberBindings + extraMemberBindings.filterKeys { it in memberPasswords }
+    if (subscription.members.isNotEmpty() && resolved.size == subscription.members.size) {
+        resolved.values.forEach { it.forEach(::add) }
+    } else {
+        subscription.accounts.forEach(::add)
+        resolved.values.forEach { it.forEach(::add) }
+    }
+    return merged
+}
 
 private fun JSONObject.strings(name: String): Map<String, String> = optJSONObject(name)?.let { obj ->
     obj.keys().asSequence().associateWith(obj::getString)
@@ -68,13 +93,16 @@ private suspend fun ManagedServer.subscriptions(body: JSONObject? = null): List<
         val item = reply.getJSONObject(index)
         val members = item.getJSONArray("members")
         val configs = List(members.length(), members::getJSONObject)
+        val parsedMembers = configs.map(AdminApiClient::parsePassword)
+        val memberBindings = parsedMembers.mapNotNull { member -> member.bindings?.let { member.password to it } }.toMap()
         AccessSubscription(item.getString("id"), item.getString("name"),
             configs.map { it.getString("source") }.toSet(), item.strings("accounts"),
-            item.optString("provider", "vk"), configs.map(AdminApiClient::parsePassword), item.getBoolean("enabled"),
+            item.optString("provider", "vk"), parsedMembers, item.getBoolean("enabled"),
             groupId = item.optString("group_id"), maxDevices = item.optInt("max_devices"),
             expiresAt = item.optLong("expires_at").takeUnless { item.isNull("expires_at") },
             devices = item.optJSONArray("devices").strings(),
-            admission = item.optJSONObject("admission"), nodes = item.optJSONArray("nodes").strings())
+            admission = item.optJSONObject("admission"), nodes = item.optJSONArray("nodes").strings(),
+            memberBindings = memberBindings)
     }.sortedBy { it.name.lowercase() }
 }
 
@@ -140,6 +168,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var subscriptions by remember(server.id) { mutableStateOf<List<AccessSubscription>?>(null) }
+    var memberBindings by remember(server.id) { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
     var previousSubscriptions by remember(server.id) { mutableStateOf<List<AccessSubscription>>(emptyList()) }
     var editing by remember(server.id) { mutableStateOf<AccessSubscription?>(null) }
     var details by remember(server.id) { mutableStateOf<AccessSubscription?>(null) }
@@ -163,23 +192,36 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
         }
     }
 
+    suspend fun reloadSubscriptions(): List<AccessSubscription> {
+        val list = server.subscriptions()
+        subscriptions = list
+        val apiMap = buildMap<String, Map<String, String>> {
+            list.forEach { putAll(it.memberBindings) }
+        }
+        val missing = list.flatMap { sub -> sub.members.filter { it.bindings == null }.map { it.password } }.distinct()
+        val sshMap = if (missing.isNotEmpty()) {
+            try { missing.zip(configBindings(context, server, missing)).toMap() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { emptyMap() }
+        } else emptyMap()
+        memberBindings = apiMap + sshMap
+        return list
+    }
+
     suspend fun applyDefaults(node: ManagedServer, subscription: AccessSubscription) {
-        val sources = subscription.sources.toList()
-        val inherited = sources.zip(configBindings(context, node, sources)).toMap()
-        val sourceDefaults = loadWorkerLimits(context, node, sources).defaults
-        for ((entry, source) in subscription.members.zip(sources)) {
-            val accounts = inherited[source].orEmpty() + subscription.accounts
-            val inheritedProvider = sourceDefaults[source].orEmpty()
-            val provider = when {
-                subscription.provider in subscription.accounts -> subscription.provider
-                inheritedProvider in accounts -> inheritedProvider
-                subscription.provider in accounts -> subscription.provider
-                else -> accounts.keys.firstOrNull() ?: subscription.provider
-            }
+        // Не наследуем аккаунты исходных конфигов: если в подписке аккаунт не выбран,
+        // участники подписки остаются без серверной привязки.
+        val accounts = subscription.accounts
+        for (entry in subscription.members) {
             val remaining = entry.expiresAt - System.currentTimeMillis() / 1000
             val days = if (entry.expiresAt == 0L) 365 else ((remaining + 86_399) / 86_400).coerceIn(1, 365).toInt()
             bindConfigAccounts(context, node, accounts, days, entry.password)
-            setConfigDefaultProvider(context, node, entry.password, provider)
+            if (accounts.isNotEmpty()) {
+                val provider = if (subscription.provider in accounts) subscription.provider else accounts.keys.first()
+                setConfigDefaultProvider(context, node, entry.password, provider)
+            } else {
+                clearConfigDefaultProvider(context, node, entry.password)
+            }
         }
     }
 
@@ -198,7 +240,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { message = "Не удалось прочитать старые подписки." }
-        try { subscriptions = server.subscriptions() }
+        try { reloadSubscriptions() }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { message = e.message ?: "Не удалось загрузить подписки." }
     }
@@ -212,25 +254,51 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
     LazyColumn(modifier, contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (message.isNotBlank()) item { Text(message, color = MaterialTheme.colorScheme.error) }
         if (subscriptions == null && message.isNotBlank()) item {
-            OutlinedButton(onClick = { perform { subscriptions = server.subscriptions() } }) { Text("Повторить") }
+            OutlinedButton(onClick = { perform { reloadSubscriptions() } }) { Text("Повторить") }
         }
         if (!subscriptions.isNullOrEmpty()) item {
             OutlinedButton(enabled = !saving, onClick = { bulk = true }) { Text("Настройки всех подписок") }
         }
         val managed = subscriptions.orEmpty()
         items(managed + previousSubscriptions.filter { old -> managed.none { it.id == old.id } }, key = { it.id }) { subscription ->
+            val boundAccounts = effectiveSubscriptionAccounts(subscription, memberBindings)
+            val boundSummary = formatBoundAccountsSummary(boundAccounts)
             AppSectionCard(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).clickable(enabled = !subscription.legacy) { details = subscription }) {
-                        Text(subscription.name, style = MaterialTheme.typography.titleMedium)
-                        Text(if (subscription.legacy) "Переиздать с отдельными ключами" else "Конфигов · ${subscription.members.size}",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (boundAccounts.isNotEmpty()) {
+                                BoundAccountDot(
+                                    size = 13.dp,
+                                    description = "Привязан аккаунт ${formatBoundProviders(boundAccounts.keys)}",
+                                )
+                            }
+                            Text(
+                                subscription.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                        Text(
+                            if (subscription.legacy) "Переиздать с отдельными ключами"
+                            else if (boundSummary.isNotEmpty()) "Конфигов · ${subscription.members.size} · $boundSummary"
+                            else "Конфигов · ${subscription.members.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     if (!subscription.legacy) Switch(subscription.enabled, enabled = !saving, onCheckedChange = { enabled ->
                         perform {
                             val fragments = linkedSubscriptions(server, servers, subscription)
                             for ((node, fragment) in fragments) node.subscriptions(fragment.copy(enabled = enabled).request("enable"))
-                            subscriptions = server.subscriptions()
+                            reloadSubscriptions()
                             onChanged()
                         }
                     })
@@ -257,13 +325,14 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         for (subscription in subscriptions.orEmpty()) {
                             val fragments = linkedSubscriptions(server, servers, subscription)
                             for ((node, fragment) in fragments) {
-                                val updated = fragment.copy(accounts = if (node.id == server.id) accounts else fragment.accounts,
-                                    provider = provider)
+                                val nextAccounts = if (node.id == server.id) accounts else fragment.accounts
+                                val chosenProvider = if (provider in nextAccounts) provider else nextAccounts.keys.firstOrNull() ?: "vk"
+                                val updated = fragment.copy(accounts = nextAccounts, provider = chosenProvider)
                                 applyDefaults(node, updated)
                                 node.subscriptions(updated.request("defaults"))
                             }
-                            subscriptions = server.subscriptions()
                         }
+                        reloadSubscriptions()
                         bulk = false
                         onChanged()
                     }
@@ -332,9 +401,22 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         candidatesByNode.map { it.id to "${it.name.ifBlank { "VPS" }} · ${it.ip}" },
                         enabled = !saving) { accountNodeId = it }
                     val accountNode = candidatesByNode.first { it.id == accountNodeId }
+                    val selectedNodeAccounts = accountsByNode[accountNodeId].orEmpty()
                     key(accountNodeId) {
-                        AccountSlots(accountNode, accountsByNode[accountNodeId].orEmpty(), provider, !saving,
+                        AccountSlots(accountNode, selectedNodeAccounts, provider, !saving,
                             { accountsByNode = accountsByNode + (accountNodeId to it) }, { provider = it })
+                    }
+                    val nodeFragment = fragments?.entries?.firstOrNull { it.key.id == accountNodeId }?.value
+                    val liveNodeAccounts = nodeFragment?.let {
+                        effectiveSubscriptionAccounts(it, if (accountNodeId == server.id) memberBindings else emptyMap())
+                    }.orEmpty()
+                    if (selectedNodeAccounts.isEmpty() && liveNodeAccounts.isNotEmpty()) {
+                        Text(
+                            "Сейчас у конфигов подписки есть привязка (${formatBoundAccountsSummary(liveNodeAccounts)}). " +
+                                "Сохранение без выбора аккаунта отвяжет её; чтобы оставить — выберите аккаунт выше.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     if (exits.exits.isNotEmpty()) {
                         MrttChoice("Каскад", exit ?: "keep", listOf("keep" to "Сохранить текущий",
@@ -395,9 +477,11 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         val sortedNodes = JSONArray(nodes.map { it.address() })
                         for (node in nodes) {
                             val old = current.entries.firstOrNull { it.key.id == node.id }?.value
+                            val nodeAccounts = accountsByNode[node.id].orEmpty()
+                            val chosenProvider = if (provider in nodeAccounts) provider else nodeAccounts.keys.firstOrNull() ?: "vk"
                             val updated = (old ?: initial).copy(
                                 name = name.trim(), sources = selectedSources[node.id].orEmpty(),
-                                accounts = accountsByNode[node.id].orEmpty(), provider = provider,
+                                accounts = nodeAccounts, provider = chosenProvider,
                                 groupId = old?.groupId.orEmpty(),
                             )
                             val mutation = updated.request("save").put("max_devices", maxDevices).put("nodes", sortedNodes)
@@ -435,7 +519,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                             }
                             previousSubscriptions = previousSubscriptions.filterNot { it.id == initial.id }
                         }
-                        subscriptions = server.subscriptions()
+                        reloadSubscriptions()
                         editing = null
                         onChanged()
                     }
@@ -451,7 +535,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                 perform {
                     val fragments = linkedSubscriptions(server, servers, subscription)
                     for ((node, fragment) in fragments) node.subscriptions(fragment.request("delete"))
-                    subscriptions = server.subscriptions()
+                    reloadSubscriptions()
                     deleting = null
                     onChanged()
                 }
@@ -463,45 +547,126 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
         var fragments by remember(subscription.id) { mutableStateOf<Map<ManagedServer, AccessSubscription>?>(null) }
         var loadError by remember(subscription.id) { mutableStateOf("") }
         var providers by remember(subscription.id) { mutableStateOf<Map<ManagedServer, WorkerLimitState>>(emptyMap()) }
+        var nodeBindings by remember(subscription.id) { mutableStateOf<Map<String, Map<String, Map<String, String>>>>(emptyMap()) }
         LaunchedEffect(subscription.id) {
             try {
                 val linked = linkedSubscriptions(server, servers, subscription)
-                providers = coroutineScope {
+                val loaded = coroutineScope {
                     val queries = linked.map { (node, fragment) ->
                         async {
-                            val defaults = try { loadWorkerLimits(context, node, fragment.members.map { it.password }) }
+                            val passwords = fragment.members.map { it.password }
+                            val defaults = try { loadWorkerLimits(context, node, passwords) }
                             catch (e: CancellationException) { throw e }
                             catch (_: Exception) { WorkerLimitState() }
-                            node to defaults
+                            val apiBindings = fragment.memberBindings
+                            val missing = fragment.members.filter { it.bindings == null }.map { it.password }
+                            val sshBindings = if (missing.isNotEmpty()) {
+                                try { missing.zip(configBindings(context, node, missing)).toMap() }
+                                catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { emptyMap() }
+                            } else emptyMap()
+                            Triple(node, defaults, apiBindings + sshBindings)
                         }
                     }
-                    queries.map { it.await() }.toMap()
+                    queries.map { it.await() }
                 }
+                providers = loaded.associate { it.first to it.second }
+                nodeBindings = loaded.associate { it.first.id to it.third }
                 fragments = linked
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { loadError = e.message ?: "Не удалось загрузить профили подписки" }
         }
-        val link = remember(fragments, providers) {
+        val link = remember(fragments, providers, nodeBindings) {
             val links = fragments.orEmpty().flatMap { (node, part) ->
                 val port = if (node.manualPortsEnabled) node.dtlsPort else 56000
+                val knownNodeBindings = nodeBindings[node.id].orEmpty()
                 part.members.map { member ->
-                    val provider = providers[node]?.defaults?.get(member.password)?.takeIf(String::isNotBlank) ?: part.provider
-                    member.label to accessProfileLink(member, node.ip, port, serverAccessJson(node, provider))
+                    val memberKnown = knownNodeBindings.containsKey(member.password)
+                    val memberAccounts = if (memberKnown) knownNodeBindings[member.password].orEmpty() else part.accounts
+                    val bound = if (memberKnown || part.accounts.isNotEmpty()) memberAccounts.keys else null
+                    val provider = if (bound == null || bound.isNotEmpty()) {
+                        providers[node]?.defaults?.get(member.password)?.takeIf { it.isNotBlank() && (bound == null || it in bound) }
+                            ?: part.provider.takeIf { bound == null || it in bound }
+                            ?: bound?.firstOrNull()
+                    } else null
+                    member.label to accessProfileLink(member, node.ip, port, serverAccessJson(node, provider, bound))
                 }
             }
             if (links.isEmpty()) null else runCatching { LegacyMrttLink.shareSubscription(subscription.name, links) }.getOrNull()
         }
         val devices = fragments.orEmpty().values.flatMap { it.devices }.distinct().sorted()
+        val allBoundAccounts = remember(fragments, nodeBindings, subscription, memberBindings) {
+            val merged = linkedMapOf<String, MutableSet<String>>()
+            val source = fragments?.entries?.map { (node, part) ->
+                effectiveSubscriptionAccounts(part, nodeBindings[node.id].orEmpty())
+            } ?: listOf(effectiveSubscriptionAccounts(subscription, memberBindings))
+            source.forEach { map ->
+                map.forEach { (provider, ids) -> merged.getOrPut(provider) { linkedSetOf() }.addAll(ids) }
+            }
+            merged
+        }
+        val allBoundSummary = formatBoundAccountsSummary(allBoundAccounts)
         val qr by produceState<android.graphics.Bitmap?>(null, link) {
             value = withContext(Dispatchers.Default) { link?.let { generateQrCode(it, 720) } }
         }
-        MrttDialog(onDismissRequest = { details = null }, title = { Text(subscription.name) },
+        MrttDialog(
+            onDismissRequest = { details = null },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (allBoundAccounts.isNotEmpty()) {
+                        BoundAccountDot(size = 14.dp, description = "Привязан аккаунт ${formatBoundProviders(allBoundAccounts.keys)}")
+                    }
+                    Text(subscription.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            },
             text = {
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(if (subscription.enabled) "Подписка включена" else "Подписка отключена")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (allBoundAccounts.isNotEmpty()) BoundAccountDot(size = 11.dp)
+                        Text(
+                            if (allBoundSummary.isNotEmpty()) "Привязка: $allBoundSummary"
+                            else if (fragments == null) "Привязка: проверка…"
+                            else "Привязка: нет",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (allBoundSummary.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
+                            color = if (allBoundSummary.isNotEmpty()) MRTTColors.connected else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     fragments.orEmpty().forEach { (node, fragment) ->
-                        if (fragment.members.isNotEmpty()) Text("${node.name.ifBlank { "VPS" }} · ${node.ip} · ${fragment.members.size}")
+                        if (fragment.members.isNotEmpty()) {
+                            val perNode = formatBoundAccountsSummary(
+                                effectiveSubscriptionAccounts(fragment, nodeBindings[node.id].orEmpty()),
+                            )
+                            Text(
+                                buildString {
+                                    append("${node.name.ifBlank { "VPS" }} · ${node.ip} · ${fragment.members.size}")
+                                    if (perNode.isNotEmpty() && perNode != allBoundSummary) append(" ($perNode)")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            val perMember = nodeBindings[node.id].orEmpty()
+                            val distinctBindings = fragment.members.map { perMember[it.password].orEmpty() }.distinct()
+                            if (distinctBindings.size > 1) {
+                                fragment.members.forEach { member ->
+                                    val summary = formatBoundAccountsSummary(
+                                        perMember[member.password].orEmpty().mapValues { setOf(it.value) },
+                                    ).ifEmpty { "нет" }
+                                    Text(
+                                        "${member.label.ifBlank { "Конфиг" }}: $summary",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
                     }
                     Text("Устройства · ${devices.size} / ${subscription.maxDevices.takeIf { it > 0 } ?: "∞"}")
                     devices.forEach { id ->

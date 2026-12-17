@@ -57,6 +57,7 @@ internal data class ProfileListState(
     val groups: List<ProfileGroup>,
     val subscriptions: List<ProfileSubscription>,
     val active: String,
+    val boundProviders: Map<String, List<String>> = emptyMap(),
 )
 
 @Composable
@@ -73,7 +74,7 @@ internal fun MrttProfiles(
         return
     }
     val settings = remember(context) { SettingsStore(context) }
-    val (profiles, groups, subscriptions, active) = state
+    val (profiles, groups, subscriptions, active, boundProviders) = state
     val refreshableSubscriptions = subscriptions.filter { it.url.isNotBlank() }
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     val connecting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
@@ -329,7 +330,7 @@ internal fun MrttProfiles(
                     }
                 }
                 items(entries, key = { "profile:${it.id}" }) { profile ->
-                    MrttProfileRow(profile, profile.id == active, hideAddress, pings[profile.id], profile.id in pinging, listFill, Modifier
+                    MrttProfileRow(profile, profile.id == active, boundProviders[profile.id].orEmpty(), hideAddress, pings[profile.id], profile.id in pinging, listFill, Modifier
                             .zIndex(if (draggedId == profile.id) 1f else 0f)
                             .graphicsLayer { translationY = if (draggedId == profile.id) dragDistance else 0f }
                             .background(listFill)
@@ -424,6 +425,24 @@ internal fun MrttProfiles(
                     }
                     OutlinedTextField(password, { password = it.take(256) }, label = { Text("Пароль подключения") }, singleLine = true,
                         shape = CircleShape, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                    if (!creating) {
+                        val bound = boundProviders[profile.id].orEmpty()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(top = 4.dp),
+                        ) {
+                            if (bound.isNotEmpty()) {
+                                BoundAccountDot(size = 12.dp, description = "Привязан аккаунт ${formatBoundProviders(bound)}")
+                            }
+                            Text(
+                                if (bound.isNotEmpty()) "Серверная привязка: ${formatBoundProviders(bound)}"
+                                else "Серверная привязка: нет",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (bound.isNotEmpty()) MRTTColors.connected else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
             }
         }, confirmButton = {
             Button(enabled = name.isNotBlank() && peer.isNotBlank() && password.none { it == '|' || it.isISOControl() }, onClick = {
@@ -445,7 +464,7 @@ internal fun MrttProfiles(
 }
 
 @Composable
-private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, hideAddress: Boolean, ping: Long?, pinging: Boolean, fill: androidx.compose.ui.graphics.Color, modifier: Modifier, onSelect: () -> Unit, onPing: () -> Unit,
+private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, boundProviders: List<String>, hideAddress: Boolean, ping: Long?, pinging: Boolean, fill: androidx.compose.ui.graphics.Color, modifier: Modifier, onSelect: () -> Unit, onPing: () -> Unit,
     onShare: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
@@ -530,8 +549,33 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, hideAddr
                 contentDescription = if (active) "Активный профиль" else null,
                 tint = if (active) colors.primary else colors.onSurfaceVariant, modifier = Modifier.size(22.dp))
             Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                Text(profile.name, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (boundProviders.isNotEmpty()) {
+                        BoundAccountDot(
+                            size = 12.dp,
+                            description = "Привязан аккаунт ${formatBoundProviders(boundProviders)}",
+                        )
+                    }
+                    Text(
+                        profile.name,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (boundProviders.isNotEmpty()) {
+                        Text(
+                            formatBoundProviders(boundProviders),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MRTTColors.connected,
+                            maxLines = 1,
+                        )
+                    }
+                }
                 Text(
                     if (hideAddress && android.os.Build.VERSION.SDK_INT < 31) "••••••••" else profile.peer,
                     style = MaterialTheme.typography.bodySmall,

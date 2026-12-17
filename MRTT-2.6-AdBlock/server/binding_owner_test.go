@@ -143,3 +143,45 @@ func TestOldLinkGrantsMoveToTheConfigKey(t *testing.T) {
 		t.Fatal("a grant without a known password must stay as it is")
 	}
 }
+
+func TestLookupAndRevokeLegacyDigestBindings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "grants.json")
+	future := time.Now().Add(time.Hour).Unix()
+	legacyKey := configBindingDigest("vk", "legacy-pass")
+	registry := bindingRegistry{Grants: map[string]bindingGrant{
+		legacyKey: {Provider: "vk", Account: "vk-owner", Peer: "example.test:56000", ExpiresAt: future},
+		"expired": {Provider: "vk", Account: "vk-old", Peer: "example.test:56000", ExpiresAt: future - 7200, PasswordID: wrapKeyID("fresh-pass")},
+		"other":   {Provider: "max", Account: "max1", Peer: "example.test:56000", ExpiresAt: future, PasswordID: wrapKeyID("keep-pass")},
+	}}
+	if err := writeBindingRegistry(path, registry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := lookupConfigBindings(path, []string{"legacy-pass", "fresh-pass", "keep-pass", "legacy-pass"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed[0]["vk"] != "vk-owner" || listed[3]["vk"] != "vk-owner" || len(listed[1]) != 0 || listed[2]["max"] != "max1" {
+		t.Fatalf("unexpected bindings lookup: %+v", listed)
+	}
+	view := adminPasswordView{Password: "legacy-pass"}
+	attachPasswordBindings(path, &view)
+	if !view.BindingsKnown || view.Bindings["vk"] != "vk-owner" {
+		t.Fatalf("attachPasswordBindings missed legacy grant: %+v", view)
+	}
+	if err := revokeConfigBindings(path, "legacy-pass"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := readBindingRegistry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := after.Grants[legacyKey]; exists {
+		t.Fatal("legacy grant was not revoked")
+	}
+	if _, exists := after.Grants["other"]; !exists {
+		t.Fatal("unrelated grant was revoked")
+	}
+}

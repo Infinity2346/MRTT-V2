@@ -86,6 +86,34 @@ internal object AppModes {
     }
 
     /**
+     * Переключает флажок приложения в списке.
+     * Снятие убирает приложение и сбрасывает явно заданный режим.
+     * Установка добавляет приложение в список, сохраняя уже заданный режим
+     * (например, ADBLOCK или DIRECT не перезаписываются на TUNNEL_ADBLOCK).
+     */
+    fun toggleSelection(
+        pkg: String,
+        selected: Set<String>,
+        modes: Map<String, String>,
+    ): Pair<Set<String>, Map<String, String>> =
+        if (pkg in selected) (selected - pkg) to (modes - pkg)
+        else (selected + pkg) to modes
+
+    /**
+     * Применяет явно выбранный режим из диалога (долгое нажатие):
+     * сохраняет режим и отмечает приложение флажком.
+     */
+    fun applyModeSelection(
+        pkg: String,
+        mode: String,
+        selected: Set<String>,
+        modes: Map<String, String>,
+    ): Pair<Set<String>, Map<String, String>> {
+        check(options.any { it.id == mode }) { "Неизвестный режим приложения" }
+        return (selected + pkg) to (modes + (pkg to mode))
+    }
+
+    /**
      * Итоговый режим приложения. Явно выбранный режим главнее; иначе — по флажку в списке:
      * в чёрном списке отмеченное приложение обходит VPN, в белом — идёт через VPN.
      */

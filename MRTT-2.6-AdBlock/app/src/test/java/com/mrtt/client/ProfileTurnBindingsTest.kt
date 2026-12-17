@@ -83,4 +83,37 @@ class ProfileTurnBindingsTest {
         assertEquals(100, grant("vk").workerCount(101))
         assertEquals(1, grant("vk").workerCount(0))
     }
+
+    @Test
+    fun unboundServerAccessDoesNotAutoSelectServerBindingOrShowDot() {
+        val pin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val unbound = """{"pin":"$pin","dns":"d.example","dk":"secret-123456","bound":[]}"""
+        val boundVk = """{"pin":"$pin","dns":"d.example","dk":"secret-123456","prov":"vk","bound":["vk"]}"""
+        val boundBoth = """{"pin":"$pin","dns":"d.example","dk":"secret-123456","prov":"max","bound":["max","vk"]}"""
+        val legacyUnbound = """{"pin":"$pin","dns":"d.example","dk":"secret-123456"}"""
+        val legacyBound = """{"pin":"$pin","dns":"d.example","dk":"secret-123456","prov":"vk"}"""
+
+        assertFalse(shouldAutoSelectServerBinding(unbound))
+        assertTrue(shouldAutoSelectServerBinding(boundVk))
+        assertTrue(shouldAutoSelectServerBinding(boundBoth))
+        assertFalse(shouldAutoSelectServerBinding(legacyUnbound))
+        assertTrue(shouldAutoSelectServerBinding(legacyBound))
+
+        assertEquals(emptyList<String>(), displayBoundProviders(unbound, null))
+        assertEquals(listOf("vk"), displayBoundProviders(boundVk, null))
+        assertEquals(listOf("vk", "max"), displayBoundProviders(boundBoth, null))
+        assertEquals(emptyList<String>(), displayBoundProviders(legacyUnbound, null))
+
+        // При обновлении подписки, когда серверная привязка снята (bound -> []), derived-привязка выключается.
+        val before = ConnectionProfile("id", "VPN", "vpn.example:56000", "", 1, 9000, "client-password", serverAccess = boundVk)
+        val after = before.copy(serverAccess = unbound)
+        val derivedVk = TurnBindingConfig.parse(
+            """{"provider":"vk","peer":"vpn.example:56000","url":"https://vpn.example:56002/api/turn-binding",
+                "grant":"${bindingKey("vk", before.password)}","pin":"$pin","dns":"d.example","dk":"secret-123456"}""",
+        )
+        val stored = ProfileTurnBindings("vk", listOf(derivedVk), serverSelected = true, derivedProviders = setOf("vk"))
+        val refreshed = stored.withUpdatedServerAccess(before, after)
+        assertFalse(refreshed.serverSelected)
+        assertEquals(emptyList<String>(), displayBoundProviders(unbound, refreshed))
+    }
 }
