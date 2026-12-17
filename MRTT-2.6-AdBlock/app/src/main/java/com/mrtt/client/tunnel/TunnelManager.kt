@@ -2018,6 +2018,12 @@ object TunnelManager {
                     runCatching { RawTunEngine.stop(ctx) }
                 }
             }
+            // Вернуть локальный DNS-фильтр («Только AdBlock»): он уступил основному
+            // VPN-туннелю (onRevoke) или был выбран, пока туннель работал.
+            if (currentParams == null && AdBlockVpnService.consumeResumeAfterTunnel()) {
+                val ctx = lastContext?.get()
+                if (ctx != null) runCatching { AdBlockVpnService.start(ctx) }
+            }
         }
     }
 

@@ -69,8 +69,10 @@ import com.mrtt.client.AdBlock
 import com.mrtt.client.AdBlockVpnService
 import com.mrtt.client.AppDns
 import com.mrtt.client.AppModes
+import com.mrtt.client.AppRouting
 import com.mrtt.client.BypassRoutes
 import com.mrtt.client.BypassShare
+import com.mrtt.client.LocalAdBlock
 import com.mrtt.client.SettingsStore
 import com.mrtt.client.TunnelManager
 import kotlinx.coroutines.Dispatchers
@@ -439,6 +441,42 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
             } finally {
                 shareBusy = false
             }
+        }
+    }
+
+    // Разрешение VPN для локального DNS-фильтра («Только AdBlock без VPN-туннеля»).
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            scope.launch {
+                when (val outcome = LocalAdBlock.start(context)) {
+                    LocalAdBlock.Outcome.Started ->
+                        Toast.makeText(context, "Локальный AdBlock запущен", Toast.LENGTH_SHORT).show()
+                    is LocalAdBlock.Outcome.Failed ->
+                        Toast.makeText(context, "AdBlock: ${outcome.message}", Toast.LENGTH_LONG).show()
+                    else -> Unit
+                }
+            }
+        } else {
+            Toast.makeText(context, "Разрешение VPN не выдано — локальный AdBlock не запущен", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun handleLocalAdBlock(outcome: LocalAdBlock.Outcome) {
+        when (outcome) {
+            LocalAdBlock.Outcome.Started -> Unit
+            is LocalAdBlock.Outcome.NeedPermission -> vpnPermissionLauncher.launch(outcome.intent)
+            LocalAdBlock.Outcome.TunnelRunning ->
+                Toast.makeText(
+                    context,
+                    "VPN-туннель работает: локальный AdBlock включится сразу после отключения",
+                    Toast.LENGTH_LONG,
+                ).show()
+            LocalAdBlock.Outcome.NoApps ->
+                Toast.makeText(context, AppRouting.NO_ADBLOCK_APPS_SELECTED_MESSAGE, Toast.LENGTH_LONG).show()
+            is LocalAdBlock.Outcome.Failed ->
+                Toast.makeText(context, "AdBlock: ${outcome.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -888,6 +926,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                         if (isWhitelist) {
                                             scope.launch {
                                                 settingsStore.saveExceptionsMode(false)
+                                                LocalAdBlock.refreshIfRunning(context)?.let { handleLocalAdBlock(it) }
                                             }
                                         }
                                     },
@@ -906,6 +945,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                         if (!isWhitelist) {
                                             scope.launch {
                                                 settingsStore.saveExceptionsMode(true)
+                                                LocalAdBlock.refreshIfRunning(context)?.let { handleLocalAdBlock(it) }
                                             }
                                         }
                                     },
@@ -970,6 +1010,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                                 // При установке галочки сохраняем явно выбранный режим (например, «Только AdBlock»);
                                                 // при снятии — убираем приложение и сбрасываем его режим.
                                                 settingsStore.toggleAppSelection(app.packageName)
+                                                LocalAdBlock.refreshIfRunning(context)?.let { handleLocalAdBlock(it) }
                                             }
                                         }
                                     )
@@ -1018,6 +1059,15 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                     // Сохраняем выбранный режим и сразу отмечаем приложение галочкой,
                     // чтобы пользователь видел его активным и не сбрасывал режим повторным нажатием.
                     settingsStore.saveAppModeSelection(app.packageName, mode)
+                    if (mode == AppModes.ADBLOCK) {
+                        Toast.makeText(context, "Запускаю локальный AdBlock…", Toast.LENGTH_SHORT).show()
+                    }
+                    val outcome = LocalAdBlock.onModeSelected(context, mode)
+                    if (mode == AppModes.ADBLOCK && outcome is LocalAdBlock.Outcome.Started) {
+                        Toast.makeText(context, "Локальный AdBlock запущен — реклама блокируется", Toast.LENGTH_SHORT).show()
+                    } else {
+                        outcome?.let { handleLocalAdBlock(it) }
+                    }
                 }
             },
             onSelectDns = { dnsArg ->
@@ -1247,6 +1297,9 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                             bypassHint = null
                             try {
                                 val result = BypassShare.importJson(settingsStore, json, chosen)
+                                if (chosen == BypassShare.Scope.All || chosen == BypassShare.Scope.Apps) {
+                                    LocalAdBlock.refreshIfRunning(context)?.let { handleLocalAdBlock(it) }
+                                }
                                 val bypassBuild = if (
                                     chosen == BypassShare.Scope.All ||
                                     chosen == BypassShare.Scope.Routes

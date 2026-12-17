@@ -45,6 +45,14 @@ import javax.net.ssl.SSLSocketFactory
 class AdBlockVpnService : VpnService() {
     @Volatile private var tun: ParcelFileDescriptor? = null
     @Volatile private var stopping = false
+
+    /**
+     * Поколение TUN: смена при перезапуске (новый establish) и в shutdown().
+     * Воркер прежнего поколения не гасит новый фильтр в finally — иначе гонка
+     * «stop → start» убивала только что поднятый фильтр.
+     */
+    @Volatile private var generation = 0
+    private val stateLock = Any()
     private var worker: Thread? = null
     private val pool = Executors.newFixedThreadPool(8)
     private val upstreamLock = Any()
@@ -71,12 +79,16 @@ class AdBlockVpnService : VpnService() {
             shutdown()
             return START_NOT_STICKY
         }
-        if (tun == null) startFilter()
+        // Повторный start() (смена режимов приложений) пересоздаёт TUN с новым планом:
+        // allowed/disallowed применяются только в момент establish().
+        startFilter()
         return START_NOT_STICKY
     }
 
     override fun onRevoke() {
-        // Запущен основной туннель или другой VPN — локальный фильтр уступает.
+        // Запущен основной туннель или другой VPN — локальный фильтр уступает
+        // и вернётся автоматически после отключения туннеля.
+        markResumeAfterTunnel()
         shutdown()
     }
 
@@ -93,6 +105,13 @@ class AdBlockVpnService : VpnService() {
 
     private fun startFilter() {
         if (!AdBlock(filesDir).syncAndCheckEnabled()) {
+            shutdown()
+            return
+        }
+        // Android разрешает только один VPN: не поднимаем локальный фильтр поверх
+        // работающего (или подключающегося) основного туннеля — он вернётся после отключения.
+        if (TunnelManager.running.value || TunnelManager.isConnecting.value) {
+            markResumeAfterTunnel()
             shutdown()
             return
         }
@@ -128,20 +147,33 @@ class AdBlockVpnService : VpnService() {
         }
         val fd = runCatching { builder.establish() }.getOrNull()
         if (fd == null) {
-            Log.w(TAG, "establish() вернул null — нет разрешения VPN")
-            running.value = false
-            stopSelf()
+            if (tun == null) {
+                Log.w(TAG, "establish() вернул null — нет разрешения VPN")
+                running.value = false
+                stopSelf()
+            } else {
+                // Повторный establish не удался — оставляем работать прежний фильтр.
+                Log.w(TAG, "establish() вернул null — оставляю прежний фильтр")
+            }
             return
         }
-        tun = fd
-        stopping = false
+        val (previous, gen) = synchronized(stateLock) {
+            val old = tun
+            tun = fd
+            val nextGeneration = ++generation
+            stopping = false
+            old to nextGeneration
+        }
         appDnsOverrides = runCatching {
             runBlocking(Dispatchers.IO) { AppDns.parse(SettingsStore(applicationContext).appDns.first()) }
         }.getOrDefault(emptyMap())
         invalidateUpstreams()
         blocked.value = 0
         running.value = true
-        worker = Thread({ loop(fd) }, "mrtt-adblock-dns").also { it.isDaemon = true; it.start() }
+        worker = Thread({ loop(fd, gen) }, "mrtt-adblock-dns").also { it.isDaemon = true; it.start() }
+        // Воркер прежнего TUN читает закрытый дескриптор, выходит и не трогает новый
+        // фильтр: его поколение уже устарело.
+        runCatching { previous?.close() }
     }
 
     private fun invalidateUpstreams() {
@@ -189,7 +221,7 @@ class AdBlockVpnService : VpnService() {
         return list
     }
 
-    private fun loop(fd: ParcelFileDescriptor) {
+    private fun loop(fd: ParcelFileDescriptor, loopGeneration: Int) {
         val input = FileInputStream(fd.fileDescriptor)
         val output = FileOutputStream(fd.fileDescriptor)
         val adBlock = AdBlock(filesDir)
@@ -222,9 +254,10 @@ class AdBlockVpnService : VpnService() {
                 }
             }
         } catch (e: Exception) {
-            if (!stopping) Log.w(TAG, "DNS loop stopped: $e")
+            // Воркер устаревшего поколения молча выходит: новый фильтр он не трогает.
+            if (!stopping && loopGeneration == generation) Log.w(TAG, "DNS loop stopped: $e")
         } finally {
-            if (!stopping) shutdown()
+            if (!stopping) shutdown(loopGeneration)
         }
     }
 
@@ -513,11 +546,16 @@ class AdBlockVpnService : VpnService() {
         return out
     }
 
-    private fun shutdown() {
-        stopping = true
-        running.value = false
-        runCatching { tun?.close() }
-        tun = null
+    private fun shutdown(expectedGeneration: Int? = null) {
+        synchronized(stateLock) {
+            // Воркер устаревшего поколения не гасит уже перезапущенный фильтр.
+            if (expectedGeneration != null && expectedGeneration != generation) return
+            generation++
+            stopping = true
+            running.value = false
+            runCatching { tun?.close() }
+            tun = null
+        }
         runCatching { stopSelf() }
     }
 
@@ -546,6 +584,25 @@ class AdBlockVpnService : VpnService() {
 
         fun setAppDnsOverrides(overrides: Map<String, String>) {
             appDnsOverrides = overrides
+        }
+
+        @Volatile
+        private var resumeAfterTunnel = false
+
+        /**
+         * Запомнить, что локальный фильтр нужно вернуть после остановки VPN-туннеля:
+         * срабатывает при уступке основному туннелю (onRevoke) и когда режим «Только AdBlock»
+         * выбрают, пока туннель поднят (Android разрешает только один VPN).
+         */
+        fun markResumeAfterTunnel() {
+            resumeAfterTunnel = true
+        }
+
+        /** Возвращает и сбрасывает флаг возобновления локального фильтра после туннеля. */
+        fun consumeResumeAfterTunnel(): Boolean {
+            val value = resumeAfterTunnel
+            resumeAfterTunnel = false
+            return value
         }
 
         /** Intent разрешения VPN или null, если оно уже выдано. */

@@ -71,7 +71,7 @@ internal fun AppModeDialog(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!adBlockEnabled) {
                     Text(
-                        "Общий AdBlock сейчас выключен — режимы с AdBlock начнут фильтровать после его включения во вкладке AdBlock.",
+                        "Общий AdBlock сейчас выключен — он включится автоматически при выборе режима с AdBlock.",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 4.dp),

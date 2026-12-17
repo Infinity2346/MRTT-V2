@@ -150,4 +150,66 @@ class AppRoutingSelectionTest {
         )
         assertEquals(emptyList<AppDns.Endpoint>(), AppDns.endpoints("operator"))
     }
+
+    @Test
+    fun localPlanWhitelistFiltersOnlyAppsWithAdblock() {
+        val installed = setOf(selfPkg, "org.telegram.messenger", "com.android.chrome")
+
+        // «Только AdBlock» — приложение попадает в локальный фильтр.
+        val adblockPlan = AppRouting.buildLocalPlan(
+            setOf("org.telegram.messenger"),
+            whitelist = true,
+            mapOf("org.telegram.messenger" to AppModes.ADBLOCK),
+        ) { it in installed }
+        assertEquals(setOf("org.telegram.messenger"), adblockPlan.allowed)
+        assertEquals(emptySet<String>(), adblockPlan.disallowed)
+        assertNull(AppRouting.missingLocalAppsError(adblockPlan, selfPkg))
+
+        // Наследственный идентификатор из старых версий разбирается как «Только AdBlock».
+        assertEquals(
+            mapOf("org.telegram.messenger" to AppModes.ADBLOCK),
+            AppModes.parse("""{"org.telegram.messenger":"direct_adblock"}"""),
+        )
+
+        // «VPN + AdBlock» тоже использует фильтр.
+        val tunnelAdPlan = AppRouting.buildLocalPlan(
+            setOf("com.android.chrome"),
+            whitelist = true,
+            mapOf("com.android.chrome" to AppModes.TUNNEL_ADBLOCK),
+        ) { it in installed }
+        assertEquals(setOf("com.android.chrome"), tunnelAdPlan.allowed)
+        assertNull(AppRouting.missingLocalAppsError(tunnelAdPlan, selfPkg))
+
+        // Единственное приложение с DIRECT — фильтр запускать нечего.
+        val directPlan = AppRouting.buildLocalPlan(
+            setOf("org.telegram.messenger"),
+            whitelist = true,
+            mapOf("org.telegram.messenger" to AppModes.DIRECT),
+        ) { it in installed }
+        assertEquals(emptySet<String>(), directPlan.allowed)
+        assertEquals(
+            AppRouting.NO_ADBLOCK_APPS_SELECTED_MESSAGE,
+            AppRouting.missingLocalAppsError(directPlan, selfPkg),
+        )
+    }
+
+    @Test
+    fun localPlanBlacklistKeepsAdblockAppsAndDropsDirectAndTunnel() {
+        val installed = setOf(selfPkg, "org.telegram.messenger", "com.android.chrome", "com.example.game")
+        val plan = AppRouting.buildLocalPlan(
+            setOf("org.telegram.messenger", "com.android.chrome"),
+            whitelist = false,
+            mapOf(
+                "org.telegram.messenger" to AppModes.DIRECT,
+                "com.android.chrome" to AppModes.TUNNEL,
+            ),
+        ) { it in installed }
+
+        // В чёрном списке DIRECT и «Только VPN» исключаются из фильтра,
+        // «Только AdBlock» и неотмеченные приложения фильтруются.
+        assertNull(plan.allowed)
+        assertEquals(setOf("org.telegram.messenger", "com.android.chrome"), plan.disallowed)
+        assertFalse(plan.disallowed.contains("com.example.game"))
+        assertNull(AppRouting.missingLocalAppsError(plan, selfPkg))
+    }
 }
