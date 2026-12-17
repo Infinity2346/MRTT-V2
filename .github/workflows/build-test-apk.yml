@@ -191,22 +191,26 @@ jobs:
             else
               cp "$apk" "$out"
             fi
-            certs="$("$APKSIGNER" verify --min-sdk-version 28 --verbose --print-certs "$out" 2>&1)" || {
-              echo "::error title=apksigner verify failed::$out: $(printf '%s' "$certs" | tr '\n' ' | ' | cut -c1-2000)"
+            certs_v2="$("$APKSIGNER" verify --min-sdk-version 24 --max-sdk-version 27 --verbose --print-certs "$out" 2>&1)" || {
+              echo "::error title=apksigner v2 verify failed::$out: $(printf '%s' "$certs_v2" | tr '\n' '|' | cut -c1-2000)"
               exit 1
             }
-            grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$certs" || {
-              echo "::error::Missing v2 signature on $out"
+            grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$certs_v2" || {
+              echo "::error title=Missing v2 signature::$out: $(printf '%s' "$certs_v2" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+            certs="$("$APKSIGNER" verify --min-sdk-version 28 --verbose --print-certs "$out" 2>&1)" || {
+              echo "::error title=apksigner v3 verify failed::$out: $(printf '%s' "$certs" | tr '\n' '|' | cut -c1-2000)"
               exit 1
             }
             grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs" || {
-              echo "::error::Missing v3 signature on $out"
+              echo "::error title=Missing v3 signature::$out: $(printf '%s' "$certs" | tr '\n' '|' | cut -c1-2000)"
               exit 1
             }
             "$ZIPALIGN" -c -P 16 4 "$out" || {
               echo "::warning::zipalign -c -P 16 4 failed on $out"
             }
-            python3 - "$out" <<'PY'
+            elf_err="$(python3 - "$out" 2>&1 <<'PY'
           import struct, sys
           from zipfile import ZipFile
           with ZipFile(sys.argv[1]) as apk:
@@ -223,6 +227,10 @@ jobs:
                   if not loads or any(hdr[-1] < 16384 for hdr in loads):
                       sys.exit(f"ELF LOAD segments require 16 KB alignment: {name}")
           PY
+            )" || {
+              echo "::error title=ELF alignment check failed::$out: $elf_err"
+              exit 1
+            }
             badging="$("$AAPT2" dump badging "$out" | head -n 5)"
             echo "$out -> $(printf '%s' "$badging" | head -n 1)"
             printf '%s\n' "$badging" | grep -q "name='app.mrtt'" || {
@@ -282,13 +290,19 @@ jobs:
           EOF
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+            rel_out="$(gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber 2>&1)" || {
+              echo "::error title=Release upload failed::$(printf '%s' "$rel_out" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
           else
-            gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
+            rel_out="$(gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "MRTT ${APP_VERSION} · сборка ${GITHUB_RUN_NUMBER}" \
               --notes-file "$RUNNER_TEMP/notes.md" \
-              --latest
+              --latest 2>&1)" || {
+              echo "::error title=Release create failed::$(printf '%s' "$rel_out" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
           fi
           echo "::notice title=Release published::https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
