@@ -552,7 +552,7 @@ private suspend fun performDeploy(
             currentAsset = null
             FileOutputStream(adminTokenFile).use { it.write(adminApiToken.toByteArray(Charsets.UTF_8)) }
         } catch (e: Exception) {
-            val reason = e.message?.takeIf(String::isNotBlank) ?: e.javaClass.simpleName
+            val reason = e.message?.trim()?.takeIf { it.isNotEmpty() } ?: e.javaClass.simpleName
             val detail = currentAsset?.let { "$it ($reason)" } ?: reason
             DeployManager.writeError("Assets extraction failed: $detail")
             status = "Ошибка: не удалось извлечь ресурс APK: ${detail.take(220)}"
