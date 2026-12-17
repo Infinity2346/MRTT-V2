@@ -116,8 +116,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
         return
     }
 
+    val navReserve = LocalNavBarBottomReserve.current
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp + navReserve),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

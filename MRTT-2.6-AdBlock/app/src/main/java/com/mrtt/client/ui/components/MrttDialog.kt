@@ -10,6 +10,9 @@ import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -30,14 +33,19 @@ internal fun MrttDialog(
     dismissButton: @Composable RowScope.() -> Unit = {},
 ) {
     val theme = MaterialTheme.colorScheme
+    val isDark = theme.background.luminance() < 0.5f
     val maxHeight = (LocalConfiguration.current.screenHeightDp - 40).coerceAtLeast(160).dp
+    val borderBrush = Brush.verticalGradient(
+        if (isDark) listOf(Color.White.copy(alpha = 0.20f), Color.White.copy(alpha = 0.06f))
+        else listOf(Color.White.copy(alpha = 0.90f), theme.outlineVariant.copy(alpha = 0.55f))
+    )
     Dialog(onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
             modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(.92f).heightIn(max = maxHeight),
             shape = MaterialTheme.shapes.extraLarge,
-            color = theme.surfaceContainer,
+            color = theme.surfaceContainer.copy(alpha = if (isDark) 0.95f else 0.97f),
             contentColor = theme.onSurface,
-            border = BorderStroke(1.dp, theme.outlineVariant),
+            border = BorderStroke(1.dp, borderBrush),
         ) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ProvideTextStyle(MaterialTheme.typography.titleMedium) { title() }

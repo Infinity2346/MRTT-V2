@@ -30,13 +30,14 @@ internal fun Modifier.mrttGlass(shape: Shape, selected: Boolean = false): Modifi
     val fill = when {
         selected -> colors.onSurface.copy(alpha = if (light) .14f else .17f) to
             colors.onSurface.copy(alpha = if (light) .08f else .10f)
-        light -> Color.White.copy(alpha = .80f) to Color(0xFFF8F8FA).copy(alpha = .63f)
-        else -> Color.White.copy(alpha = .059f) to Color.White.copy(alpha = .035f)
+        light -> Color.White.copy(alpha = .82f) to Color(0xFFF6F7FB).copy(alpha = .66f)
+        else -> Color.White.copy(alpha = .072f) to Color.White.copy(alpha = .034f)
     }
     return background(Brush.verticalGradient(listOf(fill.first, fill.second)), shape)
         .border(.75.dp, Brush.verticalGradient(listOf(
-            ink.copy(alpha = if (selected) .35f else if (light) .078f else .118f),
-            ink.copy(alpha = if (selected) .20f else if (light) .047f else .055f),
+            if (light && !selected) Color.White.copy(alpha = .88f)
+            else ink.copy(alpha = if (selected) .38f else .18f),
+            ink.copy(alpha = if (selected) .18f else if (light) .09f else .055f),
         )), shape)
 }
 

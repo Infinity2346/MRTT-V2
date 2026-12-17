@@ -1,5 +1,7 @@
 package com.mrtt.client
 
+import android.os.Build
+import android.view.HapticFeedbackConstants
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.semantics.clearAndSetSemantics
 
@@ -32,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,13 +54,13 @@ import com.mrtt.client.ui.ConnectionAdBlockCard
 internal fun ConnectionHome(
     settingsStore: SettingsStore,
     openProfiles: () -> Unit,
-    openExceptions: () -> Unit,
+    onMissingApps: (String) -> Unit,
     onConnectRequested: () -> Unit,
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     var checkingStart by remember { mutableStateOf(false) }
-    var missingAppsMessage by remember { mutableStateOf<String?>(null) }
     val peer by settingsStore.peer.collectAsStateWithLifecycle(initialValue = null)
     val hideAddress by settingsStore.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)
     val loadedProfileId by settingsStore.currentProfileId.collectAsStateWithLifecycle<String?>(initialValue = null)
@@ -103,7 +106,11 @@ internal fun ConnectionHome(
                                     checkingStart = false
                                 }
                                 if (missing != null) {
-                                    missingAppsMessage = missing
+                                    view.performHapticFeedback(
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) HapticFeedbackConstants.REJECT
+                                        else HapticFeedbackConstants.CLOCK_TICK
+                                    )
+                                    onMissingApps(missing)
                                 } else {
                                     MainActivity.currentActivity?.prepareVpnThen {
                                         onConnectRequested()
@@ -148,23 +155,6 @@ internal fun ConnectionHome(
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-    }
-
-    missingAppsMessage?.let { message ->
-        MrttDialog(
-            onDismissRequest = { missingAppsMessage = null },
-            title = { Text("Не выбраны приложения") },
-            text = { Text("$message.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    missingAppsMessage = null
-                    openExceptions()
-                }) { Text("Выбрать") }
-            },
-            dismissButton = {
-                TextButton(onClick = { missingAppsMessage = null }) { Text("Закрыть") }
-            },
-        )
     }
 }
 

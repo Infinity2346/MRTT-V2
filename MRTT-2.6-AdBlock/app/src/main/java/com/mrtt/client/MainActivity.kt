@@ -5,11 +5,14 @@ import com.mrtt.client.ui.SshHostConfirmation
 
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.ui.semantics.Role
-import com.mrtt.client.ui.mrttGlass
+import com.mrtt.client.ui.LiquidBackdrop
+import com.mrtt.client.ui.LiquidFloatingBottomBar
+import com.mrtt.client.ui.LiquidFloatingBottomBarItem
+import com.mrtt.client.ui.LocalLiquidTabActive
+import com.mrtt.client.ui.LocalNavBarBottomReserve
+import com.mrtt.client.ui.MissingAppsGlassOverlay
+import com.mrtt.client.ui.layerLiquidBackdrop
+import com.mrtt.client.ui.rememberLayerLiquidBackdrop
 
 import com.mrtt.client.ui.rememberQrScanner
 
@@ -30,11 +33,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import kotlinx.coroutines.launch
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
@@ -60,7 +60,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -144,6 +143,7 @@ class MainActivity : ComponentActivity() {
         // URI файла, ожидающего импорта
         val pendingFileUri = mutableStateOf<Uri?>(null)
         val pendingProfileLink = mutableStateOf<String?>(null)
+        val pendingMissingAppsMessage = mutableStateOf<String?>(null)
 
     }
 
@@ -186,7 +186,11 @@ class MainActivity : ComponentActivity() {
             withContext(Dispatchers.Main) {
                 if (TunnelManager.running.value || TunnelManager.isConnecting.value) return@withContext
                 if (missing != null) {
-                    Toast.makeText(this@MainActivity, missing, Toast.LENGTH_LONG).show()
+                    if (!isFinishing && !isDestroyed) {
+                        pendingMissingAppsMessage.value = missing
+                    } else {
+                        Toast.makeText(this@MainActivity, missing, Toast.LENGTH_LONG).show()
+                    }
                 } else if (!isFinishing && !isDestroyed) {
                     prepareVpnThen { TunnelControl.startFromSavedSettings(appContext) }
                 }
@@ -357,9 +361,12 @@ fun MainScreen(
     }
     var pendingRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
+    var missingAppsMessage by remember { mutableStateOf<String?>(null) }
+    var openAppsRequest by rememberSaveable { mutableLongStateOf(0L) }
+    val appBackdrop = rememberLayerLiquidBackdrop()
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
     val safeBottomInset = with(density) { WindowInsets.safeDrawing.getBottom(density).toDp() }
-    val navOverlayReserve = safeBottomInset + 81.dp
+    val navOverlayReserve = safeBottomInset + 86.dp
 
     LaunchedEffect(selectedTab) {
         if (selectedTab == 4) TunnelManager.clearUnreadErrors()
@@ -387,6 +394,13 @@ fun MainScreen(
     }
 
     val pendingFileUri = MainActivity.pendingFileUri.value
+    val pendingMissingApps = MainActivity.pendingMissingAppsMessage.value
+    LaunchedEffect(pendingMissingApps) {
+        if (pendingMissingApps != null) {
+            missingAppsMessage = pendingMissingApps
+            MainActivity.pendingMissingAppsMessage.value = null
+        }
+    }
     val pendingProfileLink = MainActivity.pendingProfileLink.value
     LaunchedEffect(pendingFileUri, pendingProfileLink) {
         if (pendingFileUri != null || pendingProfileLink != null) {
@@ -475,9 +489,10 @@ fun MainScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        AppBackdrop(modifier = Modifier.matchParentSize())
+        Box(modifier = Modifier.matchParentSize().layerLiquidBackdrop(appBackdrop)) {
+            AppBackdrop(modifier = Modifier.matchParentSize())
 
-        Scaffold(
+            Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
             containerColor = Color.Transparent,
             contentColor = MaterialTheme.colorScheme.onBackground,
@@ -523,65 +538,83 @@ fun MainScreen(
                 }
             },
         ) { padding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .consumeWindowInsets(padding)
-            ) {
-                Box(Modifier.fillMaxSize().padding(bottom = navOverlayReserve)) {
+            // Прокручиваемые списки просвечивают сквозь стеклянную панель навигации;
+            // экраны с закреплёнными нижними элементами сохраняют фиксированный нижний отступ.
+            val bleedBehindNavBar = selectedTab == 2 || selectedTab == 5 || selectedTab == 6
+            CompositionLocalProvider(LocalNavBarBottomReserve provides navOverlayReserve) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .consumeWindowInsets(padding)
+                        .padding(bottom = if (bleedBehindNavBar) 0.dp else navOverlayReserve)
+                ) {
                     tabStateHolder.SaveableStateProvider(selectedTab) {
-                    when (selectedTab) {
-                        0 -> ConnectionHome(
-                            settingsStore = settingsStore,
-                            openProfiles = { selectedTab = 2 },
-                            openExceptions = { selectedTab = 3 },
-                            onConnectRequested = { pendingSwitchToLogs = true },
-                        )
-                        5 -> if (currentTransport != null && transportDetails != null) {
-                            SettingsTab(settingsStore, currentTransport, transportDetails, vkTeamsCreds)
+                        when (selectedTab) {
+                            0 -> ConnectionHome(
+                                settingsStore = settingsStore,
+                                openProfiles = { selectedTab = 2 },
+                                onMissingApps = { missingAppsMessage = it },
+                                onConnectRequested = { pendingSwitchToLogs = true },
+                            )
+                            5 -> if (currentTransport != null && transportDetails != null) {
+                                SettingsTab(settingsStore, currentTransport, transportDetails, vkTeamsCreds)
+                            }
+                            1 -> ServersTab(serversStore, servers)
+                            2 -> MrttProfiles(
+                                state = profileList,
+                                store = profilesStore,
+                                hideAddress = hideProfileAddress,
+                                scanQr = scanQr,
+                                file = MainActivity.pendingFileUri.value,
+                                onFileHandled = { MainActivity.pendingFileUri.value = null },
+                                requestImport = false,
+                                onImportHandled = {},
+                                link = pendingProfileLink ?: pendingQrText,
+                                onLinkHandled = {
+                                    if (pendingProfileLink != null) MainActivity.pendingProfileLink.value = null
+                                    else pendingQrText = null
+                                },
+                            )
+                            3 -> ExceptionsTab(openAppsRequest = openAppsRequest)
+                            4 -> LogsTab()
+                            6 -> AdBlockTab()
                         }
-                        1 -> ServersTab(serversStore, servers)
-                        2 -> MrttProfiles(
-                            state = profileList,
-                            store = profilesStore,
-                            hideAddress = hideProfileAddress,
-                            scanQr = scanQr,
-                            file = MainActivity.pendingFileUri.value,
-                            onFileHandled = { MainActivity.pendingFileUri.value = null },
-                            requestImport = false,
-                            onImportHandled = {},
-                            link = pendingProfileLink ?: pendingQrText,
-                            onLinkHandled = {
-                                if (pendingProfileLink != null) MainActivity.pendingProfileLink.value = null
-                                else pendingQrText = null
-                            },
-                        )
-                        3 -> ExceptionsTab()
-                        4 -> LogsTab()
-                        6 -> AdBlockTab()
-                    }
                     }
                 }
-
-                ProxyNavigationBar(
-                    navItems = activeNavItems,
-                    selectedTab = selectedTab,
-                    unreadErrors = unreadErrors,
-                    tunnelRunning = tunnelRunning,
-                    onTabSelected = { visualIndex ->
-                        val tabId = activeNavItems.getOrNull(visualIndex)?.id ?: return@ProxyNavigationBar
-                        if (selectedTab != tabId) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            selectedTab = tabId
-                            if (tabId == 4) TunnelManager.clearUnreadErrors()
-                        }
-                    },
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                )
             }
         }
+        }
 
+        ProxyNavigationBar(
+            navItems = activeNavItems,
+            selectedTab = selectedTab,
+            unreadErrors = unreadErrors,
+            tunnelRunning = tunnelRunning,
+            backdrop = appBackdrop,
+            onTabHovered = {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            },
+            onTabSelected = { visualIndex ->
+                val tabId = activeNavItems.getOrNull(visualIndex)?.id ?: return@ProxyNavigationBar
+                if (selectedTab != tabId) {
+                    selectedTab = tabId
+                    if (tabId == 4) TunnelManager.clearUnreadErrors()
+                }
+            },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+
+        MissingAppsGlassOverlay(
+            message = missingAppsMessage,
+            backdrop = appBackdrop,
+            onSelectApps = {
+                missingAppsMessage = null
+                openAppsRequest += 1L
+                selectedTab = 3
+            },
+            onDismiss = { missingAppsMessage = null },
+        )
     }
 
     if (showQuickSettings) MrttQuickSettings(settingsStore, themeMode, onThemeChange) { showQuickSettings = false }
@@ -619,97 +652,77 @@ private fun ProxyNavigationBar(
     selectedTab: Int,
     unreadErrors: Int,
     tunnelRunning: Boolean,
+    backdrop: LiquidBackdrop,
+    onTabHovered: () -> Unit,
     onTabSelected: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
 ) {
+    if (navItems.isEmpty()) return
     val colors = MaterialTheme.colorScheme
-    val unselectedColor = colors.onSurfaceVariant
-    val shellShape = RoundedCornerShape(28.dp)
-    val tabShape = RoundedCornerShape(24.dp)
     val selectedIndex = navItems.indexOfFirst { it.id == selectedTab }.coerceAtLeast(0)
-    val position = animateFloatAsState(selectedIndex.toFloat(), tween(180), label = "tab highlight")
     val textMeasurer = rememberTextMeasurer()
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
-        Surface(
-            shape = shellShape,
-            color = Color.Transparent,
-            tonalElevation = 0.dp,
-            modifier = Modifier.fillMaxWidth().mrttGlass(shellShape)
-        ) {
-            BoxWithConstraints(Modifier.fillMaxWidth().height(66.dp).padding(4.dp)) {
-                val cell = maxWidth / navItems.size
-                val labelStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                val density = LocalDensity.current
-                val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
-                val fontSizes = remember(navItems, labelStyle, cell, density, textMeasurer) {
-                    val available = with(density) { (cell - 6.dp).toPx() }.coerceAtLeast(1f)
-                    navItems.associate { item ->
-                        val width = textMeasurer.measure(item.label, labelStyle, softWrap = false, maxLines = 1).size.width
-                        item.id to (10f * (available / width.coerceAtLeast(1)).coerceAtMost(1f)).sp
-                    }
-                }
-                Box(Modifier.width(cell).fillMaxHeight().graphicsLayer {
-                    translationX = cell.toPx() * position.value * if (rtl) -1f else 1f
-                }.mrttGlass(tabShape, selected = true))
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .selectableGroup()
+        val cell = ((maxWidth - 8.dp) / navItems.size).coerceAtLeast(1.dp)
+        val labelStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+        val density = LocalDensity.current
+        val fontSizes = remember(navItems, labelStyle, cell, density, textMeasurer) {
+            val available = with(density) { (cell - 6.dp).toPx() }.coerceAtLeast(1f)
+            navItems.associate { item ->
+                val width = textMeasurer.measure(item.label, labelStyle, softWrap = false, maxLines = 1).size.width
+                item.id to (10f * (available / width.coerceAtLeast(1)).coerceAtMost(1f)).sp
+            }
+        }
+        LiquidFloatingBottomBar(
+            selectedIndex = selectedIndex,
+            tabsCount = navItems.size,
+            backdrop = backdrop,
+            onSelected = onTabSelected,
+            onHoverTabChanged = { onTabHovered() },
+        ) { activateTab ->
+            val active = LocalLiquidTabActive.current
+            val iconColor = LocalContentColor.current
+            navItems.forEachIndexed { index, item ->
+                val selected = item.id == selectedTab
+                LiquidFloatingBottomBarItem(
+                    selected = selected,
+                    onClick = { activateTab(index) },
                 ) {
-                    navItems.forEachIndexed { index, item ->
-                        val selected = item.id == selectedTab
-                        val iconColor = if (selected) colors.onSurface else unselectedColor
-
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clip(tabShape)
-                                .selectable(selected, role = Role.Tab, onClick = { onTabSelected(index) }),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(contentAlignment = Alignment.TopEnd) {
-                                Icon(
-                                    // Плоские outlined-иконки; активная вкладка — через цветной контейнер.
-                                    imageVector = if (item.id == selectedTab) item.selectedIcon else item.unselectedIcon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(22.dp),
-                                    tint = iconColor
-                                )
-                                if (item.id == 4 && unreadErrors > 0) {
-                                    Badge(
-                                        containerColor = if (tunnelRunning) colors.primary else MRTTColors.warning,
-                                        contentColor = colors.onPrimary,
-                                        modifier = Modifier.offset(x = 5.dp, y = (-5).dp)
-                                    ) {
-                                        Text(if (unreadErrors > 99) "99+" else "$unreadErrors")
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = item.label,
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 3.dp),
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = fontSizes.getValue(item.id),
-                                ),
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = iconColor,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                            )
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        Icon(
+                            imageVector = if (active) item.selectedIcon else item.unselectedIcon,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp),
+                            tint = iconColor,
+                        )
+                        if (item.id == 4 && unreadErrors > 0) {
+                            Badge(
+                                containerColor = if (tunnelRunning) colors.primary else MRTTColors.warning,
+                                contentColor = colors.onPrimary,
+                                modifier = Modifier.offset(x = 5.dp, y = (-5).dp),
+                            ) {
+                                Text(if (unreadErrors > 99) "99+" else "$unreadErrors")
                             }
                         }
                     }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = item.label,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 3.dp),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = fontSizes.getValue(item.id),
+                        ),
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        color = iconColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
                 }
             }
         }

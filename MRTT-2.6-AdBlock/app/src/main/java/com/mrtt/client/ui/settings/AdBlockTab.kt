@@ -18,11 +18,12 @@ import com.mrtt.client.AdBlock
 internal fun AdBlockTab() {
     val context = LocalContext.current
     val filter = remember(context) { AdBlock(context.filesDir) }
+    val navReserve = LocalNavBarBottomReserve.current
     Column(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp),
+            .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp + navReserve),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         AdBlockContent(filter)

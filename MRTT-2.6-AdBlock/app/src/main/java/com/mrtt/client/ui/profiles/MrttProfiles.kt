@@ -221,8 +221,9 @@ internal fun MrttProfiles(
     val shape = MaterialTheme.shapes.large
     val colors = MaterialTheme.colorScheme
     val listFill = colors.surfaceContainerLow
+    val navReserve = LocalNavBarBottomReserve.current
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(state = listState, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp)) {
+        LazyColumn(state = listState, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp + navReserve)) {
             item(key = "heading") {
                 val panel = if (byGroup[""].isNullOrEmpty()) Modifier.mrttGlass(shape)
                     else Modifier.background(listFill, RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
@@ -360,7 +361,7 @@ internal fun MrttProfiles(
                 }
             }
         }
-        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
+        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).padding(bottom = navReserve))
     }
 
     groupEditor?.let { group ->

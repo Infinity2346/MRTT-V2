@@ -88,13 +88,20 @@ private val BypassControlShape = RoundedCornerShape(14.dp)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ExceptionsTab() {
+fun ExceptionsTab(openAppsRequest: Long = 0L) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     val settingsStore = remember { SettingsStore(context) }
     val colors = MaterialTheme.colorScheme
 
     var pane by rememberSaveable { mutableStateOf(ExceptionsPane.Overview) }
+    var handledOpenAppsRequest by rememberSaveable { mutableLongStateOf(0L) }
+    LaunchedEffect(openAppsRequest) {
+        if (openAppsRequest > handledOpenAppsRequest) {
+            handledOpenAppsRequest = openAppsRequest
+            pane = ExceptionsPane.Apps
+        }
+    }
     BackHandler(enabled = pane != ExceptionsPane.Overview) { pane = ExceptionsPane.Overview }
 
     val savedExcluded by settingsStore.excludedApps.collectAsStateWithLifecycle(initialValue = "")
