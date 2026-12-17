@@ -13,8 +13,167 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  audit-apks:
+    name: Audit published APKs
+    if: contains(github.event.head_commit.message, '[audit-only]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Inspect published APK signatures and ZIP/asset layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/audit
+          cd /tmp/audit
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" "build-tools;35.0.0" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          echo "::notice title=Available build-tools::$(ls "$ANDROID_HOME/build-tools" | tr '\n' ' ')"
+
+          gh release download mrtt-2.6.1-25 --repo "$GITHUB_REPOSITORY" -p "MRTT-2.6.1-arm64-v8a.apk" -O r25.apk
+          gh release download mrtt-2.6.1-24 --repo "$GITHUB_REPOSITORY" -p "MRTT-2.6.1-arm64-v8a.apk" -O r24.apk
+          gh release download mrtt-1.6-18 --repo "$GITHUB_REPOSITORY" -p "MRTT-1.6-arm64-v8a.apk" -O r18.apk
+          gh release download mrtt-1.0-beta1-19 --repo "$GITHUB_REPOSITORY" -p "app-arm64-v8a-maxTest.apk" -O r19.apk
+          gh release download v2.6 --repo ttrroyy/MRTT -p "MRTT-arm64-v8a.apk" -O upstream26.apk || true
+
+          python3 - <<'PY'
+          import hashlib, os, struct, subprocess, zipfile, zlib
+
+          def emit(title, msg):
+              msg = msg.replace("%", "%25").replace("\r", "").replace("\n", " | ")[:3800]
+              print(f"::notice title={title}::{msg}")
+
+          bt_dirs = sorted(os.listdir(os.environ["ANDROID_HOME"] + "/build-tools"))
+
+          def parse_sig_block(path):
+              with open(path, "rb") as f:
+                  data = f.read()
+              eocd = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+              if eocd < 0:
+                  return "no EOCD"
+              cd_size, cd_off, cmt_len = struct.unpack_from("<IIH", data, eocd + 12)
+              if cd_off < 24 or data[cd_off-16:cd_off] != b"APK Sig Block 42":
+                  return f"no SigBlock (cd_off={cd_off}, cmt={cmt_len})"
+              blk_size = struct.unpack_from("<Q", data, cd_off - 24)[0]
+              blk_start = cd_off - 8 - blk_size
+              pos = blk_start + 8
+              end = cd_off - 24
+              ids = []
+              while pos + 12 <= end:
+                  plen = struct.unpack_from("<Q", data, pos)[0]
+                  pid = struct.unpack_from("<I", data, pos + 8)[0]
+                  payload = data[pos+12:pos+8+plen]
+                  extra = ""
+                  if pid in (0x7109871a, 0xf05368c0) and len(payload) > 20:
+                      # signers -> signer -> signed_data -> digests -> (len, alg_id, ...)
+                      try:
+                          s_len = struct.unpack_from("<I", payload, 0)[0]
+                          p = 4
+                          one_len = struct.unpack_from("<I", payload, p)[0]
+                          p += 4
+                          sd_len = struct.unpack_from("<I", payload, p)[0]
+                          sd = payload[p+4:p+4+sd_len]
+                          d_len = struct.unpack_from("<I", sd, 0)[0]
+                          dp = 4
+                          algs = []
+                          while dp < 4 + d_len:
+                              elen = struct.unpack_from("<I", sd, dp)[0]
+                              alg = struct.unpack_from("<I", sd, dp + 4)[0]
+                              algs.append(hex(alg))
+                              dp += 4 + elen
+                          extra = f" algs={algs}"
+                      except Exception as e:
+                          extra = f" err={e}"
+                  ids.append(f"{hex(pid)}({plen-4}B{extra})")
+                  pos += 8 + plen
+              return f"cd_off={cd_off} blk={blk_size} cmt={cmt_len} ids={ids}"
+
+          def check_asset_szipinf(path, entry_name):
+              with zipfile.ZipFile(path) as zf:
+                  if entry_name not in zf.namelist():
+                      return "MISSING"
+                  zi = zf.getinfo(entry_name)
+                  with open(path, "rb") as f:
+                      f.seek(zi.header_offset)
+                      lfh = f.read(30)
+                      sig, ver, lflag, lmeth, lmtime, lmdate, lcrc, lcomp, luncomp, lnlen, lxlen = struct.unpack("<IHHHHHIIIHH", lfh)
+                      data_off = zi.header_offset + 30 + lnlen + lxlen
+                      f.seek(data_off)
+                      raw = f.read(zi.compress_size)
+                  mismatch = []
+                  if lflag != zi.flag_bits: mismatch.append(f"flag:{lflag}!={zi.flag_bits}")
+                  if lmeth != zi.compress_type: mismatch.append(f"meth:{lmeth}!={zi.compress_type}")
+                  if lcomp != zi.compress_size: mismatch.append(f"comp:{lcomp}!={zi.compress_size}")
+                  if luncomp != zi.file_size: mismatch.append(f"uncomp:{luncomp}!={zi.file_size}")
+                  if lcrc != zi.CRC: mismatch.append(f"crc:{lcrc:#x}!={zi.CRC:#x}")
+                  if lxlen != len(zi.extra): mismatch.append(f"xlen:{lxlen}!={len(zi.extra)}")
+                  # Simulate AOSP StreamingZipInflater: -MAX_WBITS, 32KB chunks, Z_SYNC_FLUSH
+                  if zi.compress_type == 8:
+                      try:
+                          d = zlib.decompressobj(-15)
+                          out_len = 0
+                          crc = 0
+                          for i in range(0, len(raw), 32768):
+                              chunk = raw[i:i+32768]
+                              out = d.decompress(chunk)
+                              out_len += len(out)
+                              crc = zlib.crc32(out, crc)
+                          out = d.flush()
+                          out_len += len(out)
+                          crc = zlib.crc32(out, crc)
+                          sz = f"sz_ok len={out_len} eof={d.eof} crc_ok={(crc & 0xffffffff)==zi.CRC}"
+                      except Exception as e:
+                          sz = f"sz_FAIL:{e}"
+                  else:
+                      sz = "stored"
+                  return f"meth={zi.compress_type} flag={zi.flag_bits:#x} ver={zi.extract_version}/{ver} comp={zi.compress_size} uncomp={zi.file_size} off={zi.header_offset} data_off={data_off} lxlen={lxlen} cxlen={len(zi.extra)} mm={mismatch} {sz}"
+
+          for fn in ["r25.apk", "r24.apk", "r18.apk", "r19.apk", "upstream26.apk"]:
+              if not os.path.exists(fn):
+                  continue
+              sz = os.path.getsize(fn)
+              sha = hashlib.sha256(open(fn, "rb").read()).hexdigest()[:16]
+              lines = [f"size={sz} sha={sha}"]
+              lines.append("sig=" + parse_sig_block(fn))
+              with zipfile.ZipFile(fn) as zf:
+                  mi = [n for n in zf.namelist() if n.startswith("META-INF/")]
+                  dups = len(zf.namelist()) - len(set(zf.namelist()))
+                  dd = sum(1 for i in zf.infolist() if i.flag_bits & 8)
+                  z64 = sum(1 for i in zf.infolist() if i.file_size >= 0xffffffff or i.compress_size >= 0xffffffff or i.header_offset >= 0xffffffff)
+                  lines.append(f"entries={len(zf.namelist())} dups={dups} data_desc={dd} zip64={z64} meta={mi}")
+                  for n in mi:
+                      if n.endswith(".SF"):
+                          txt = zf.read(n).decode("utf-8", "replace")
+                          hdr = [l for l in txt.splitlines()[:10] if l.strip()]
+                          lines.append(f"SF({n})={hdr}")
+                  if "resources.arsc" in zf.namelist():
+                      ri = zf.getinfo("resources.arsc")
+                      with open(fn, "rb") as f:
+                          f.seek(ri.header_offset + 26)
+                          nlen, xlen = struct.unpack("<HH", f.read(4))
+                      lines.append(f"arsc meth={ri.compress_type} align4={(ri.header_offset+30+nlen+xlen)%4==0}")
+                  libs = [(i.filename, i.compress_type) for i in zf.infolist() if i.filename.startswith("lib/")]
+                  lines.append(f"libs={libs}")
+              for asset in ["assets/deploy.sh", "assets/server-linux-amd64"]:
+                  lines.append(f"{asset}: {check_asset_szipinf(fn, asset)}")
+              # apksigner verify with each installed build-tools
+              for bt in bt_dirs:
+                  apks = f"{os.environ['ANDROID_HOME']}/build-tools/{bt}/apksigner"
+                  if not os.path.exists(apks):
+                      continue
+                  for label, args in [("def", []), ("v1", ["--min-sdk-version","21","--max-sdk-version","23"]), ("v2", ["--min-sdk-version","24","--max-sdk-version","27"]), ("v3", ["--min-sdk-version","28"])]:
+                      r = subprocess.run([apks, "verify", "--verbose", "--print-certs"] + args + [fn], capture_output=True, text=True)
+                      out = (r.stdout + r.stderr).splitlines()
+                      ver_lines = [l for l in out if "Verified using" in l or "ERROR" in l or "WARNING" in l or "SHA-256 digest" in l]
+                      lines.append(f"bt{bt}[{label}] rc={r.returncode}: {ver_lines[:6]}")
+              emit(f"AUDIT {fn}", "\n".join(lines))
+          PY
+
   build-mrtt-apk:
     name: Build signed MRTT 2.6 APK
+    if: "!contains(github.event.head_commit.message, '[audit-only]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
