@@ -343,7 +343,7 @@ private suspend fun stageCascadeClient(context: Context, ssh: ManagedServerSSH):
     }
     val stage = newExitStage(ssh)
     try {
-        val binary = context.assets.open("cascade-linux-$architecture").use { it.readBytes() }
+        val binary = readApkAssetBytes(context, "cascade-linux-$architecture")
         ssh.runRoot("umask 077; cat > '$stage/client'; chmod 700 '$stage/client'", binary, 180_000)
         return stage
     } catch (e: Exception) {

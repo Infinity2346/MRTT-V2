@@ -13,188 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  audit-apks:
-    name: Audit published APKs
-    if: contains(github.event.head_commit.message, '[audit-only]')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Inspect published APK signatures and ZIP/asset layout
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/audit
-          cd /tmp/audit
-          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          echo "::notice title=Available build-tools::$(ls "$ANDROID_HOME/build-tools" | tr '\n' ' ')"
-
-          gh release download mrtt-2.6.1-25 --repo "$GITHUB_REPOSITORY" -p "MRTT-2.6.1-arm64-v8a.apk" -O r25.apk
-          gh release download mrtt-2.6.1-24 --repo "$GITHUB_REPOSITORY" -p "MRTT-2.6.1-arm64-v8a.apk" -O r24.apk
-          gh release download mrtt-1.6-18 --repo "$GITHUB_REPOSITORY" -p "MRTT-1.6-arm64-v8a.apk" -O r18.apk
-          gh release download mrtt-1.0-beta1-19 --repo "$GITHUB_REPOSITORY" -p "app-arm64-v8a-maxTest.apk" -O r19.apk
-          gh release download v2.6 --repo ttrroyy/MRTT -p "MRTT-arm64-v8a.apk" -O upstream26.apk || true
-
-          python3 - <<'PY'
-          import hashlib, os, struct, subprocess, zipfile, zlib
-
-          def emit(title, msg):
-              msg = msg.replace("%", "%25").replace("\r", "").replace("\n", " | ")[:3800]
-              print(f"::notice title={title}::{msg}")
-
-          bt_dirs = sorted(os.listdir(os.environ["ANDROID_HOME"] + "/build-tools"))
-
-          def parse_sig_block(path):
-              with open(path, "rb") as f:
-                  data = f.read()
-              eocd = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
-              if eocd < 0:
-                  return "no EOCD"
-              cd_size, cd_off, cmt_len = struct.unpack_from("<IIH", data, eocd + 12)
-              if cd_off < 24 or data[cd_off-16:cd_off] != b"APK Sig Block 42":
-                  return f"no SigBlock (cd_off={cd_off}, cmt={cmt_len})"
-              blk_size = struct.unpack_from("<Q", data, cd_off - 24)[0]
-              blk_start = cd_off - 8 - blk_size
-              pos = blk_start + 8
-              end = cd_off - 24
-              ids = []
-              while pos + 12 <= end:
-                  plen = struct.unpack_from("<Q", data, pos)[0]
-                  pid = struct.unpack_from("<I", data, pos + 8)[0]
-                  payload = data[pos+12:pos+8+plen]
-                  extra = ""
-                  if pid in (0x7109871a, 0xf05368c0) and len(payload) > 20:
-                      # signers -> signer -> signed_data -> digests -> (len, alg_id, ...)
-                      try:
-                          s_len = struct.unpack_from("<I", payload, 0)[0]
-                          p = 4
-                          one_len = struct.unpack_from("<I", payload, p)[0]
-                          p += 4
-                          sd_len = struct.unpack_from("<I", payload, p)[0]
-                          sd = payload[p+4:p+4+sd_len]
-                          d_len = struct.unpack_from("<I", sd, 0)[0]
-                          dp = 4
-                          algs = []
-                          while dp < 4 + d_len:
-                              elen = struct.unpack_from("<I", sd, dp)[0]
-                              alg = struct.unpack_from("<I", sd, dp + 4)[0]
-                              algs.append(hex(alg))
-                              dp += 4 + elen
-                          extra = f" algs={algs}"
-                      except Exception as e:
-                          extra = f" err={e}"
-                  ids.append(f"{hex(pid)}({plen-4}B{extra})")
-                  pos += 8 + plen
-              return f"cd_off={cd_off} blk={blk_size} cmt={cmt_len} ids={ids}"
-
-          def check_asset_szipinf(path, entry_name):
-              with zipfile.ZipFile(path) as zf:
-                  if entry_name not in zf.namelist():
-                      return "MISSING"
-                  zi = zf.getinfo(entry_name)
-                  with open(path, "rb") as f:
-                      f.seek(zi.header_offset)
-                      lfh = f.read(30)
-                      sig, ver, lflag, lmeth, lmtime, lmdate, lcrc, lcomp, luncomp, lnlen, lxlen = struct.unpack("<IHHHHHIIIHH", lfh)
-                      data_off = zi.header_offset + 30 + lnlen + lxlen
-                      f.seek(data_off)
-                      raw = f.read(zi.compress_size)
-                  mismatch = []
-                  if lflag != zi.flag_bits: mismatch.append(f"flag:{lflag}!={zi.flag_bits}")
-                  if lmeth != zi.compress_type: mismatch.append(f"meth:{lmeth}!={zi.compress_type}")
-                  if lcomp != zi.compress_size: mismatch.append(f"comp:{lcomp}!={zi.compress_size}")
-                  if luncomp != zi.file_size: mismatch.append(f"uncomp:{luncomp}!={zi.file_size}")
-                  if lcrc != zi.CRC: mismatch.append(f"crc:{lcrc:#x}!={zi.CRC:#x}")
-                  if lxlen != len(zi.extra): mismatch.append(f"xlen:{lxlen}!={len(zi.extra)}")
-                  # Simulate AOSP StreamingZipInflater: -MAX_WBITS, 32KB chunks, Z_SYNC_FLUSH
-                  if zi.compress_type == 8:
-                      try:
-                          d = zlib.decompressobj(-15)
-                          out_len = 0
-                          crc = 0
-                          for i in range(0, len(raw), 32768):
-                              chunk = raw[i:i+32768]
-                              out = d.decompress(chunk)
-                              out_len += len(out)
-                              crc = zlib.crc32(out, crc)
-                          out = d.flush()
-                          out_len += len(out)
-                          crc = zlib.crc32(out, crc)
-                          sz = f"sz_ok len={out_len} eof={d.eof} crc_ok={(crc & 0xffffffff)==zi.CRC}"
-                      except Exception as e:
-                          sz = f"sz_FAIL:{e}"
-                  else:
-                      sz = "stored"
-                  return f"meth={zi.compress_type} flag={zi.flag_bits:#x} ver={zi.extract_version}/{ver} comp={zi.compress_size} uncomp={zi.file_size} off={zi.header_offset} data_off={data_off} lxlen={lxlen} cxlen={len(zi.extra)} mm={mismatch} {sz}"
-
-          for fn in ["r25.apk", "r24.apk", "r18.apk", "r19.apk", "upstream26.apk"]:
-              if not os.path.exists(fn):
-                  continue
-              sz = os.path.getsize(fn)
-              sha = hashlib.sha256(open(fn, "rb").read()).hexdigest()[:16]
-              lines = [f"size={sz} sha={sha}"]
-              lines.append("sig=" + parse_sig_block(fn))
-              with zipfile.ZipFile(fn) as zf:
-                  mi_sig = [n for n in zf.namelist() if n.startswith("META-INF/") and (n.endswith((".SF",".RSA",".DSA",".EC",".MF")) or "services/" in n)]
-                  dups = len(zf.namelist()) - len(set(zf.namelist()))
-                  dd = sum(1 for i in zf.infolist() if i.flag_bits & 8)
-                  z64 = sum(1 for i in zf.infolist() if i.file_size >= 0xffffffff or i.compress_size >= 0xffffffff or i.header_offset >= 0xffffffff)
-                  lines.append(f"entries={len(zf.namelist())} dups={dups} dd={dd} z64={z64} sig_meta={mi_sig}")
-                  for n in mi_sig:
-                      if n.endswith(".SF"):
-                          txt = zf.read(n).decode("utf-8", "replace")
-                          hdr = [l for l in txt.splitlines()[:4] if l.strip()]
-                          lines.append(f"SF({n})={hdr}")
-                  # Check every asset and all entries for LFH vs CD mismatches
-                  all_mm = []
-                  with open(fn, "rb") as f:
-                      for zi in zf.infolist():
-                          f.seek(zi.header_offset)
-                          lfh = f.read(30)
-                          _, _, lf, lm, _, _, lc, lcs, lus, lnl, lxl = struct.unpack("<IHHHHHIIIHH", lfh)
-                          if (lf, lm, lc, lcs, lus) != (zi.flag_bits, zi.compress_type, zi.CRC, zi.compress_size, zi.file_size):
-                              all_mm.append(zi.filename)
-                  lines.append(f"all_lfh_mm={all_mm[:10]} (total {len(all_mm)})")
-                  if "resources.arsc" in zf.namelist():
-                      ri = zf.getinfo("resources.arsc")
-                      with open(fn, "rb") as f:
-                          f.seek(ri.header_offset + 26)
-                          nlen, xlen = struct.unpack("<HH", f.read(4))
-                      lines.append(f"arsc meth={ri.compress_type} align4={(ri.header_offset+30+nlen+xlen)%4==0}")
-                  libs = [(i.filename, i.compress_type) for i in zf.infolist() if i.filename.startswith("lib/")]
-                  lines.append(f"libs={libs}")
-              for asset in ["assets/deploy.sh", "assets/server-linux-amd64"]:
-                  lines.append(f"{asset}: {check_asset_szipinf(fn, asset)}")
-              # apksigner verify with each installed build-tools
-              for bt in ["34.0.0", "35.0.0", "36.0.0", "37.0.0"]:
-                  apks = f"{os.environ['ANDROID_HOME']}/build-tools/{bt}/apksigner"
-                  if not os.path.exists(apks):
-                      continue
-                  for label, args in [("def", []), ("v1", ["--min-sdk-version","21","--max-sdk-version","23"]), ("v2", ["--min-sdk-version","24","--max-sdk-version","27"]), ("v3", ["--min-sdk-version","28"])]:
-                      r = subprocess.run([apks, "verify", "--verbose"] + args + [fn], capture_output=True, text=True)
-                      out = (r.stdout + r.stderr).splitlines()
-                      flags = []
-                      for l in out:
-                          s = l.strip()
-                          if "Verified using v1" in s: flags.append("v1=" + s.rsplit(":",1)[-1].strip())
-                          elif "Verified using v2" in s: flags.append("v2=" + s.rsplit(":",1)[-1].strip())
-                          elif "Verified using v3.1" in s: flags.append("v3.1=" + s.rsplit(":",1)[-1].strip())
-                          elif "Verified using v3 scheme" in s: flags.append("v3=" + s.rsplit(":",1)[-1].strip())
-                          elif "Verified using v4" in s: flags.append("v4=" + s.rsplit(":",1)[-1].strip())
-                          elif "ERROR" in s or "WARNING" in s: flags.append(s)
-                      lines.append(f"{bt}[{label}]={r.returncode}({','.join(flags)})")
-              # Also check zipalign & v3/v2 cert SHA-256 and uncompressed extra/order
-              rz = subprocess.run([f"{os.environ['ANDROID_HOME']}/build-tools/36.0.0/zipalign", "-c", "-P", "16", "4", fn], capture_output=True, text=True)
-              rc = subprocess.run([f"{os.environ['ANDROID_HOME']}/build-tools/36.0.0/apksigner", "verify", "--print-certs", fn], capture_output=True, text=True)
-              sha_line = [l.strip() for l in rc.stdout.splitlines() if "SHA-256" in l or "DN:" in l]
-              lines.append(f"za36={rz.returncode} certs={sha_line}")
-              emit(f"AUDIT {fn}", "\n".join(lines))
-          PY
-
   build-mrtt-apk:
     name: Build signed MRTT 2.6 APK
-    if: "!contains(github.event.head_commit.message, '[audit-only]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
@@ -306,12 +126,14 @@ jobs:
             echo "SIGNING_SOURCE=$SIGNING_SOURCE"
             echo "SIGNING_SHA256=$cert_sha256"
           } >> "$GITHUB_ENV"
+          expected_signer_hex="$(printf '%s' "$cert_sha256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
           printf '%s\n' \
             "sdk.dir=$ANDROID_HOME" \
             "KEYSTORE_FILE=$keystore" \
             "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" \
             "KEY_ALIAS=$KEY_ALIAS" \
-            "KEY_PASSWORD=$KEY_PASSWORD" > MRTT-2.6-AdBlock/local.properties
+            "KEY_PASSWORD=$KEY_PASSWORD" \
+            "EXPECTED_SIGNER_SHA256=$expected_signer_hex" > MRTT-2.6-AdBlock/local.properties
 
       - name: Run Android unit tests & assemble signed release APKs
         working-directory: MRTT-2.6-AdBlock
@@ -398,6 +220,7 @@ jobs:
               --ks-pass "env:CLEAN_KEYSTORE_PASSWORD" \
               --ks-key-alias "$CLEAN_KEY_ALIAS" \
               --key-pass "env:CLEAN_KEY_PASSWORD" \
+              --v1-signer-name CERT \
               --v1-signing-enabled true \
               --v2-signing-enabled true \
               --v3-signing-enabled true \
@@ -457,6 +280,32 @@ jobs:
               exit 1
             }
 
+            # 3b. Cross-verify v1/v2/v3 with other installed Android SDK build-tools versions (34/35/37).
+            for bt_ver in 34.0.0 35.0.0 37.0.0; do
+              alt_apksigner="$ANDROID_HOME/build-tools/$bt_ver/apksigner"
+              [ -x "$alt_apksigner" ] || continue
+              for range in "21:23:v1" "24:27:v2" "28::v3"; do
+                min_v="${range%%:*}"
+                rest="${range#*:}"
+                max_v="${rest%%:*}"
+                scheme="${rest#*:}"
+                extra_args=(--min-sdk-version "$min_v" --verbose --print-certs)
+                [ -n "$max_v" ] && extra_args+=(--max-sdk-version "$max_v")
+                alt_out="$("$alt_apksigner" verify "${extra_args[@]}" "$out" 2>&1)" || {
+                  echo "::error title=apksigner $bt_ver $scheme verify failed::$out: $(printf '%s' "$alt_out" | tr '\n' '|' | cut -c1-2000)"
+                  exit 1
+                }
+                grep -Eq "Verified using ${scheme} scheme[^:]*: true" <<< "$alt_out" || {
+                  echo "::error title=apksigner $bt_ver missing $scheme::$out"
+                  exit 1
+                }
+                grep -Fq "$expected_sha" <<< "$alt_out" || {
+                  echo "::error title=apksigner $bt_ver $scheme digest mismatch::$out (expected $expected_sha)"
+                  exit 1
+                }
+              done
+            done
+
             js_out="$(jarsigner -verify "$out" 2>&1)" || {
               echo "::error title=jarsigner verify failed::$out: $(printf '%s' "$js_out" | tr '\n' '|' | cut -c1-2000)"
               exit 1
@@ -479,9 +328,9 @@ jobs:
               exit 1
             fi
 
-            # 6. Verify Python ZipFile.testzip(), META-INF v1 files, resources.arsc, asset SHA-256 parity, and 16 KB ELF alignment.
+            # 6. Verify ZipFile.testzip(), LFH/CD parity, StreamingZipInflater simulation, APK Sig Block v2+v3, META-INF CERT.*, resources.arsc alignment, asset SHA-256 parity, and 16 KB ELF alignment.
             py_err="$(python3 - "$out" "MRTT-2.6-AdBlock/app/src/main/assets" 2>&1 <<'PY'
-          import hashlib, os, struct, sys, zipfile
+          import hashlib, os, struct, sys, zipfile, zlib
 
           apk_path, assets_dir = sys.argv[1], sys.argv[2]
           required_assets = {
@@ -520,18 +369,80 @@ jobs:
               if bad is not None:
                   sys.exit(f"ZipFile.testzip() failed on entry: {bad}")
 
-              names = set(apk.namelist())
+              all_names = apk.namelist()
+              if len(all_names) != len(set(all_names)):
+                  sys.exit("Duplicate ZIP entries found in APK")
+              names = set(all_names)
               if "META-INF/MANIFEST.MF" not in names:
                   sys.exit("Missing META-INF/MANIFEST.MF (v1 JAR signature)")
-              if not any(n.startswith("META-INF/") and n.endswith(".SF") for n in names):
-                  sys.exit("Missing META-INF/*.SF (v1 JAR signature)")
-              if not any(n.startswith("META-INF/") and n.endswith((".RSA", ".EC", ".DSA")) for n in names):
-                  sys.exit("Missing META-INF/*.RSA|.EC|.DSA (v1 JAR signature)")
+              if "META-INF/CERT.SF" not in names:
+                  sys.exit(f"Missing META-INF/CERT.SF (found: {sorted(n for n in names if n.startswith('META-INF/') and n.endswith('.SF'))})")
+              if not any(n in names for n in ("META-INF/CERT.RSA", "META-INF/CERT.EC", "META-INF/CERT.DSA")):
+                  sys.exit("Missing META-INF/CERT.RSA|.EC|.DSA (v1 JAR signature)")
 
               if "resources.arsc" not in names:
                   sys.exit("Missing resources.arsc")
-              if apk.getinfo("resources.arsc").compress_type != zipfile.ZIP_STORED:
+              ri = apk.getinfo("resources.arsc")
+              if ri.compress_type != zipfile.ZIP_STORED:
                   sys.exit("resources.arsc must be STORED uncompressed")
+
+              # Verify zero data descriptors, zero ZIP64, zero LFH/CD mismatches, and resources.arsc 4-byte alignment.
+              with open(apk_path, "rb") as raw_f:
+                  raw_f.seek(ri.header_offset + 26)
+                  r_nlen, r_xlen = struct.unpack("<HH", raw_f.read(4))
+                  if (ri.header_offset + 30 + r_nlen + r_xlen) % 4 != 0:
+                      sys.exit("resources.arsc payload is not 4-byte aligned")
+                  for zi in apk.infolist():
+                      if zi.flag_bits & 0x08:
+                          sys.exit(f"Unexpected ZIP data descriptor on {zi.filename}")
+                      if zi.file_size >= 0xFFFFFFFF or zi.compress_size >= 0xFFFFFFFF or zi.header_offset >= 0xFFFFFFFF:
+                          sys.exit(f"Unexpected ZIP64 entry: {zi.filename}")
+                      raw_f.seek(zi.header_offset)
+                      sig, _, lf, lm, _, _, lc, lcs, lus, lnl, lxl = struct.unpack("<IHHHHHIIIHH", raw_f.read(30))
+                      if sig != 0x04034B50:
+                          sys.exit(f"Bad LFH signature for {zi.filename}")
+                      if (lf, lm, lc, lcs, lus) != (zi.flag_bits, zi.compress_type, zi.CRC, zi.compress_size, zi.file_size):
+                          sys.exit(f"LFH/CD mismatch on {zi.filename}: LFH={(lf,lm,hex(lc),lcs,lus)} CD={(zi.flag_bits,zi.compress_type,hex(zi.CRC),zi.compress_size,zi.file_size)}")
+                      # Simulate AOSP StreamingZipInflater (inflateInit2(-MAX_WBITS), 32 KB chunks, Z_SYNC_FLUSH) for every asset.
+                      if zi.filename.startswith("assets/") and zi.compress_type == zipfile.ZIP_DEFLATED:
+                          raw_f.seek(zi.header_offset + 30 + lnl + lxl)
+                          comp_data = raw_f.read(zi.compress_size)
+                          dec = zlib.decompressobj(-15)
+                          out_len = 0
+                          crc = 0
+                          for off in range(0, len(comp_data), 32768):
+                              out = dec.decompress(comp_data[off:off + 32768])
+                              out_len += len(out)
+                              crc = zlib.crc32(out, crc)
+                          out = dec.flush()
+                          out_len += len(out)
+                          crc = zlib.crc32(out, crc)
+                          if not dec.eof or out_len != zi.file_size or (crc & 0xFFFFFFFF) != zi.CRC:
+                              sys.exit(f"StreamingZipInflater check failed on {zi.filename}: eof={dec.eof} len={out_len}/{zi.file_size} crc={crc&0xFFFFFFFF:#x}/{zi.CRC:#x}")
+
+                  # Verify APK Sig Block 42 contains both v2 (0x7109871a) and v3 (0xf05368c0) scheme IDs.
+                  file_len = os.fstat(raw_f.fileno()).st_size
+                  tail_len = min(file_len, 65557)
+                  raw_f.seek(file_len - tail_len)
+                  tail = raw_f.read(tail_len)
+                  eocd = tail.rfind(b"PK\x05\x06")
+                  if eocd < 0:
+                      sys.exit("EOCD not found in APK")
+                  cd_off = struct.unpack_from("<I", tail, eocd + 16)[0]
+                  raw_f.seek(cd_off - 24)
+                  blk_size, magic = struct.unpack("<Q16s", raw_f.read(24))
+                  if magic != b"APK Sig Block 42":
+                      sys.exit("Missing APK Sig Block 42")
+                  raw_f.seek(cd_off - 8 - blk_size + 8)
+                  body = raw_f.read(blk_size - 24)
+                  pos = 0
+                  scheme_ids = set()
+                  while pos + 12 <= len(body):
+                      plen, pid = struct.unpack_from("<QI", body, pos)
+                      scheme_ids.add(pid)
+                      pos += 8 + plen
+                  if 0x7109871A not in scheme_ids or 0xF05368C0 not in scheme_ids:
+                      sys.exit(f"APK Sig Block missing v2/v3 IDs: {[hex(x) for x in sorted(scheme_ids)]}")
 
               for rel, (exp_size, exp_sha) in sorted(disk_assets.items()):
                   entry = f"assets/{rel}"
@@ -578,7 +489,8 @@ jobs:
             exit 1
           fi
           (cd dist && sha256sum ./*.apk | sed 's| \./| |' > SHA256SUMS.txt && ls -lh)
-          echo "::notice title=Verified APKs (v1+v2+v3)::$(tr '\n' ';' < dist/SHA256SUMS.txt | cut -c1-3500)"
+          sizes="$(stat -c '%n=%sB' dist/*.apk | tr '\n' ' ')"
+          echo "::notice title=Verified APKs (v1+v2+v3)::$(tr '\n' ';' < dist/SHA256SUMS.txt | cut -c1-3200) | sizes: $sizes"
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -603,17 +515,16 @@ jobs:
           Релиз собран из \`MRTT-2.6-AdBlock\` (\`app.mrtt\`, \`versionCode ${APP_VERSION_CODE}\`, ветка \`${GITHUB_REF_NAME}\`, коммит \`${GITHUB_SHA}\`).
 
           ### Что добавлено и проверено в этой сборке
-          - **Исправление Liquid Glass нижней панели (после сборки 24):**
-            - В \`Modifier.drawLiquidBackdrop\` возвращалась цепочка без \`this then\`, из-за чего на Android 12+ сбрасывались предыдущие модификаторы (\`height\`, \`fillMaxWidth\`, \`alpha\`, \`translationX\`, \`shadow\`, \`layerLiquidBackdrop\`), панель растягивалась по центру экрана и перехватывала все касания. Цепочка \`this then\` восстановлена.
-            - Обрезка размытого и преломлённого слоя (\`clip = true; shape\`) и тень перенесены во внешний \`graphicsLayer\` до \`DrawLiquidBackdropNode\`, чтобы буфер отступа для размытия не выходил за контур капсулы.
-            - Слой акцентных иконок \`tabsBackdrop\` теперь записывается напрямую в offscreen (\`drawToScreen = false\`) без \`alpha(0f)\`, чтобы HWUI не пропускал его запись и не рисовал поверх панели.
-            - Внешний контейнер панели жёстко ограничен по высоте (\`66.dp\`), перехват касаний и свайпов (и \`DampedDragAnimation\`) перенесены на неподвижный внешний \`Box\` с детерминированным накоплением \`dragValue\`, а \`DrawLiquidBackdropNode\` инвалидируется при изменении координат.
-          - **Liquid Glass и интерактивная нижняя панель навигации (вдохновлено KernelSU / Kyant0/AndroidLiquidGlass):** плавающая капсула с живым размытием и усилением насыщенности фона позади панели (Android 12+), AGSL-преломлением стекла, 7-полосной хроматической дисперсией и направленным зеркальным бликом по краю (Android 13+), а также аккуратным полупрозрачным фолбэком для Android 9–10. Поддерживается **нажатие, удержание и плавное перетаскивание пальцем** между всеми вкладками с пружинной физикой, симметричным растяжением по скорости, увеличенной линзой-каплей, мягким overscroll-смещением панели и тактильным откликом при пересечении вкладок. На прокручиваемых вкладках («Профили», «Транспорт», «AdBlock») контент плавно проходит прямо под стеклянной панелью.
-          - **Новый диалог «Выберите приложения»:** окно предупреждения при запуске VPN в режиме белого списка без выбранных приложений полностью переработано в стиле MRTT Liquid Glass — с живым размытием фона, фирменной иконкой (сетка приложений с акцентной галочкой), бейджем режима «Белый список», плавной пружинной анимацией и переходом по кнопке «Выбрать приложения» сразу в список приложений.
-          - **Каноническая подпись и проверка всех 3 схем (v1 + v2 + v3):** каждый APK после сборки выравнивается через \`zipalign -f -P 16 4\` и подписывается официальным \`apksigner sign\` (схемы **v1 + v2 + v3**, без особенностей инкрементальной подписи AGP \`zipflinger\`), после чего проходит проверку \`apksigner verify\` для **v1 (JAR, API 21–23)**, **v2 (API 24–27)**, **v3 (API 28+ и API 36)** и \`jarsigner -verify\` с проверкой SHA-256 сертификата. Внешняя переподпись (например, в MT Manager в \`*_sign.apk\`) **не требуется**.
-          - **Полная проверка целостности ZIP и ассетов:** каждый APK проверяется через \`unzip -t\`, \`zipfile.ZipFile.testzip()\`, \`zipalign -c -P 16 4\`, побайтовое совпадение SHA-256 всех файлов \`assets/*\` (включая \`server-linux-*\`, \`cascade-linux-*\`, \`mdtt-server-linux-*\`, \`deploy.sh\`), хранение \`resources.arsc\` без сжатия и 16 KB выравнивание ELF \`.so\`. После публикации CI **повторно скачивает** все файлы из GitHub Releases и заново проверяет \`sha256sum -c\`, \`unzip -t\` и подписи v1/v2/v3.
-          - **Диагностика извлечения ресурсов (\`DeployTab.kt\`):** если \`AssetManager\` бросает \`IOException\` с пустым сообщением, теперь логируется имя ассета и класс исключения (например, \`server-linux-amd64 (IOException)\`) вместо пустого \`Assets extraction failed: \`.
-          - **Изменения 2.6.1:** белый список (БС) по умолчанию при первом запуске и обязательный выбор приложений перед стартом VPN; оптимизации скорости/стабильности (WRAP-SRTP в \`auto\`, \`ReplayProtectionWindow: 4096\`, буферы/очереди/QUIC-пиннинг); исправления AdBlock (\`NXDOMAIN\` swap, \`RWMutex\`, \`os.Stat\` throttle), \`directConn.Read\` / \`wrapPacketConn.ReadFrom\`, NAT/firewall и \`sysctl\`, динамический DNS и STUN keepalive.
+          - **Надёжное извлечение ассетов деплоя и защита от \`szipinf -3\` (\`ApkIntegrity.kt\`, \`DeployTab.kt\`, \`ServerCascadeDialog.kt\`, \`ServerExits.kt\`):**
+            - При извлечении \`deploy.sh\`, \`server-linux-*\`, \`mdtt-server-linux-*\` и \`cascade-linux-*\` сначала используется потоковое чтение \`AssetManager.ACCESS_STREAMING\` с проверкой размера и CRC-32; при любом сбое (в том числе \`szipinf : Error inflating asset: -3\` на Android 15) приложение автоматически переключается на резервное чтение напрямую из \`base.apk\` через \`java.util.zip.ZipFile\`, полностью минуя \`StreamingZipInflater\`.
+            - Если повреждён сам файл APK на устройстве (падают и \`AssetManager\`, и \`ZipFile\`), в журнал деплоя сразу выводятся точное число прочитанных байт до сбоя, метаданные ZIP-записи (\`comp\`/\`uncomp\`/CRC-32), размер и SHA-256 установленного \`base.apk\`, наличие схем v1/v2/v3, установщик и SHA-256 сертификата подписи (с явной пометкой, если APK был переподписан другим ключом).
+            - Те же данные о целостности и сертификате подписи добавлены в шапку \`=== Информация о среде ===\` выгружаемого файла логов (\`LogsTab.kt\`).
+          - **Уменьшение размера APK (~на 9–10 МБ):** бинарники \`server-linux-{amd64,arm64,armv7}\` теперь собираются с \`-ldflags=-s -w\` (как уже собираются \`cascade-linux-*\` и \`mdtt-server-linux-*\`), убирая лишние отладочные таблицы DWARF.
+          - **Каноническая подпись v1 + v2 + v3 (\`META-INF/CERT.SF\` + \`CERT.RSA\`) и расширенная проверка CI:**
+            - \`apksigner sign\` вызывается с \`--v1-signer-name CERT\` (чтобы файлы подписи v1 совпадали с форматом Gradle и предыдущих рабочих релизов \`META-INF/CERT.SF\` / \`META-INF/CERT.RSA\`, а не \`MRTT-BET.*\`).
+            - Каждый APK перекрёстно проверяется через \`apksigner verify\` сразу на всех доступных версиях Android SDK \`build-tools\` (\`34.0.0\`, \`35.0.0\`, \`36.0.0\`, \`37.0.0\`) для **v1 (API 21–23)**, **v2 (API 24–27)**, **v3 (API 28+ и API 36)**, \`jarsigner -verify\`, \`zipalign -c -P 16 4\`, \`unzip -t\`, \`ZipFile.testzip()\`, равенство LFH/CD для всех записей ZIP, точную имитацию \`StreamingZipInflater\` (\`inflateInit2(-15)\`, чанки 32 КБ) для каждого \`assets/*\`, наличие блоков v2 (\`0x7109871a\`) и v3 (\`0xf05368c0\`) в \`APK Sig Block 42\`, выравнивание \`resources.arsc\` на 4 байта и 16 KB ELF \`.so\`. После публикации CI повторно скачивает релиз и перепроверяет \`sha256sum -c\`, \`unzip -t\` и подписи v1/v2/v3.
+          - **Liquid Glass и интерактивная нижняя панель (сборки 24–25):** исправленная плавающая капсула с живым размытием, AGSL-преломлением, перетаскиванием пальцем между вкладками и новый Liquid Glass-диалог «Выберите приложения».
+          - **Изменения 2.6.1:** белый список (БС) по умолчанию при первом запуске и обязательный выбор приложений перед стартом VPN; оптимизации скорости/стабильности, исправления AdBlock, NAT/firewall, \`sysctl\`, DNS и STUN keepalive.
 
           ### Подпись APK
           - Схемы: **v1 (JAR) + v2 + v3**

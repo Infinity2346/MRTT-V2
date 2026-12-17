@@ -532,16 +532,8 @@ private suspend fun performDeploy(
         try {
             fun extractAsset(assetName: String, destination: File) {
                 currentAsset = assetName
-                val available = context.assets.list("").orEmpty().toSet()
-                check(assetName in available) {
-                    "APK asset '$assetName' отсутствует. Доступные deploy assets: " +
-                        available.filter { it == "deploy.sh" || it.startsWith("server-linux-") || it.startsWith("mdtt-server-linux-") }.sorted().joinToString()
-                }
-                context.assets.open(assetName).use { input ->
-                    FileOutputStream(destination).use { output -> input.copyTo(output) }
-                }
-                check(destination.isFile && destination.length() > 0L) {
-                    "APK asset '$assetName' пуст или не скопирован"
+                extractApkAsset(context, assetName, destination) { fallbackNote ->
+                    TunnelManager.addDeployLog(fallbackNote)
                 }
             }
             extractAsset("deploy.sh", scriptFile)
@@ -551,6 +543,14 @@ private suspend fun performDeploy(
             }
             currentAsset = null
             FileOutputStream(adminTokenFile).use { it.write(adminApiToken.toByteArray(Charsets.UTF_8)) }
+        } catch (e: ApkAssetExtractException) {
+            DeployManager.writeError("Assets extraction failed: ${e.shortMessage}")
+            e.diagnosticLines.forEach { line ->
+                DeployManager.writeError(line)
+                TunnelManager.addDeployErrorLog(line)
+            }
+            status = "Ошибка: не удалось извлечь ресурс APK: ${e.shortMessage.take(260)}"
+            return@withContext DeployResult(false, message = status)
         } catch (e: Exception) {
             val reason = e.message?.trim()?.takeIf { it.isNotEmpty() } ?: e.javaClass.simpleName
             val detail = currentAsset?.let { "$it ($reason)" } ?: reason

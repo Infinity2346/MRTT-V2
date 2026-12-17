@@ -18,14 +18,28 @@ android {
     namespace = "com.mrtt.client"   
     compileSdk = 35
     buildToolsVersion = "36.0.0"
+
+    val localProperties = Properties()
+    val localPropertiesFile = rootProject.file("local.properties")
+    if (localPropertiesFile.exists()) {
+        localPropertiesFile.inputStream().use { localProperties.load(it) }
+    }
+    val expectedSignerSha256 = (
+        providers.gradleProperty("expectedSignerSha256").orNull
+            ?: localProperties.getProperty("EXPECTED_SIGNER_SHA256")
+            ?: "6717d872efa174e1a54e1a1b751e0af70ed98bce804689b17146af3589b2c617"
+        ).replace(":", "").trim().lowercase()
+        .takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
+        ?: ""
     
     defaultConfig {
         // Keep the package and release signing key. Increment versionCode for each distributed build.
         applicationId = "app.mrtt"
         minSdk = 28
         targetSdk = 35
-        versionCode = 290
+        versionCode = 291
         versionName = "2.6.1"
+        buildConfigField("String", "EXPECTED_SIGNER_SHA256", "\"$expectedSignerSha256\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -41,12 +55,6 @@ android {
             include(*targetAbis.toTypedArray())
             isUniversalApk = targetAbis.size > 1
         }
-    }
-
-    val localProperties = Properties()
-    val localPropertiesFile = rootProject.file("local.properties")
-    if (localPropertiesFile.exists()) {
-        localProperties.load(localPropertiesFile.inputStream())
     }
 
     signingConfigs {
@@ -156,7 +164,7 @@ val linuxServerTasks = listOf("amd64", "arm64", "arm").map { arch ->
         environment("CGO_ENABLED", "0")
         if (arch == "arm") environment("GOARM", "7")
         if (arch == "amd64") environment("GOAMD64", "v1") // baseline x86-64: works on older VPS CPUs too
-        commandLine("go", "build", "-mod=readonly", "-trimpath", "-o",
+        commandLine("go", "build", "-mod=readonly", "-trimpath", "-ldflags=-s -w", "-o",
             rootDir.resolve("app/src/main/assets/$asset").absolutePath, "./server")
     }
 }

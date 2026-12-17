@@ -372,6 +372,7 @@ private fun exportFullLog(context: android.content.Context, uiLogText: String) {
                 appendLine("Приложение: MRTT ${com.mrtt.client.BuildConfig.VERSION_NAME} (build ${com.mrtt.client.BuildConfig.VERSION_CODE})")
                 appendLine("Устройство: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (${android.os.Build.DEVICE})")
                 appendLine("Android: ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
+                apkIntegrityLines(context).forEach { appendLine(it) }
                 appendLine()
                 appendLine("=== Текущее подключение ===")
                 appendLine(TunnelManager.connectionDiagnosticsSummary())

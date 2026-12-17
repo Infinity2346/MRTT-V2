@@ -80,7 +80,7 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
                         val stage = ssh.runRoot("umask 077; mktemp -d /etc/.mrtt-cascade.XXXXXXXX")
                         check(stage.matches(Regex("/etc/\\.mrtt-cascade\\.[A-Za-z0-9]{8}")))
                         try {
-                            val binary = context.assets.open("cascade-linux-$architecture").use { it.readBytes() }
+                            val binary = readApkAssetBytes(context, "cascade-linux-$architecture")
                             ssh.runRoot("umask 077; cat > '$stage/client'; chmod 700 '$stage/client'", binary, 180_000)
                             val route = context.assets.open("cascade.sh").use { it.readBytes() }
                             ssh.runRoot("umask 077; cat > '$stage/route'; chmod 700 '$stage/route'", route)
