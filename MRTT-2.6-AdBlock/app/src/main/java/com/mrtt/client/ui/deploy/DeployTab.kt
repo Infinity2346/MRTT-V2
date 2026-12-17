@@ -528,8 +528,10 @@ private suspend fun performDeploy(
         val serverFile = File(staging, "mrtt-server")
         val adminTokenFile = File(staging, "mrtt-admin.token")
         val mdttFile = File(staging, "mdtt-server")
+        var currentAsset: String? = null
         try {
             fun extractAsset(assetName: String, destination: File) {
+                currentAsset = assetName
                 val available = context.assets.list("").orEmpty().toSet()
                 check(assetName in available) {
                     "APK asset '$assetName' отсутствует. Доступные deploy assets: " +
@@ -547,9 +549,11 @@ private suspend fun performDeploy(
             if (dnsTunnelDomain.isNotBlank()) {
                 extractAsset("mdtt-server-linux-$serverArch", mdttFile)
             }
+            currentAsset = null
             FileOutputStream(adminTokenFile).use { it.write(adminApiToken.toByteArray(Charsets.UTF_8)) }
         } catch (e: Exception) {
-            val detail = e.message ?: e.javaClass.simpleName
+            val reason = e.message?.takeIf(String::isNotBlank) ?: e.javaClass.simpleName
+            val detail = currentAsset?.let { "$it ($reason)" } ?: reason
             DeployManager.writeError("Assets extraction failed: $detail")
             status = "Ошибка: не удалось извлечь ресурс APK: ${detail.take(220)}"
             return@withContext DeployResult(false, message = status)

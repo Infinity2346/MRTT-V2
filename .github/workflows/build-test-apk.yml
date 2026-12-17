@@ -13,6 +13,80 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  inspect-prev-release:
+    name: Inspect published mrtt-2.6.1-21
+    if: github.run_number == 22
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - name: Audit mrtt-2.6.1-21 release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          dir="$RUNNER_TEMP/audit-21"
+          mkdir -p "$dir"
+          if ! gh release download mrtt-2.6.1-21 --repo "$GITHUB_REPOSITORY" -D "$dir" --clobber 2>"$dir/dl.err"; then
+            echo "::notice title=mrtt-2.6.1-21 audit::download failed: $(tr '\n' ' ' < "$dir/dl.err" | cut -c1-1000)"
+            exit 0
+          fi
+          sha_status="$(cd "$dir" && sha256sum -c SHA256SUMS.txt 2>&1 | tr '\n' ';' | cut -c1-600)"
+          echo "::notice title=mrtt-2.6.1-21 sha256::$(tr '\n' ';' < "$dir/SHA256SUMS.txt" | cut -c1-600) || check: $sha_status"
+          zip_report="$(python3 - "$dir" 2>&1 <<'PY'
+          import os, sys, zipfile
+          d = sys.argv[1]
+          parts = []
+          for fn in sorted(os.listdir(d)):
+              if not fn.endswith(".apk"):
+                  continue
+              p = os.path.join(d, fn)
+              bad = []
+              meta = []
+              assets = []
+              try:
+                  with zipfile.ZipFile(p) as zf:
+                      for info in zf.infolist():
+                          if info.filename.startswith("META-INF/"):
+                              meta.append(info.filename)
+                          if info.filename in ("assets/server-linux-amd64", "assets/cascade-linux-amd64", "assets/mdtt-server-linux-amd64", "resources.arsc"):
+                              assets.append(f"{info.filename}:m={info.compress_type},c={info.compress_size},u={info.file_size}")
+                          try:
+                              with zf.open(info, "r") as f:
+                                  while f.read(1 << 20):
+                                      pass
+                          except Exception as exc:
+                              bad.append(f"{info.filename}:{type(exc).__name__}:{exc}")
+              except Exception as exc:
+                  bad.append(f"OPEN:{exc}")
+              parts.append(f"{fn}(sz={os.path.getsize(p)},bad={bad or 'OK'},meta={sorted(meta)[:12]},info={assets})")
+          print(" || ".join(parts)[:3500])
+          PY
+          )"
+          echo "::notice title=mrtt-2.6.1-21 zip::$zip_report"
+          unzip_report=""
+          for apk in "$dir"/*.apk; do
+            bn="$(basename "$apk")"
+            if out="$(unzip -tq "$apk" 2>&1)"; then
+              unzip_report+="$bn:OK; "
+            else
+              bad_lines="$(unzip -t "$apk" 2>&1 | grep -Ev 'OK$' | tail -n 15 | tr '\n' '|')"
+              unzip_report+="$bn:FAIL($bad_lines); "
+            fi
+          done
+          echo "::notice title=mrtt-2.6.1-21 unzip::${unzip_report:0:3500}"
+          APKSIGNER="$(ls -1d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -x "$APKSIGNER" ]; then
+            apk="$dir/MRTT-2.6.1-arm64-v8a.apk"
+            v1="$("$APKSIGNER" verify --min-sdk-version 21 --max-sdk-version 23 --verbose "$apk" 2>&1 | tr '\n' '|' | cut -c1-800 || true)"
+            v2="$("$APKSIGNER" verify --min-sdk-version 24 --max-sdk-version 27 --verbose "$apk" 2>&1 | tr '\n' '|' | cut -c1-800 || true)"
+            v3="$("$APKSIGNER" verify --min-sdk-version 28 --verbose "$apk" 2>&1 | tr '\n' '|' | cut -c1-800 || true)"
+            echo "::notice title=mrtt-2.6.1-21 sig::$APKSIGNER || v1=$v1 || v2=$v2 || v3=$v3"
+          else
+            echo "::notice title=mrtt-2.6.1-21 sig::no preinstalled apksigner"
+          fi
+
   build-mrtt-apk:
     name: Build signed MRTT 2.6 APK
     runs-on: ubuntu-24.04
@@ -95,6 +169,8 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             SIGNING_SOURCE="repository secret keystore"
             printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$keystore"
+            echo "::add-mask::$KEYSTORE_PASSWORD"
+            echo "::add-mask::$KEY_PASSWORD"
           elif [ -f "$FALLBACK_KEYSTORE" ]; then
             SIGNING_SOURCE="persistent repository keystore (signing/mrtt-beta.p12)"
             cp "$FALLBACK_KEYSTORE" "$keystore"
@@ -105,11 +181,16 @@ jobs:
             echo "::error::No signing keystore available"
             exit 1
           fi
-          cert_info="$(keytool -list -v -keystore "$keystore" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1)" || {
+          export KEYSTORE_PASSWORD
+          cert_info="$(keytool -list -v -keystore "$keystore" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" 2>&1)" || {
             echo "::error::keytool failed to read signing keystore ($SIGNING_SOURCE)"
             exit 1
           }
           cert_sha256="$(printf '%s\n' "$cert_info" | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1)"
+          if [ -z "$cert_sha256" ]; then
+            echo "::error::Could not extract SHA-256 fingerprint from signing keystore"
+            exit 1
+          fi
           echo "::notice title=Signing key::$SIGNING_SOURCE (SHA-256: $cert_sha256)"
           {
             echo "CLEAN_KEYSTORE=$keystore"
@@ -119,14 +200,12 @@ jobs:
             echo "SIGNING_SOURCE=$SIGNING_SOURCE"
             echo "SIGNING_SHA256=$cert_sha256"
           } >> "$GITHUB_ENV"
-          printf '%s\n' \
-            "sdk.dir=$ANDROID_HOME" \
-            "KEYSTORE_FILE=$keystore" \
-            "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" \
-            "KEY_ALIAS=$KEY_ALIAS" \
-            "KEY_PASSWORD=$KEY_PASSWORD" > MRTT-2.6-AdBlock/local.properties
+          # Leave KEYSTORE_* unset for Gradle so AGP outputs clean unsigned APKs.
+          # AGP 9.x drops v1 (JAR) signing for minSdk >= 24 even when enableV1Signing = true;
+          # we explicitly run zipalign + apksigner (v1 + v2 + v3) in the next step.
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > MRTT-2.6-AdBlock/local.properties
 
-      - name: Run Android unit tests & assemble signed release APKs
+      - name: Run Android unit tests & assemble release APKs
         working-directory: MRTT-2.6-AdBlock
         shell: bash
         run: |
@@ -152,13 +231,15 @@ jobs:
             fi
           done
 
-      - name: Verify signed release APKs
+      - name: Sign & verify release APKs (v1 + v2 + v3)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
+          rm -f dist/*
           version="$(sed -nE 's/^ *versionName = "([^"]+)".*/\1/p' MRTT-2.6-AdBlock/app/build.gradle.kts)"
           code="$(sed -nE 's/^ *versionCode = ([0-9]+).*/\1/p' MRTT-2.6-AdBlock/app/build.gradle.kts)"
+          expected_sha="$(printf '%s' "$SIGNING_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
           echo "APP_VERSION=$version" >> "$GITHUB_ENV"
           echo "APP_VERSION_CODE=$code" >> "$GITHUB_ENV"
           BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
@@ -166,31 +247,64 @@ jobs:
           APKSIGNER="$BUILD_TOOLS/apksigner"
           ZIPALIGN="$BUILD_TOOLS/zipalign"
           AAPT2="$BUILD_TOOLS/aapt2"
+          echo "BUILD_TOOLS=$BUILD_TOOLS" >> "$GITHUB_ENV"
           echo "Found release outputs:"
           find MRTT-2.6-AdBlock/app/build/outputs/apk -type f -ls || true
-          found=0
+          count=0
           while IFS= read -r apk; do
             [ -f "$apk" ] || continue
             base="$(basename "$apk")"
+            if [[ "$base" != *-unsigned.apk ]]; then
+              echo "::error title=Unexpected signed Gradle APK::Expected unsigned APK from Gradle so apksigner applies v1+v2+v3 cleanly, got $base"
+              exit 1
+            fi
             arch="${base#app-}"
             arch="${arch%-release-unsigned.apk}"
-            arch="${arch%-release.apk}"
             out="dist/MRTT-${version}-${arch}.apk"
-            if [[ "$base" == *-unsigned.apk ]]; then
-              "$ZIPALIGN" -f -P 16 -p 4 "$apk" "$out.aligned"
-              "$APKSIGNER" sign \
-                --ks "$CLEAN_KEYSTORE" \
-                --ks-pass "pass:$CLEAN_KEYSTORE_PASSWORD" \
-                --ks-key-alias "$CLEAN_KEY_ALIAS" \
-                --key-pass "pass:$CLEAN_KEY_PASSWORD" \
-                --v1-signing-enabled true \
-                --v2-signing-enabled true \
-                --v3-signing-enabled true \
-                --out "$out" "$out.aligned"
-              rm -f "$out.aligned"
-            else
-              cp "$apk" "$out"
+
+            # 1. Verify raw Gradle APK ZIP integrity BEFORE zipalign/apksigner.
+            if ! unzip -tq "$apk" >/dev/null 2>&1; then
+              bad="$(unzip -t "$apk" 2>&1 | grep -Ev 'OK$' | tail -n 20 | tr '\n' '|' | cut -c1-2500)"
+              echo "::error title=Gradle APK ZIP corrupt::$base: $bad"
+              exit 1
             fi
+
+            # 2. Align uncompressed entries (4-byte resources.arsc, 16 KB .so when stored) BEFORE signing.
+            za_make="$("$ZIPALIGN" -f -P 16 4 "$apk" "$out.aligned" 2>&1)" || {
+              echo "::error title=zipalign failed::$base: $(printf '%s' "$za_make" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+
+            # 3. Sign explicitly with v1 (JAR) + v2 + v3 schemes (no v4 .idsig).
+            sign_out="$("$APKSIGNER" sign \
+              --ks "$CLEAN_KEYSTORE" \
+              --ks-pass "env:CLEAN_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$CLEAN_KEY_ALIAS" \
+              --key-pass "env:CLEAN_KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled false \
+              --out "$out" "$out.aligned" 2>&1)" || {
+              echo "::error title=apksigner sign failed::$base: $(printf '%s' "$sign_out" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+            rm -f "$out.aligned" "${out}.idsig"
+
+            # 4. Verify v1 (JAR), v2, v3, and Android 16 (API 36) signatures + certificate digest.
+            certs_v1="$("$APKSIGNER" verify --min-sdk-version 21 --max-sdk-version 23 --verbose --print-certs "$out" 2>&1)" || {
+              echo "::error title=apksigner v1 verify failed::$out: $(printf '%s' "$certs_v1" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+            grep -Fxq 'Verified using v1 scheme (JAR signing): true' <<< "$certs_v1" || {
+              echo "::error title=Missing v1 signature::$out: $(printf '%s' "$certs_v1" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+            grep -Fxq "Signer #1 certificate SHA-256 digest: $expected_sha" <<< "$certs_v1" || {
+              echo "::error title=v1 signer digest mismatch::$out (expected $expected_sha)"
+              exit 1
+            }
+
             certs_v2="$("$APKSIGNER" verify --min-sdk-version 24 --max-sdk-version 27 --verbose --print-certs "$out" 2>&1)" || {
               echo "::error title=apksigner v2 verify failed::$out: $(printf '%s' "$certs_v2" | tr '\n' '|' | cut -c1-2000)"
               exit 1
@@ -199,22 +313,123 @@ jobs:
               echo "::error title=Missing v2 signature::$out: $(printf '%s' "$certs_v2" | tr '\n' '|' | cut -c1-2000)"
               exit 1
             }
-            certs="$("$APKSIGNER" verify --min-sdk-version 28 --verbose --print-certs "$out" 2>&1)" || {
-              echo "::error title=apksigner v3 verify failed::$out: $(printf '%s' "$certs" | tr '\n' '|' | cut -c1-2000)"
+            grep -Fxq "Signer #1 certificate SHA-256 digest: $expected_sha" <<< "$certs_v2" || {
+              echo "::error title=v2 signer digest mismatch::$out (expected $expected_sha)"
               exit 1
             }
-            grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs" || {
-              echo "::error title=Missing v3 signature::$out: $(printf '%s' "$certs" | tr '\n' '|' | cut -c1-2000)"
+
+            certs_v3="$("$APKSIGNER" verify --min-sdk-version 28 --verbose --print-certs "$out" 2>&1)" || {
+              echo "::error title=apksigner v3 verify failed::$out: $(printf '%s' "$certs_v3" | tr '\n' '|' | cut -c1-2000)"
               exit 1
             }
-            "$ZIPALIGN" -c -P 16 4 "$out" || {
-              echo "::warning::zipalign -c -P 16 4 failed on $out"
+            grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs_v3" || {
+              echo "::error title=Missing v3 signature::$out: $(printf '%s' "$certs_v3" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
             }
-            elf_err="$(python3 - "$out" 2>&1 <<'PY'
-          import struct, sys
-          from zipfile import ZipFile
-          with ZipFile(sys.argv[1]) as apk:
-              for name in apk.namelist():
+            grep -Fxq "Signer #1 certificate SHA-256 digest: $expected_sha" <<< "$certs_v3" || {
+              echo "::error title=v3 signer digest mismatch::$out (expected $expected_sha)"
+              exit 1
+            }
+
+            certs_36="$("$APKSIGNER" verify --min-sdk-version 36 --max-sdk-version 36 --verbose "$out" 2>&1)" || {
+              echo "::error title=apksigner API 36 verify failed::$out: $(printf '%s' "$certs_36" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+            grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs_36" || {
+              echo "::error title=Missing v3 signature on API 36::$out: $(printf '%s' "$certs_36" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+
+            js_out="$(jarsigner -verify "$out" 2>&1)" || {
+              echo "::error title=jarsigner verify failed::$out: $(printf '%s' "$js_out" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+            grep -Fq 'jar verified.' <<< "$js_out" || {
+              echo "::error title=jarsigner missing jar verified::$out: $(printf '%s' "$js_out" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+
+            # 5. Verify zipalign on final signed APK.
+            za_out="$("$ZIPALIGN" -c -P 16 4 "$out" 2>&1)" || {
+              echo "::error title=zipalign verify failed::$out: $(printf '%s' "$za_out" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+
+            # 6. Verify full ZIP inflation (unzip -t) on final signed APK.
+            if ! unzip -tq "$out" >/dev/null 2>&1; then
+              bad="$(unzip -t "$out" 2>&1 | grep -Ev 'OK$' | tail -n 20 | tr '\n' '|' | cut -c1-2500)"
+              echo "::error title=Signed APK ZIP corrupt::$out: $bad"
+              exit 1
+            fi
+
+            # 7. Verify Python ZipFile.testzip(), META-INF v1 files, resources.arsc, asset SHA-256 parity, and 16 KB ELF alignment.
+            py_err="$(python3 - "$out" "MRTT-2.6-AdBlock/app/src/main/assets" 2>&1 <<'PY'
+          import hashlib, os, struct, sys, zipfile
+
+          apk_path, assets_dir = sys.argv[1], sys.argv[2]
+          required_assets = {
+              "deploy.sh",
+              "cascade.sh",
+              "cascade-deploy.sh",
+              "cascade-exit.sh",
+              "server-linux-amd64",
+              "server-linux-arm64",
+              "server-linux-armv7",
+              "cascade-linux-amd64",
+              "cascade-linux-arm64",
+              "cascade-linux-armv7",
+              "mdtt-server-linux-amd64",
+              "mdtt-server-linux-arm64",
+              "mdtt-server-linux-armv7",
+          }
+
+          disk_assets = {}
+          for root, _, files in os.walk(assets_dir):
+              for fn in files:
+                  full = os.path.join(root, fn)
+                  rel = os.path.relpath(full, assets_dir).replace(os.sep, "/")
+                  h = hashlib.sha256()
+                  with open(full, "rb") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          h.update(chunk)
+                  disk_assets[rel] = (os.path.getsize(full), h.hexdigest())
+
+          missing_req = sorted(required_assets - disk_assets.keys())
+          if missing_req:
+              sys.exit(f"Missing built assets on disk: {missing_req}")
+
+          with zipfile.ZipFile(apk_path) as apk:
+              bad = apk.testzip()
+              if bad is not None:
+                  sys.exit(f"ZipFile.testzip() failed on entry: {bad}")
+
+              names = set(apk.namelist())
+              if "META-INF/MANIFEST.MF" not in names:
+                  sys.exit("Missing META-INF/MANIFEST.MF (v1 JAR signature)")
+              if not any(n.startswith("META-INF/") and n.endswith(".SF") for n in names):
+                  sys.exit("Missing META-INF/*.SF (v1 JAR signature)")
+              if not any(n.startswith("META-INF/") and n.endswith((".RSA", ".EC", ".DSA")) for n in names):
+                  sys.exit("Missing META-INF/*.RSA|.EC|.DSA (v1 JAR signature)")
+
+              if "resources.arsc" not in names:
+                  sys.exit("Missing resources.arsc")
+              if apk.getinfo("resources.arsc").compress_type != zipfile.ZIP_STORED:
+                  sys.exit("resources.arsc must be STORED uncompressed")
+
+              for rel, (exp_size, exp_sha) in sorted(disk_assets.items()):
+                  entry = f"assets/{rel}"
+                  if entry not in names:
+                      sys.exit(f"Missing asset in APK: {entry}")
+                  h = hashlib.sha256()
+                  got_size = 0
+                  with apk.open(entry, "r") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          got_size += len(chunk)
+                          h.update(chunk)
+                  if got_size != exp_size or h.hexdigest() != exp_sha:
+                      sys.exit(f"Asset mismatch for {entry}: got size={got_size} sha={h.hexdigest()}, expected size={exp_size} sha={exp_sha}")
+
+              for name in sorted(names):
                   if not name.startswith(("lib/arm64-v8a/", "lib/x86_64/")) or not name.endswith(".so"):
                       continue
                   elf = apk.read(name)
@@ -228,23 +443,25 @@ jobs:
                       sys.exit(f"ELF LOAD segments require 16 KB alignment: {name}")
           PY
             )" || {
-              echo "::error title=ELF alignment check failed::$out: $elf_err"
+              echo "::error title=APK integrity check failed::$out: $py_err"
               exit 1
             }
+
             badging="$("$AAPT2" dump badging "$out" | head -n 5)"
             echo "$out -> $(printf '%s' "$badging" | head -n 1)"
-            printf '%s\n' "$badging" | grep -q "name='app.mrtt'" || {
-              echo "::error::Unexpected package in $out: $badging"
+            printf '%s\n' "$badging" | grep -q "^package: name='app\.mrtt' versionCode='${code}' versionName='${version}'" || {
+              echo "::error::Unexpected package/version in $out: $badging"
               exit 1
             }
-            found=1
+            count=$((count + 1))
           done < <(find MRTT-2.6-AdBlock/app/build/outputs/apk/release -name "*.apk" | sort)
-          if [ "$found" != "1" ]; then
-            echo "::error::No release APKs found under MRTT-2.6-AdBlock/app/build/outputs/apk/release"
+
+          if [ "$count" -ne 4 ]; then
+            echo "::error::Expected 4 release APKs (arm64-v8a, armeabi-v7a, x86_64, universal), found $count"
             exit 1
           fi
-          (cd dist && sha256sum ./*.apk > SHA256SUMS.txt && ls -lh)
-          echo "::notice title=Built APKs::$(ls -1 dist | tr '\n' ' ')"
+          (cd dist && sha256sum ./*.apk | sed 's| \./| |' > SHA256SUMS.txt && ls -lh)
+          echo "::notice title=Verified APKs (v1+v2+v3)::$(tr '\n' '; ' < dist/SHA256SUMS.txt | cut -c1-3500)"
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -254,7 +471,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish GitHub Release
+      - name: Publish & verify GitHub Release
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/mrtt-v2' || startsWith(github.ref, 'refs/heads/arena/')
         env:
           GH_TOKEN: ${{ github.token }}
@@ -262,23 +479,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          {
+            cat <<EOF
           ## MRTT ${APP_VERSION} (AdBlock) — сборка ${GITHUB_RUN_NUMBER}
 
           Релиз собран из \`MRTT-2.6-AdBlock\` (\`app.mrtt\`, \`versionCode ${APP_VERSION_CODE}\`, ветка \`${GITHUB_REF_NAME}\`, коммит \`${GITHUB_SHA}\`).
 
-          ### Основные изменения
-          - **Режим белого списка (БС) по умолчанию** при первом запуске (с сохранением прежнего неявного чёрного списка у существующих пользователей) и обязательный выбор хотя бы одного приложения перед запуском VPN.
-          - **Скорость и стабильность туннеля:** приоритет прямого WRAP-SRTP в режиме \`auto\` с fallback на DTLS, увеличенные буферы и \`ReplayProtectionWindow: 4096\`, оптимизация чанков/очередей и пиннинга QUIC/UDP на клиенте и сервере, кэширование и оптимизация nonce/padding/статистики.
-          - **Исправлен встроенный AdBlock (\`go_client/adblock.go\`):** корректный обмен IPv4 src/dst и UDP sport/dport в ответах \`NXDOMAIN\`, \`RWMutex\`, проверка размера файла и троттлинг \`os.Stat\`, отмена ожидания UID при остановке, без повторного разбора пакета в \`perApp\`.
-          - **Исправлен бесконечный цикл CPU на сервере (\`server/connections.go\`, \`server/obfs.go\`):** \`directConn.Read\` больше не крутится бесконечно на \`io.EOF\` при закрытии \`pion/transport\` \`packetio.Buffer\`; \`wrapPacketConn.ReadFrom\` отбрасывает битые/повторные UDP-пакеты после выбора ключа, не роняя DTLS.
-          - **Firewall/NAT и sysctl (\`server/nat.go\`, \`deploy.sh\`):** вставка правил \`FORWARD\` через \`-I\`, исключение \`localProxyMark\` в \`setupRawNFT\`, обновление \`99-mrtt.conf\` (UDP-буферы, \`rp_filter=2\`, \`netdev_budget\`, \`nf_conntrack_max\` при необходимости, \`fq\` + \`bbr\`).
-          - **Локальный AdBlock и сеть (\`AdBlockVpnService.kt\`, \`RawTunVpnService.kt\`, \`turn_endpoint.go\`, \`session.go\`):** динамический выбор не-VPN upstream DNS с резервом при смене сети и защита \`pool.execute\`, fallback IPv4 DNS и фильтрация пустых маршрутов, буферы сокетов только для UDP (best-effort), STUN keepalive только для UDP с редким интервалом при выключенном экране.
+          ### Что исправлено в этой сборке
+          - **Полная подпись APK (v1 + v2 + v3):** AGP 9.x отбрасывает JAR-подпись v1 при \`minSdk >= 24\`, поэтому теперь все APK выравниваются через \`zipalign -P 16 4\` и подписываются напрямую через \`apksigner\` со схемами **v1 (JAR) + v2 + v3** одним сертификатом. Внешняя переподпись (например, в MT Manager) **не требуется** и не рекомендуется.
+          - **Строгая проверка целостности ассетов в CI:** каждый APK проверяется через \`unzip -t\`, \`zipfile.ZipFile.testzip()\`, \`jarsigner -verify\`, \`apksigner verify\` (v1 API 21–23, v2 API 24–27, v3 API 28+ и API 36), \`zipalign -c -P 16 4\`, побайтовое совпадение SHA-256 всех файлов \`assets/*\` (включая \`server-linux-*\`, \`cascade-linux-*\`, \`mdtt-server-linux-*\`, \`deploy.sh\`), 16 KB выравнивание ELF \`.so\`, а также повторно скачивается с GitHub Releases и сверяется по SHA-256 после публикации.
+          - **Диагностика извлечения ресурсов (\`DeployTab.kt\`):** при пустом \`IOException.message\` теперь логируется имя проблемного ассета и класс исключения вместо пустого \`Assets extraction failed: \`.
+          - **Предыдущие изменения 2.6.1:** белый список (БС) по умолчанию при первом запуске и обязательный выбор приложений перед стартом VPN; оптимизации скорости/стабильности (WRAP-SRTP в \`auto\`, \`ReplayProtectionWindow: 4096\`, буферы/очереди/QUIC-пиннинг); исправления AdBlock (\`NXDOMAIN\` swap, \`RWMutex\`, \`os.Stat\` throttle), \`directConn.Read\` / \`wrapPacketConn.ReadFrom\`, NAT/firewall и \`sysctl\`, динамический DNS и STUN keepalive.
 
           ### Подпись APK
+          - Схемы: **v1 (JAR) + v2 + v3**
           - Источник ключа: \`${SIGNING_SOURCE}\`
           - SHA-256 сертификата: \`${SIGNING_SHA256}\`
-          *(Если ранее было установлено приложение с другой подписью, перед установкой его нужно удалить.)*
+          *(Если ранее было установлено приложение с другой подписью — например, переподписанное \`*_sign.apk\`, — перед установкой его нужно удалить.)*
 
           | Файл | Назначение |
           |---|---|
@@ -287,7 +504,13 @@ jobs:
           | \`MRTT-${APP_VERSION}-armeabi-v7a.apk\` | 32-битные ARM-устройства |
           | \`MRTT-${APP_VERSION}-x86_64.apk\` | Планшеты и эмуляторы x86_64 |
           | \`SHA256SUMS.txt\` | Контрольные суммы SHA-256 |
+
+          ### Контрольные суммы SHA-256
           EOF
+            printf '\n```text\n'
+            cat dist/SHA256SUMS.txt
+            printf '```\n'
+          } > "$RUNNER_TEMP/notes.md"
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             rel_out="$(gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber 2>&1)" || {
@@ -305,4 +528,44 @@ jobs:
               exit 1
             }
           fi
-          echo "::notice title=Release published::https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+          # Re-download published assets from GitHub Releases and verify SHA-256 + unzip + signatures.
+          dl="$RUNNER_TEMP/verify-release"
+          rm -rf "$dl"
+          mkdir -p "$dl"
+          dl_ok=0
+          for attempt in 1 2 3; do
+            if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D "$dl" --clobber 2>"$RUNNER_TEMP/dl.err"; then
+              dl_ok=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$dl_ok" != "1" ]; then
+            echo "::error title=Post-publish download failed::$(tr '\n' '|' < "$RUNNER_TEMP/dl.err" | cut -c1-2000)"
+            exit 1
+          fi
+          (cd "$dl" && sha256sum -c SHA256SUMS.txt) || {
+            echo "::error title=Post-publish SHA-256 mismatch::Downloaded release files differ from uploaded SHA256SUMS.txt"
+            exit 1
+          }
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          for apk in "$dl"/*.apk; do
+            unzip -tq "$apk" >/dev/null 2>&1 || {
+              echo "::error title=Post-publish ZIP corrupt::$(basename "$apk")"
+              exit 1
+            }
+            "$APKSIGNER" verify --min-sdk-version 21 --max-sdk-version 23 "$apk" >/dev/null 2>&1 || {
+              echo "::error title=Post-publish v1 verify failed::$(basename "$apk")"
+              exit 1
+            }
+            "$APKSIGNER" verify --min-sdk-version 24 --max-sdk-version 27 "$apk" >/dev/null 2>&1 || {
+              echo "::error title=Post-publish v2 verify failed::$(basename "$apk")"
+              exit 1
+            }
+            "$APKSIGNER" verify --min-sdk-version 28 "$apk" >/dev/null 2>&1 || {
+              echo "::error title=Post-publish v3 verify failed::$(basename "$apk")"
+              exit 1
+            }
+          done
+          echo "::notice title=Release published & verified::https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG} | $(tr '\n' '; ' < "$dl/SHA256SUMS.txt" | cut -c1-3000)"
