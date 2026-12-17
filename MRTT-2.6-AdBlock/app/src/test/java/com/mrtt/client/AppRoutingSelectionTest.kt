@@ -86,4 +86,68 @@ class AppRoutingSelectionTest {
         assertEquals(AppModes.TUNNEL_ADBLOCK, AppModes.effective(pkg, sel4, whitelist = true, modes4))
         assertEquals(AppModes.DIRECT, AppModes.effective(pkg, sel4, whitelist = false, modes4))
     }
+
+    @Test
+    fun perAppDnsNormalizesPacksAndExtractsEndpoints() {
+        assertNull(AppDns.normalize(null))
+        assertNull(AppDns.normalize(""))
+        assertNull(AppDns.normalize("   "))
+        assertNull(AppDns.normalize("evil"))
+        assertNull(AppDns.normalize("xbox|1"))
+        assertNull(AppDns.normalize("xbox\nSTOP"))
+        assertEquals("xbox", AppDns.normalize(" XBOX "))
+        assertEquals("doh-xbox", AppDns.normalize("doh-xbox"))
+        assertEquals("operator", AppDns.normalize("operator"))
+        assertEquals("custom:9.9.9.9,1.1.1.1", AppDns.normalize("custom:9.9.9.9, 1.1.1.1"))
+
+        val map0 = emptyMap<String, String>()
+        val map1 = AppDns.withOverride("com.google.android.apps.bard", "xbox", map0)
+        val map2 = AppDns.withOverride("org.telegram.messenger", "custom:9.9.9.9", map1)
+        assertEquals(map2, AppDns.parse(AppDns.pack(map2)))
+        assertEquals("Xbox DNS", AppDns.shortLabel(map2["com.google.android.apps.bard"]))
+        assertEquals("111.88.96.54, 111.88.96.55", AppDns.summary(map2["com.google.android.apps.bard"]))
+        assertEquals("Свой DNS", AppDns.shortLabel(map2["org.telegram.messenger"]))
+        assertEquals("9.9.9.9", AppDns.summary(map2["org.telegram.messenger"]))
+
+        // Сброс возвращает null и убирает пакет из карты, не затрагивая остальные.
+        val map3 = AppDns.withOverride("com.google.android.apps.bard", "", map2)
+        assertEquals(mapOf("org.telegram.messenger" to "custom:9.9.9.9"), map3)
+        assertEquals("", AppDns.pack(emptyMap()))
+
+        // При общем UID с несколькими пакетами выбор детерминированный (по алфавиту).
+        val shared = mapOf("b.pkg" to "comss", "a.pkg" to "xbox")
+        assertEquals("xbox", AppDns.pickForPackages(arrayOf("b.pkg", "a.pkg"), shared))
+        assertNull(AppDns.pickForPackages(arrayOf("other.pkg"), shared))
+
+        // Разбор JSON отбрасывает повреждённые и запрещённые значения.
+        val parsed = AppDns.parse("""{"ok":"doh-xbox","bad":"evil","inj":"xbox|1","empty":""}""")
+        assertEquals(mapOf("ok" to "doh-xbox"), parsed)
+
+        assertEquals(
+            listOf(
+                AppDns.Endpoint("udp", "111.88.96.54", 53),
+                AppDns.Endpoint("udp", "111.88.96.55", 53),
+            ),
+            AppDns.endpoints("xbox"),
+        )
+        assertEquals(
+            listOf(AppDns.Endpoint("doh", "xbox-dns.ru", 443, "https://xbox-dns.ru/dns-query")),
+            AppDns.endpoints("doh-xbox"),
+        )
+        assertEquals(
+            listOf(
+                AppDns.Endpoint("udp", "9.9.9.9", 53),
+                AppDns.Endpoint("udp", "2001:4860:4860::8888", 54),
+                AppDns.Endpoint("tcp", "8.8.8.8", 53),
+                AppDns.Endpoint("tls", "dns.google", 853),
+                AppDns.Endpoint("doh", "dns.google", 443, "https://dns.google/dns-query"),
+            ),
+            AppDns.endpoints("custom:9.9.9.9,udp://[2001:4860:4860::8888]:54,tcp://8.8.8.8,tls://dns.google,https://dns.google/dns-query"),
+        )
+        assertEquals(
+            listOf(AppDns.Endpoint("udp", "2001:4860:4860::8888", 53)),
+            AppDns.endpoints("custom:2001:4860:4860::8888"),
+        )
+        assertEquals(emptyList<AppDns.Endpoint>(), AppDns.endpoints("operator"))
+    }
 }

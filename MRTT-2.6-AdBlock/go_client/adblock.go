@@ -295,14 +295,19 @@ func ipChecksum(header []byte) uint16 {
 }
 
 // Per-app decisions: Kotlin resolves the owning UID and answers on stdin.
+type dnsOwnerInfo struct {
+	wantsFilter bool
+	dnsArg      string
+}
+
 var (
 	ownerNextID  uint64 = 1
 	ownerMu      sync.Mutex
-	ownerPending = make(map[uint64]chan bool)
+	ownerPending = make(map[uint64]chan dnsOwnerInfo)
 )
 
 func adblockAnswerOwner(line string) {
-	parts := strings.Split(strings.TrimSpace(line), "|")
+	parts := strings.SplitN(strings.TrimSpace(line), "|", 3)
 	if len(parts) < 2 {
 		return
 	}
@@ -310,24 +315,30 @@ func adblockAnswerOwner(line string) {
 	if err != nil {
 		return
 	}
+	info := dnsOwnerInfo{
+		wantsFilter: strings.TrimSpace(parts[1]) == "1",
+	}
+	if len(parts) >= 3 {
+		info.dnsArg = strings.TrimSpace(parts[2])
+	}
 	ownerMu.Lock()
 	ch := ownerPending[id]
 	delete(ownerPending, id)
 	ownerMu.Unlock()
 	if ch != nil {
 		select {
-		case ch <- strings.TrimSpace(parts[1]) == "1":
+		case ch <- info:
 		default:
 		}
 	}
 }
 
-func (f *AdFilter) ownerWantsFilter(ctx context.Context, p []byte) bool {
-	if f.disabled.Load() {
-		return false
+func queryDNSOwner(ctx context.Context, p []byte) (dnsOwnerInfo, bool) {
+	if ctx.Err() != nil {
+		return dnsOwnerInfo{}, false
 	}
 	id := atomic.AddUint64(&ownerNextID, 1)
-	ch := make(chan bool, 1)
+	ch := make(chan dnsOwnerInfo, 1)
 	ownerMu.Lock()
 	ownerPending[id] = ch
 	ownerMu.Unlock()
@@ -339,17 +350,28 @@ func (f *AdFilter) ownerWantsFilter(ctx context.Context, p []byte) bool {
 	timer := time.NewTimer(150 * time.Millisecond)
 	defer timer.Stop()
 	select {
-	case wants := <-ch:
-		return wants && !f.disabled.Load()
+	case info := <-ch:
+		return info, true
 	case <-ctx.Done():
 		ownerMu.Lock()
 		delete(ownerPending, id)
 		ownerMu.Unlock()
-		return true
+		return dnsOwnerInfo{}, false
 	case <-timer.C:
 		ownerMu.Lock()
 		delete(ownerPending, id)
 		ownerMu.Unlock()
+		return dnsOwnerInfo{}, false
+	}
+}
+
+func (f *AdFilter) ownerWantsFilter(ctx context.Context, p []byte) bool {
+	if f.disabled.Load() {
 		return false
 	}
+	info, ok := queryDNSOwner(ctx, p)
+	if !ok {
+		return ctx.Err() != nil
+	}
+	return info.wantsFilter && !f.disabled.Load()
 }

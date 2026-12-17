@@ -5,18 +5,36 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.system.OsConstants
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Локальный AdBlock без VPN-туннеля: в TUN направляется только виртуальный DNS-адрес,
@@ -32,6 +50,17 @@ class AdBlockVpnService : VpnService() {
     private val upstreamLock = Any()
     private var cachedUpstreams: List<InetAddress> = emptyList()
     private var cachedUpstreamsAtMs: Long = 0L
+    private val dohClientLazy = lazy {
+        OkHttpClient.Builder()
+            .socketFactory(protectedSocketFactory())
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectTimeout(UPSTREAM_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(DOH_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(UPSTREAM_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout(DOH_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == ACTION_STOP) {
@@ -54,6 +83,11 @@ class AdBlockVpnService : VpnService() {
     override fun onDestroy() {
         shutdown()
         pool.shutdownNow()
+        if (dohClientLazy.isInitialized()) {
+            val client = dohClientLazy.value
+            runCatching { client.dispatcher.executorService.shutdownNow() }
+            runCatching { client.connectionPool.evictAll() }
+        }
         super.onDestroy()
     }
 
@@ -101,6 +135,9 @@ class AdBlockVpnService : VpnService() {
         }
         tun = fd
         stopping = false
+        appDnsOverrides = runCatching {
+            runBlocking(Dispatchers.IO) { AppDns.parse(SettingsStore(applicationContext).appDns.first()) }
+        }.getOrDefault(emptyMap())
         invalidateUpstreams()
         blocked.value = 0
         running.value = true
@@ -192,32 +229,211 @@ class AdBlockVpnService : VpnService() {
     }
 
     private fun forward(query: Query, output: FileOutputStream) {
+        val override = resolveAppDnsOverride(query)
+        if (override != null && !override.equals("operator", ignoreCase = true)) {
+            forwardOverride(query, override, output)
+            return
+        }
         val upstreams = resolveUpstreams()
         for (upstream in upstreams) {
             if (stopping) return
             val delivered = runCatching {
-                DatagramSocket().use { socket ->
-                    if (!protect(socket)) return@runCatching false
-                    socket.soTimeout = UPSTREAM_TIMEOUT_MS
-                    socket.connect(upstream, 53)
-                    socket.send(DatagramPacket(query.dns, query.dns.size))
-                    val response = ByteArray(4096)
-                    val packet = DatagramPacket(response, response.size)
-                    socket.receive(packet)
-                    var data = response.copyOf(packet.length)
-                    if (data.size > MTU - 28) {
-                        data = data.copyOf(MTU - 28)
-                        data[2] = (data[2].toInt() or 0x02).toByte() // TC: ответ усечён
-                    }
-                    if (!stopping) {
-                        synchronized(output) { output.write(buildPacket(query, data)) }
-                    }
-                    true
-                }
+                val data = udpExchange(upstream.hostAddress ?: return@runCatching false, 53, query.dns)
+                    ?: return@runCatching false
+                writeReply(query, data, output)
+                true
             }.getOrDefault(false)
             if (delivered) return
             invalidateUpstreams()
         }
+    }
+
+    private fun resolveAppDnsOverride(query: Query): String? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val overrides = appDnsOverrides
+        if (overrides.isEmpty()) return null
+        return runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val uid = cm.getConnectionOwnerUid(
+                OsConstants.IPPROTO_UDP,
+                InetSocketAddress(InetAddress.getByAddress(query.src), query.srcPort),
+                InetSocketAddress(InetAddress.getByAddress(DNS_BYTES), 53),
+            )
+            if (uid < 0) return@runCatching null
+            val packages = packageManager.getPackagesForUid(uid) ?: return@runCatching null
+            AppDns.pickForPackages(packages, overrides)
+        }.getOrNull()
+    }
+
+    private fun forwardOverride(query: Query, dnsArg: String, output: FileOutputStream) {
+        val endpoints = AppDns.endpoints(dnsArg)
+        for (endpoint in endpoints) {
+            if (stopping) return
+            val data = runCatching {
+                when (endpoint.kind) {
+                    "udp" -> udpExchange(endpoint.host, endpoint.port, query.dns)
+                    "tcp" -> streamExchange(endpoint.host, endpoint.port, encrypted = false, query.dns)
+                    "tls" -> streamExchange(endpoint.host, endpoint.port, encrypted = true, query.dns)
+                    "doh" -> dohExchange(endpoint.url, query.dns)
+                    else -> null
+                }
+            }.getOrNull()
+            if (data != null && isValidDnsResponse(query.dns, data)) {
+                writeReply(query, data, output)
+                return
+            }
+        }
+        // Не откатываемся молча на DNS оператора, чтобы не сливать запросы приложения.
+        if (!stopping) {
+            writeReply(query, rcodeReply(query.dns, 2), output)
+        }
+    }
+
+    private fun udpExchange(host: String, port: Int, dns: ByteArray): ByteArray? {
+        val reply = DatagramSocket().use { socket ->
+            if (!protect(socket)) return null
+            socket.soTimeout = UPSTREAM_TIMEOUT_MS
+            socket.connect(InetAddress.getByName(host), port)
+            socket.send(DatagramPacket(dns, dns.size))
+            val response = ByteArray(4096)
+            val packet = DatagramPacket(response, response.size)
+            while (!stopping) {
+                socket.receive(packet)
+                if (packet.length >= 12 && response[0] == dns[0] && response[1] == dns[1]) {
+                    return@use response.copyOf(packet.length)
+                }
+            }
+            null
+        } ?: return null
+        if ((reply[2].toInt() and 0x02) != 0 && isValidDnsResponse(dns, reply)) {
+            return runCatching { streamExchange(host, port, encrypted = false, dns) }.getOrNull() ?: reply
+        }
+        return reply
+    }
+
+    private fun streamExchange(host: String, port: Int, encrypted: Boolean, dns: ByteArray): ByteArray? {
+        val raw = Socket()
+        try {
+            if (!protect(raw)) {
+                raw.close()
+                return null
+            }
+            raw.soTimeout = UPSTREAM_TIMEOUT_MS
+            raw.connect(InetSocketAddress(host, port), UPSTREAM_TIMEOUT_MS)
+            val socket: Socket = if (encrypted) {
+                val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                    .createSocket(raw, host, port, true) as SSLSocket
+                ssl.soTimeout = UPSTREAM_TIMEOUT_MS
+                ssl.sslParameters = ssl.sslParameters.apply {
+                    endpointIdentificationAlgorithm = "HTTPS"
+                }
+                ssl.startHandshake()
+                ssl
+            } else {
+                raw
+            }
+            socket.use { s ->
+                val out = DataOutputStream(s.getOutputStream())
+                out.writeShort(dns.size)
+                out.write(dns)
+                out.flush()
+                val input = DataInputStream(s.getInputStream())
+                val len = input.readUnsignedShort()
+                if (len < 12) return null
+                val data = ByteArray(len)
+                input.readFully(data)
+                return data
+            }
+        } catch (t: Throwable) {
+            runCatching { raw.close() }
+            throw t
+        }
+    }
+
+    private fun dohExchange(endpoint: String, dns: ByteArray): ByteArray? {
+        val request = Request.Builder()
+            .url(endpoint)
+            .header("Accept", DNS_MEDIA_TYPE)
+            .post(dns.toRequestBody(dnsMessageMediaType))
+            .build()
+        dohClientLazy.value.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+            if (contentType != DNS_MEDIA_TYPE) return null
+            val stream = response.body?.byteStream() ?: return null
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val read = stream.read(buf)
+                if (read < 0) break
+                total += read
+                if (total > 65535) return null
+                out.write(buf, 0, read)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    private fun protectedSocketFactory(): SocketFactory = object : SocketFactory() {
+        private fun open(): Socket = Socket().also {
+            if (!protect(it)) {
+                it.close()
+                throw IOException("protect() failed")
+            }
+        }
+
+        private fun connect(remote: InetSocketAddress, local: InetSocketAddress? = null): Socket {
+            val socket = open()
+            try {
+                if (local != null) socket.bind(local)
+                socket.connect(remote, UPSTREAM_TIMEOUT_MS)
+                return socket
+            } catch (t: Throwable) {
+                runCatching { socket.close() }
+                throw t
+            }
+        }
+
+        override fun createSocket(): Socket = open()
+        override fun createSocket(host: String, port: Int): Socket =
+            connect(InetSocketAddress(host, port))
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            connect(InetSocketAddress(host, port), InetSocketAddress(localHost, localPort))
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            connect(InetSocketAddress(host, port))
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            connect(InetSocketAddress(address, port), InetSocketAddress(localAddress, localPort))
+    }
+
+    private fun isValidDnsResponse(query: ByteArray, resp: ByteArray): Boolean {
+        if (resp.size < 12 || query.size < 12) return false
+        if (resp[0] != query[0] || resp[1] != query[1]) return false
+        if ((resp[2].toInt() and 0x80) == 0) return false
+        val rcode = resp[3].toInt() and 0x0f
+        return rcode != 2 && rcode != 5
+    }
+
+    private fun writeReply(query: Query, raw: ByteArray, output: FileOutputStream) {
+        if (stopping || raw.size < 12) return
+        val maxPayload = MTU - 28
+        val data = if (raw.size <= maxPayload) {
+            raw
+        } else {
+            val qEnd = questionEnd(query.dns).coerceAtMost(maxPayload)
+            val truncated = ByteArray(qEnd.coerceAtLeast(12))
+            System.arraycopy(raw, 0, truncated, 0, 12)
+            truncated[2] = (truncated[2].toInt() or 0x02).toByte() // TC: ответ усечён
+            if (truncated.size > 12) {
+                truncated[4] = 0; truncated[5] = 1
+                System.arraycopy(query.dns, 12, truncated, 12, truncated.size - 12)
+            } else {
+                truncated[4] = 0; truncated[5] = 0
+            }
+            for (i in 6..11) truncated[i] = 0
+            truncated
+        }
+        synchronized(output) { output.write(buildPacket(query, data)) }
     }
 
     private class Query(val src: ByteArray, val srcPort: Int, val dns: ByteArray)
@@ -251,14 +467,25 @@ class AdBlockVpnService : VpnService() {
         return null
     }
 
-    private fun nxdomain(dns: ByteArray): ByteArray {
+    private fun questionEnd(dns: ByteArray): Int {
         var pos = 12
-        while (pos < dns.size && dns[pos].toInt() != 0) pos += (dns[pos].toInt() and 0xff) + 1
-        val end = minOf(pos + 5, dns.size) // нулевая метка + QTYPE + QCLASS
+        while (pos < dns.size && dns[pos].toInt() != 0) {
+            val len = dns[pos].toInt() and 0xff
+            if (len > 63) return 12
+            pos += len + 1
+        }
+        val end = pos + 5 // нулевая метка + QTYPE + QCLASS
+        return if (pos < dns.size && end <= dns.size) end else 12
+    }
+
+    private fun nxdomain(dns: ByteArray): ByteArray = rcodeReply(dns, 3)
+
+    private fun rcodeReply(dns: ByteArray, rcode: Int): ByteArray {
+        val end = questionEnd(dns)
         val reply = dns.copyOf(end)
         reply[2] = (0x80 or (dns[2].toInt() and 0x01)).toByte() // QR, RD из запроса
-        reply[3] = 0x83.toByte() // RA + NXDOMAIN
-        reply[4] = 0; reply[5] = 1 // QDCOUNT
+        reply[3] = (0x80 or (rcode and 0x0f)).toByte() // RA + RCODE
+        reply[4] = 0; reply[5] = if (end > 12) 1 else 0 // QDCOUNT
         for (i in 6..11) reply[i] = 0
         return reply
     }
@@ -306,10 +533,20 @@ class AdBlockVpnService : VpnService() {
         )
         private const val UPSTREAM_CACHE_MS = 3_000L
         private const val UPSTREAM_TIMEOUT_MS = 2_500
+        private const val DOH_TIMEOUT_MS = 4_000
         private const val MTU = 1500
+        private const val DNS_MEDIA_TYPE = "application/dns-message"
+        private val dnsMessageMediaType = DNS_MEDIA_TYPE.toMediaType()
+
+        @Volatile
+        private var appDnsOverrides: Map<String, String> = emptyMap()
 
         val running = MutableStateFlow(false)
         val blocked = MutableStateFlow(0L)
+
+        fun setAppDnsOverrides(overrides: Map<String, String>) {
+            appDnsOverrides = overrides
+        }
 
         /** Intent разрешения VPN или null, если оно уже выдано. */
         fun permissionIntent(context: Context): Intent? = prepare(context)

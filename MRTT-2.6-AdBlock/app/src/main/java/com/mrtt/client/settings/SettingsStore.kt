@@ -115,6 +115,7 @@ class SettingsStore(context: Context) {
         private val DEPLOY_DNS2 = stringPreferencesKey("deploy_dns2")
         private val EXCLUDED_APPS = stringPreferencesKey("excluded_apps")
         private val APP_MODES = stringPreferencesKey("app_modes")
+        private val APP_DNS = stringPreferencesKey("app_dns")
         
         private val DETAILED_LOGS = booleanPreferencesKey("detailed_logs")
         
@@ -285,6 +286,7 @@ class SettingsStore(context: Context) {
             DnsPreset("msk-ix", "MSK-IX (РФ)", listOf("62.76.76.62", "62.76.62.76")),
             DnsPreset("skydns", "SkyDNS", listOf("193.58.251.251")),
             DnsPreset("comss", "Comss.one", listOf("83.220.169.155", "212.109.195.93")),
+            DnsPreset("xbox", "Xbox DNS", listOf("111.88.96.54", "111.88.96.55")),
             DnsPreset("cloudflare", "Cloudflare", listOf("1.1.1.1", "1.0.0.1")),
             DnsPreset("cloudflare-security", "Cloudflare (защита)", listOf("1.1.1.2", "1.0.0.2")),
             DnsPreset("google", "Google", listOf("8.8.8.8", "8.8.4.4"), displayTitle = "Google DNS"),
@@ -303,6 +305,7 @@ class SettingsStore(context: Context) {
             DnsPreset("doh-yandex-safe", "Яндекс безопасный (DoH)", listOf("https://safe.dot.dns.yandex.net/dns-query"), isDoh = true, displayTitle = "Яндекс DoH (безопасный)"),
             DnsPreset("doh-yandex-family", "Яндекс семейный (DoH)", listOf("https://family.dot.dns.yandex.net/dns-query"), isDoh = true, displayTitle = "Яндекс DoH (семейный)"),
             DnsPreset("doh-comss", "Comss.one (DoH)", listOf("https://dns.comss.one/dns-query"), isDoh = true, displayTitle = "Comss.one DoH"),
+            DnsPreset("doh-xbox", "Xbox DNS (DoH)", listOf("https://xbox-dns.ru/dns-query"), isDoh = true, displayTitle = "Xbox DNS DoH"),
             DnsPreset("doh-cloudflare", "Cloudflare (DoH)", listOf("https://cloudflare-dns.com/dns-query"), isDoh = true, displayTitle = "Cloudflare DoH", displayServers = listOf("cloudflare-dns.com")),
             DnsPreset("doh-cloudflare-security", "Cloudflare защита (DoH)", listOf("https://security.cloudflare-dns.com/dns-query"), isDoh = true, displayTitle = "Cloudflare DoH (защита)"),
             DnsPreset("doh-google", "Google (DoH)", listOf("https://dns.google/dns-query"), isDoh = true, displayTitle = "Google DoH", displayServers = listOf("dns.google")),
@@ -607,6 +610,7 @@ class SettingsStore(context: Context) {
     
     val excludedApps: Flow<String> = dataStore.data.map { it[EXCLUDED_APPS] ?: "" }
     val appModes: Flow<String> = dataStore.data.map { it[APP_MODES] ?: "" }
+    val appDns: Flow<String> = dataStore.data.map { it[APP_DNS] ?: "" }
     
     val detailedLogs: Flow<Boolean> = dataStore.data.map { it[DETAILED_LOGS] ?: false }
     
@@ -1118,6 +1122,18 @@ class SettingsStore(context: Context) {
             prefs[APP_MODES] = AppModes.pack(nextModes)
             prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
         }
+    }
+
+    /** Сохраняет или сбрасывает (null/пусто) отдельный DNS для приложения. */
+    suspend fun saveAppDns(packageName: String, dnsArg: String?): Map<String, String> {
+        var updated: Map<String, String> = emptyMap()
+        dataStore.edit { prefs ->
+            val current = AppDns.parse(prefs[APP_DNS] ?: "")
+            val next = AppDns.withOverride(packageName, dnsArg, current)
+            if (next.isEmpty()) prefs.remove(APP_DNS) else prefs[APP_DNS] = AppDns.pack(next)
+            updated = next
+        }
+        return updated
     }
     
     suspend fun saveDetailedLogs(enabled: Boolean) {

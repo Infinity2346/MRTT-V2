@@ -138,6 +138,126 @@ internal object AppModes {
         if (!adBlockEnabled && mode == TUNNEL_ADBLOCK) TUNNEL else mode
 }
 
+/**
+ * Индивидуальный DNS для отдельного приложения (хранится в DataStore в формате JSON,
+ * как и [AppModes]). Пустое значение означает «По умолчанию» (обычный DNS подключения).
+ */
+internal object AppDns {
+    data class Endpoint(
+        val kind: String, // udp | tcp | tls | doh
+        val host: String,
+        val port: Int,
+        val url: String = "",
+    )
+
+    /** Нормализует аргумент DNS или возвращает null («По умолчанию» / некорректно). */
+    fun normalize(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || '\r' in trimmed || '\n' in trimmed || '|' in trimmed) return null
+        val arg = SettingsStore.profileGoDnsArg(trimmed) ?: return null
+        return if ('\r' in arg || '\n' in arg || '|' in arg) null else arg
+    }
+
+    fun parse(raw: String): Map<String, String> {
+        if (raw.isBlank()) return emptyMap()
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next().trim()
+            if (key.isEmpty()) continue
+            val value = normalize(json.optString(key, ""))
+            if (value != null) result[key] = value
+        }
+        return result
+    }
+
+    fun pack(overrides: Map<String, String>): String {
+        if (overrides.isEmpty()) return ""
+        val json = JSONObject()
+        overrides.forEach { (key, value) ->
+            val pkg = key.trim()
+            val normalized = normalize(value)
+            if (pkg.isNotEmpty() && normalized != null) json.put(pkg, normalized)
+        }
+        return if (json.length() == 0) "" else json.toString()
+    }
+
+    fun withOverride(pkg: String, rawArg: String?, current: Map<String, String>): Map<String, String> {
+        val key = pkg.trim()
+        if (key.isEmpty()) return current
+        val normalized = normalize(rawArg)
+        return if (normalized == null) current - key else current + (key to normalized)
+    }
+
+    /** Возвращает переопределение DNS для UID с одним или несколькими пакетами. */
+    fun pickForPackages(packages: Array<String>, overrides: Map<String, String>): String? {
+        if (packages.isEmpty() || overrides.isEmpty()) return null
+        if (packages.size == 1) return normalize(overrides[packages[0]])
+        return packages.sorted().firstNotNullOfOrNull { normalize(overrides[it]) }
+    }
+
+    fun shortLabel(arg: String?): String? {
+        val normalized = normalize(arg) ?: return null
+        return when {
+            normalized == "operator" -> "Оператор"
+            normalized.startsWith("doh:", ignoreCase = true) -> "Свой DoH"
+            normalized.startsWith("custom:", ignoreCase = true) -> "Свой DNS"
+            else -> SettingsStore.dnsPresetById(normalized)?.label
+        }
+    }
+
+    fun summary(arg: String?): String? {
+        val normalized = normalize(arg) ?: return null
+        return when {
+            normalized == "operator" -> "DNS текущей сети (оператор / Wi-Fi)"
+            normalized.startsWith("doh:", ignoreCase = true) -> normalized.substringAfter(':')
+            normalized.startsWith("custom:", ignoreCase = true) -> normalized.substringAfter(':')
+            else -> SettingsStore.dnsPresetById(normalized)?.addresses?.joinToString(", ")
+        }
+    }
+
+    /** Разбирает пресет/custom-строку в список серверов (для локального AdBlock VPN). */
+    fun endpoints(arg: String?): List<Endpoint> {
+        val normalized = normalize(arg) ?: return emptyList()
+        if (normalized == "operator") return emptyList()
+        val rawEntries = when {
+            normalized.startsWith("custom:", ignoreCase = true) ->
+                normalized.substringAfter(':').split(',')
+            normalized.startsWith("doh:", ignoreCase = true) ->
+                normalized.substringAfter(':').split(',')
+            else -> SettingsStore.dnsPresetById(normalized)?.addresses.orEmpty()
+        }
+        val out = ArrayList<Endpoint>()
+        val seen = LinkedHashSet<Endpoint>()
+        for (raw in rawEntries) {
+            if (out.size >= 8) break
+            val entry = raw.trim()
+            if (entry.isEmpty()) continue
+            val candidate = when {
+                entry.contains("://") -> entry
+                entry.count { it == ':' } > 1 && !entry.startsWith("[") -> "udp://[$entry]"
+                else -> "udp://$entry"
+            }
+            val uri = runCatching { java.net.URI(candidate) }.getOrNull() ?: continue
+            val scheme = uri.scheme?.lowercase() ?: continue
+            val host = uri.host?.removePrefix("[")?.removeSuffix("]")?.takeIf(String::isNotBlank) ?: continue
+            if (uri.userInfo != null || uri.port == 0 || uri.port > 65535) continue
+            val ep = when (scheme) {
+                "https" -> Endpoint("doh", host, if (uri.port > 0) uri.port else 443, entry)
+                "udp", "tcp", "tls" -> {
+                    if (!uri.rawPath.isNullOrEmpty() || uri.rawQuery != null) continue
+                    val defaultPort = if (scheme == "tls") 853 else 53
+                    Endpoint(scheme, host, if (uri.port > 0) uri.port else defaultPort)
+                }
+                else -> continue
+            }
+            if (seen.add(ep)) out.add(ep)
+        }
+        return out
+    }
+}
+
 /** Как фильтровать DNS внутри туннеля. */
 internal enum class DnsPolicyKind { ALL, NONE, PER_APP }
 

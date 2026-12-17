@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -162,6 +163,10 @@ func main() {
 				adblockSetEnabled(true)
 			case line == "ADBLOCK_OFF":
 				adblockSetEnabled(false)
+			case line == "APP_DNS_ON":
+				setAppDNSEnabled(true)
+			case line == "APP_DNS_OFF":
+				setAppDNSEnabled(false)
 			case line == "STOP":
 				cancel()
 				return
@@ -248,7 +253,9 @@ func main() {
 	if activeConnMode != "rawtun" && !*diagOnly && !*checkHashes {
 		log.Fatal("-mode: MRTT поддерживает только rawtun")
 	}
-	setupGlobalResolver(*goDNS, parseDNSFallback(*dnsFallback))
+	networkDNS := parseDNSFallback(*dnsFallback)
+	setupGlobalResolver(*goDNS, networkDNS)
+	setAppDNSNetworkServers(networkDNS)
 	activeCaptchaMode := setCaptchaMode(*captchaMode)
 	activeVkAuthMode := setVkAuthMode(*vkAuthMode)
 	activeVkAnonPath := setVkAnonPath(*vkAnonPath)
@@ -552,12 +559,19 @@ func main() {
 					}
 				}
 				rawDiagf("recvTunFD успешен на попытке #%d, fd=%v", attempt, tunFile.Fd())
-				disp.AttachTUN(tunFile)
+				if mtu, err := strconv.Atoi(strings.TrimSpace(mtuStr)); err == nil && mtu >= 576 && mtu <= 1500 {
+					disp.tunMTU.Store(int32(mtu))
+				}
 				if *httpSocket != "" {
-					if err := startTunnelFetch(ctx, disp, ip, dnsCSV, mtuStr, *httpSocket); err != nil {
+					fetchDNS := dnsCSV
+					if strings.TrimSpace(fetchDNS) == "" {
+						fetchDNS = "1.1.1.1,1.0.0.1"
+					}
+					if err := startTunnelFetch(ctx, disp, ip, fetchDNS, mtuStr, *httpSocket); err != nil {
 						log.Printf("[HTTP] %v", err)
 					}
 				}
+				disp.AttachTUN(tunFile)
 				log.Println("[RAW] TUN подключён, трафик пошёл")
 				return
 			}

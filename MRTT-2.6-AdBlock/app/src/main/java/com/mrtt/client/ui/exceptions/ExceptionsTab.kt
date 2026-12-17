@@ -59,6 +59,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.AdBlock
+import com.mrtt.client.AdBlockVpnService
+import com.mrtt.client.AppDns
 import com.mrtt.client.AppModes
 import com.mrtt.client.BypassRoutes
 import com.mrtt.client.BypassShare
@@ -164,6 +166,8 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
     }
     val rawAppModes by settingsStore.appModes.collectAsStateWithLifecycle(initialValue = "")
     val appModes = remember(rawAppModes) { AppModes.parse(rawAppModes) }
+    val rawAppDns by settingsStore.appDns.collectAsStateWithLifecycle(initialValue = "")
+    val appDns = remember(rawAppDns) { AppDns.parse(rawAppDns) }
     var modeApp by remember { mutableStateOf<AppItem?>(null) }
     var modeFilter by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -422,7 +426,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
         }
     }
 
-    val filteredApps = remember(appsList, showSystemApps, searchQuery, selectedPackages, modeFilter, appModes, isWhitelist) {
+    val filteredApps = remember(appsList, showSystemApps, searchQuery, selectedPackages, modeFilter, appModes, appDns, isWhitelist) {
         val baseList = if (showSystemApps) appsList else appsList.filter { !it.isSystem }
         val needle = searchQuery.trim().lowercase(Locale.getDefault())
         val searched = if (needle.isEmpty()) {
@@ -440,7 +444,9 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
             }
         } ?: searched
         matchingApps.sortedWith(
-            compareByDescending<AppItem> { it.packageName in selectedPackages || it.packageName in appModes }
+            compareByDescending<AppItem> {
+                it.packageName in selectedPackages || it.packageName in appModes || it.packageName in appDns
+            }
                 .thenBy { it.nameLower }
                 .thenBy { it.packageName }
         )
@@ -854,6 +860,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                             AppModes.effective(app.packageName, selectedPackages, isWhitelist, appModes)
                                         } else null,
                                         adBlockEnabled = adBlockEnabled,
+                                        dnsLabel = AppDns.shortLabel(appDns[app.packageName]),
                                         onLongPress = { modeApp = app },
                                         onClick = {
                                             scope.launch {
@@ -902,11 +909,19 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
             current = AppModes.effective(app.packageName, selectedPackages, isWhitelist, appModes)
                 ?: if (isWhitelist) AppModes.DIRECT else AppModes.TUNNEL_ADBLOCK,
             adBlockEnabled = adBlockEnabled,
+            currentDns = appDns[app.packageName].orEmpty(),
             onSelect = { mode ->
                 scope.launch {
                     // Сохраняем выбранный режим и сразу отмечаем приложение галочкой,
                     // чтобы пользователь видел его активным и не сбрасывал режим повторным нажатием.
                     settingsStore.saveAppModeSelection(app.packageName, mode)
+                }
+            },
+            onSelectDns = { dnsArg ->
+                scope.launch {
+                    val updated = settingsStore.saveAppDns(app.packageName, dnsArg)
+                    TunnelManager.setAppDnsOverrides(updated)
+                    AdBlockVpnService.setAppDnsOverrides(updated)
                 }
             },
             onClose = { modeApp = null },
@@ -1424,6 +1439,7 @@ fun AppRow(
     isSelected: Boolean,
     mode: String?,
     adBlockEnabled: Boolean = true,
+    dnsLabel: String? = null,
     onClick: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -1489,6 +1505,15 @@ fun AppRow(
                     color = colors.onSurfaceVariant,
                     maxLines = 1
                 )
+                if (!dnsLabel.isNullOrBlank()) {
+                    Text(
+                        text = "DNS: $dnsLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             val badge = AppModes.displayBadge(mode, adBlockEnabled)

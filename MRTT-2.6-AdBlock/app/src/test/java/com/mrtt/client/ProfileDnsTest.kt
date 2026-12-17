@@ -52,6 +52,15 @@ class ProfileDnsTest {
         assertEquals(ids.distinct(), ids)
         assertEquals("nsdi", SettingsStore.normalizeGoDnsPreset("NSDI"))
         assertEquals("195.208.4.1,195.208.5.1", SettingsStore.mdttResolversFor("nsdi"))
+        assertEquals("xbox", SettingsStore.normalizeGoDnsPreset("XBOX"))
+        assertEquals("xbox", SettingsStore.profileGoDnsArg("xbox"))
+        assertEquals("111.88.96.54,111.88.96.55", SettingsStore.mdttResolversFor("xbox"))
+        assertEquals("doh-xbox", SettingsStore.normalizeGoDnsPreset("doh-xbox"))
+        assertEquals(
+            listOf("https://xbox-dns.ru/dns-query"),
+            SettingsStore.goDnsDisplay("doh-xbox").servers,
+        )
+        assertEquals("https://xbox-dns.ru/dns-query", SettingsStore.mdttResolversFor("doh-xbox"))
         assertEquals("adguard", SettingsStore.profileGoDnsArg("adguard"))
         assertEquals("94.140.14.14,94.140.15.15", SettingsStore.profileMdttResolvers("adguard"))
         assertEquals("doh-controld-p2", SettingsStore.normalizeGoDnsPreset("doh-controld-p2"))

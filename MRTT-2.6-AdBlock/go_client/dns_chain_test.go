@@ -252,6 +252,15 @@ func TestBuildDNSUpstreams(t *testing.T) {
 	if got := goDNSServersForPreset("adguard"); len(got) != 2 || got[0] != "94.140.14.14:53" {
 		t.Fatalf("adguard preset mismatch: %v", got)
 	}
+	if got := goDNSServersForPreset("xbox"); len(got) != 2 || got[0] != "111.88.96.54:53" || got[1] != "111.88.96.55:53" {
+		t.Fatalf("xbox preset mismatch: %v", got)
+	}
+	if got := goDoHEndpointsForPreset("doh-xbox"); len(got) != 1 || got[0] != "https://xbox-dns.ru/dns-query" {
+		t.Fatalf("doh-xbox preset mismatch: %v", got)
+	}
+	if goDNSLabel("xbox") != "Xbox DNS" || goDNSLabel("doh-xbox") != "Xbox DNS DoH" {
+		t.Fatalf("xbox label mismatch: %q / %q", goDNSLabel("xbox"), goDNSLabel("doh-xbox"))
+	}
 	if got := goDoHEndpointsForPreset("doh-controld-p2"); len(got) != 1 || got[0] != "https://freedns.controld.com/p2" {
 		t.Fatalf("doh-controld-p2 preset mismatch: %v", got)
 	}

@@ -812,6 +812,8 @@ func goDNSServersForPreset(preset string) []string {
 		return []string{"193.58.251.251:53"}
 	case "comss":
 		return []string{"83.220.169.155:53", "212.109.195.93:53"}
+	case "xbox":
+		return []string{"111.88.96.54:53", "111.88.96.55:53"}
 	case "cloudflare":
 		return []string{"1.1.1.1:53", "1.0.0.1:53"}
 	case "cloudflare-security":
@@ -899,6 +901,8 @@ func goDNSLabel(arg string) string {
 		return "SkyDNS"
 	case "comss":
 		return "Comss.one"
+	case "xbox":
+		return "Xbox DNS"
 	case "cloudflare":
 		return "Cloudflare"
 	case "cloudflare-security":
@@ -933,6 +937,8 @@ func goDNSLabel(arg string) string {
 		return "Яндекс DoH (семейный)"
 	case "doh-comss":
 		return "Comss.one DoH"
+	case "doh-xbox":
+		return "Xbox DNS DoH"
 	case "doh-cloudflare":
 		return "Cloudflare DoH"
 	case "doh-cloudflare-security":

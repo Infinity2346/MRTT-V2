@@ -56,9 +56,10 @@ func (u dnsUpstream) String() string {
 }
 
 type dnsChain struct {
-	label     string
-	upstreams []dnsUpstream
-	client    *http.Client // для DoH, создаётся лениво
+	label       string
+	upstreams   []dnsUpstream
+	client      *http.Client // для DoH, создаётся лениво
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	mu          sync.Mutex
 	failedUntil map[int]time.Time
@@ -194,30 +195,39 @@ func (c *dnsChain) exchange(ctx context.Context, u dnsUpstream, query []byte) ([
 	if u.kind == "doh" {
 		c.mu.Lock()
 		if c.client == nil {
-			c.client = newDoHHTTPClient()
+			c.client = newDoHHTTPClientWithDialer(c.dialContext)
 		}
 		client := c.client
 		c.mu.Unlock()
 		return dohExchange(ctx, client, u.addr, query, dnsDoHTimeout)
 	}
 	if u.kind == "tcp" || u.kind == "tls" {
-		return streamDNSExchange(ctx, u.addr, query, u.kind == "tls")
+		return streamDNSExchangeWithDial(ctx, u.addr, query, u.kind == "tls", c.dialContext)
 	}
-	resp, err := udpDNSExchange(ctx, u.addr, query)
+	resp, err := udpDNSExchangeWithDial(ctx, u.addr, query, c.dialContext)
 	if err == nil && len(resp) > 2 && resp[2]&0x02 != 0 {
 		if err := validateDNSReply(query, resp); err != nil {
 			return nil, err
 		}
 		// Ответ обрезан (TC) — тот же сервер по TCP.
-		return tcpDNSExchange(ctx, u.addr, query)
+		return streamDNSExchangeWithDial(ctx, u.addr, query, false, c.dialContext)
 	}
 	return resp, err
 }
 
 func udpDNSExchange(ctx context.Context, addr string, query []byte) ([]byte, error) {
-	d := newDoHBootstrapDialer()
-	d.Timeout = dnsUDPTimeout
-	conn, err := d.DialContext(ctx, "udp", addr)
+	return udpDNSExchangeWithDial(ctx, addr, query, nil)
+}
+
+func udpDNSExchangeWithDial(ctx context.Context, addr string, query []byte, dial func(context.Context, string, string) (net.Conn, error)) ([]byte, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, dnsUDPTimeout)
+	defer cancel()
+	if dial == nil {
+		d := newDoHBootstrapDialer()
+		d.Timeout = dnsUDPTimeout
+		dial = d.DialContext
+	}
+	conn, err := dial(dialCtx, "udp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -248,19 +258,30 @@ func tcpDNSExchange(ctx context.Context, addr string, query []byte) ([]byte, err
 }
 
 func streamDNSExchange(ctx context.Context, addr string, query []byte, encrypted bool) ([]byte, error) {
+	return streamDNSExchangeWithDial(ctx, addr, query, encrypted, nil)
+}
+
+func streamDNSExchangeWithDial(ctx context.Context, addr string, query []byte, encrypted bool, dial func(context.Context, string, string) (net.Conn, error)) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, dnsTCPTimeout)
 	defer cancel()
-	dialer := newDoHBootstrapDialer()
-	var conn net.Conn
-	var err error
-	if encrypted {
-		d := tls.Dialer{NetDialer: dialer, Config: &tls.Config{MinVersion: tls.VersionTLS12}}
-		conn, err = d.DialContext(ctx, "tcp", addr)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	if dial == nil {
+		dial = newDoHBootstrapDialer().DialContext
 	}
+	conn, err := dial(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
+	}
+	if encrypted {
+		host, _, _ := net.SplitHostPort(addr)
+		tlsConn := tls.Client(conn, &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: host,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = tlsConn
 	}
 	defer conn.Close()
 	deadline, _ := ctx.Deadline()

@@ -764,6 +764,10 @@ object TunnelManager {
                 adBlockEnabled = adBlockOn
                 if (!adBlockOn) AdBlockVpnService.stop(appContext)
                 dnsExemptPackages = appPlan?.dnsExempt ?: emptySet()
+                val dnsOverrides = runCatching { AppDns.parse(SettingsStore(context).appDns.first()) }
+                    .getOrDefault(emptyMap())
+                appDnsOverrides = dnsOverrides
+                if (dnsOverrides.isNotEmpty()) env["MRTT_APP_DNS"] = "1"
                 when (appPlan?.dnsPolicy ?: DnsPolicyKind.ALL) {
                     DnsPolicyKind.NONE -> Unit
                     DnsPolicyKind.ALL -> {
@@ -811,6 +815,7 @@ object TunnelManager {
                 }
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
                 writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
+                writeGoCommand(if (appDnsOverrides.isNotEmpty()) "APP_DNS_ON" else "APP_DNS_OFF")
 
             } catch (e: kotlinx.coroutines.CancellationException) {
                 if (!isSwitching) {
@@ -2167,6 +2172,10 @@ object TunnelManager {
     @Volatile
     private var dnsExemptPackages: Set<String> = emptySet()
 
+    /** Индивидуальные переопределения DNS по имени пакета (пусто — у всех DNS по умолчанию). */
+    @Volatile
+    private var appDnsOverrides: Map<String, String> = emptyMap()
+
     /** Актуальное состояние главного выключателя AdBlock для текущей Go-сессии. */
     @Volatile
     private var adBlockEnabled: Boolean = false
@@ -2177,35 +2186,55 @@ object TunnelManager {
         writeGoCommand(if (enabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
     }
 
+    /** Немедленно обновляет карту индивидуальных DNS приложений для работающего Go-процесса. */
+    fun setAppDnsOverrides(overrides: Map<String, String>) {
+        appDnsOverrides = overrides
+        writeGoCommand(if (overrides.isNotEmpty()) "APP_DNS_ON" else "APP_DNS_OFF")
+    }
+
     /**
-     * Go-движок спрашивает, нужно ли фильтровать DNS-запрос: «DNS_OWNER|id|src|sport|dst|dport».
-     * Владельца UDP-потока определяет Android по UID, затем сопоставляем его с режимом приложения.
-     * Если общий AdBlock выключен или приложение в исключениях / владельца не удалось определить —
-     * не блокируем запрос.
+     * Go-движок спрашивает владельца DNS-запроса: «DNS_OWNER|id|src|sport|dst|dport».
+     * Владельца UDP-потока определяет Android по UID (API 29+), затем возвращаем
+     * «DNS_OWNER_ANSWER|id|0/1» (или «DNS_OWNER_ANSWER|id|0/1|dnsArg» при заданном
+     * отдельном DNS для приложения).
      */
     private fun answerDnsOwner(line: String, proc: Process) {
         val fields = line.split('|')
         val id = fields.getOrNull(1)?.toLongOrNull() ?: return
-        val wants = if (!adBlockEnabled) {
-            false
-        } else {
-            runCatching {
-                val exempt = dnsExemptPackages
-                if (exempt.isEmpty()) return@runCatching true
-                if (android.os.Build.VERSION.SDK_INT < 29) return@runCatching false
-                val ctx = lastContext?.get() ?: return@runCatching false
-                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-                val uid = cm.getConnectionOwnerUid(
-                    android.system.OsConstants.IPPROTO_UDP,
-                    InetSocketAddress(java.net.InetAddress.getByName(fields[2]), fields[3].toInt()),
-                    InetSocketAddress(java.net.InetAddress.getByName(fields[4]), fields[5].toInt()),
-                )
-                if (uid < 0) return@runCatching false
-                val packages = ctx.packageManager.getPackagesForUid(uid)
-                packages != null && packages.none { it in exempt }
-            }.getOrDefault(false)
+        val adOn = adBlockEnabled
+        val exempt = dnsExemptPackages
+        val overrides = appDnsOverrides
+        val needUidForAd = adOn && exempt.isNotEmpty()
+        val needUidForDns = overrides.isNotEmpty()
+        var wants = adOn && !needUidForAd
+        var dnsArg = ""
+        if ((needUidForAd || needUidForDns) && android.os.Build.VERSION.SDK_INT >= 29) {
+            val packages = resolveUdpOwnerPackages(fields)
+            if (needUidForAd) {
+                wants = packages != null && packages.none { it in exempt }
+            }
+            if (needUidForDns && packages != null) {
+                dnsArg = AppDns.pickForPackages(packages, overrides).orEmpty()
+            }
         }
-        writeGoCommand("DNS_OWNER_ANSWER|$id|${if (wants) 1 else 0}", proc)
+        val flag = if (wants) 1 else 0
+        val answer = if (dnsArg.isNotEmpty()) "DNS_OWNER_ANSWER|$id|$flag|$dnsArg" else "DNS_OWNER_ANSWER|$id|$flag"
+        writeGoCommand(answer, proc)
+    }
+
+    private fun resolveUdpOwnerPackages(fields: List<String>): Array<String>? {
+        if (fields.size < 6 || android.os.Build.VERSION.SDK_INT < 29) return null
+        return runCatching {
+            val ctx = lastContext?.get() ?: return@runCatching null
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val uid = cm.getConnectionOwnerUid(
+                android.system.OsConstants.IPPROTO_UDP,
+                InetSocketAddress(java.net.InetAddress.getByName(fields[2]), fields[3].toInt()),
+                InetSocketAddress(java.net.InetAddress.getByName(fields[4]), fields[5].toInt()),
+            )
+            if (uid < 0) return@runCatching null
+            ctx.packageManager.getPackagesForUid(uid)
+        }.getOrNull()
     }
 
     /** Одна строка-команда в stdin Go-процесса. false — процесса нет или запись не удалась. */

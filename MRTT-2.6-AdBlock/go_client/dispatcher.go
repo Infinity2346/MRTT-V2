@@ -52,7 +52,7 @@ const (
 	prioThreshold = 128
 )
 
-var adOwnerSem = make(chan struct{}, 32)
+var adOwnerSem = make(chan struct{}, 64)
 
 // chunkSizeFor — сколько подряд пакетов такого размера отправлять в один
 // worker, прежде чем переключиться на следующий.
@@ -120,6 +120,10 @@ type Dispatcher struct {
 	firstPktDown     uint32
 	firstReadErr     uint32
 	firstWriteErr    uint32
+	tunMTU           atomic.Int32
+	appDNSMu         sync.Mutex
+	appDNSChains     map[string]*dnsChain
+	appDNSDial       func(ctx context.Context, network, addr string, direct bool) (net.Conn, error)
 
 	// Диагностика TUN-пути (rawtun): сколько пакетов реально прочитано из TUN,
 	// сколько ушло в воркеры (SendCh/PrioCh) и сколько молча дропнуто из-за
@@ -297,43 +301,22 @@ func (d *Dispatcher) readLoop() {
 			continue
 		}
 
-		// AdBlock: answer blocked DNS queries directly from the TUN, like 2.5.1 Rust.
-		if adFilter != nil && d.tunFile != nil && n > 0 && IsDNS(buf[:n]) {
-			if adFilter.perApp {
-				if end, blocked := adFilter.BlockedEnd(buf[:n]); blocked {
-					select {
-					case adOwnerSem <- struct{}{}:
-						q := getPktBuf(n)
-						copy(q, buf[:n])
-						tun := d.tunFile
-						filter := adFilter
-						qEnd := end
-						d.wg.Add(1)
-						go func() {
-							defer func() {
-								putPktBuf(q)
-								<-adOwnerSem
-								d.wg.Done()
-							}()
-							if !filter.disabled.Load() && filter.ownerWantsFilter(d.ctx, q) && !filter.disabled.Load() {
-								if replyLen, ok := writeDNSBlockReply(q, qEnd); ok && d.ctx.Err() == nil {
-									_, _ = tun.Write(q[:replyLen])
-								}
-								return
-							}
-							if d.ctx.Err() == nil {
-								d.stats.TotalBytesUp.Add(int64(len(q)))
-								d.tunReadCount.Add(1)
-								d.dispatchPacket(q)
-							}
-						}()
+		// AdBlock и отдельный DNS для приложений (IPv4/UDP:53 из TUN).
+		if d.tunFile != nil && n > 0 && IsDNS(buf[:n]) {
+			filter := adFilter
+			adEnd := 0
+			adBlocked := false
+			if filter != nil {
+				if !filter.perApp {
+					if replyLen, ok := filter.Reply(buf[:n]); ok {
+						_, _ = d.tunFile.Write(buf[:replyLen])
 						continue
-					default:
-						// Too many concurrent UID lookups: do not block exempt apps or stall readLoop.
 					}
+				} else {
+					adEnd, adBlocked = filter.BlockedEnd(buf[:n])
 				}
-			} else if replyLen, ok := adFilter.Reply(buf[:n]); ok {
-				_, _ = d.tunFile.Write(buf[:replyLen])
+			}
+			if (adBlocked || appDNSEnabled.Load()) && d.handlePerAppDNS(buf[:n], filter, adBlocked, adEnd) {
 				continue
 			}
 		}

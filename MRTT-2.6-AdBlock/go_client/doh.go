@@ -25,6 +25,8 @@ func goDoHEndpointsForPreset(preset string) []string {
 		return []string{"https://family.dot.dns.yandex.net/dns-query"}
 	case "doh-comss":
 		return []string{"https://dns.comss.one/dns-query"}
+	case "doh-xbox":
+		return []string{"https://xbox-dns.ru/dns-query"}
 	case "doh-cloudflare":
 		return []string{
 			"https://1.1.1.1/dns-query",
@@ -181,7 +183,13 @@ func newDoHBootstrapDialer() *net.Dialer {
 }
 
 func newDoHHTTPClient() *http.Client {
-	bootstrap := newDoHBootstrapDialer()
+	return newDoHHTTPClientWithDialer(nil)
+}
+
+func newDoHHTTPClientWithDialer(dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Client {
+	if dialContext == nil {
+		dialContext = newDoHBootstrapDialer().DialContext
+	}
 	transport := &http2.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 			host, _, err := net.SplitHostPort(addr)
@@ -198,7 +206,7 @@ func newDoHHTTPClient() *http.Client {
 				cfg = cfg.Clone()
 			}
 			cfg.ServerName = serverName
-			conn, err := bootstrap.DialContext(ctx, network, addr)
+			conn, err := dialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
