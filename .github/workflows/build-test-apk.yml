@@ -207,36 +207,26 @@ jobs:
               exit 1
             fi
 
-            # 2. If Gradle produced an unsigned APK or dropped v1 signing, align & re-sign with v1+v2+v3.
-            need_resign=0
-            if [[ "$base" == *-unsigned.apk ]]; then
-              need_resign=1
-            elif ! "$APKSIGNER" verify --min-sdk-version 21 --max-sdk-version 23 "$apk" >/dev/null 2>&1; then
-              need_resign=1
-            fi
-
-            if [ "$need_resign" = "1" ]; then
-              za_make="$("$ZIPALIGN" -f -P 16 4 "$apk" "$out.aligned" 2>&1)" || {
-                echo "::error title=zipalign failed::$base: $(printf '%s' "$za_make" | tr '\n' '|' | cut -c1-2000)"
-                exit 1
-              }
-              sign_out="$("$APKSIGNER" sign \
-                --ks "$CLEAN_KEYSTORE" \
-                --ks-pass "env:CLEAN_KEYSTORE_PASSWORD" \
-                --ks-key-alias "$CLEAN_KEY_ALIAS" \
-                --key-pass "env:CLEAN_KEY_PASSWORD" \
-                --v1-signing-enabled true \
-                --v2-signing-enabled true \
-                --v3-signing-enabled true \
-                --v4-signing-enabled false \
-                --out "$out" "$out.aligned" 2>&1)" || {
-                echo "::error title=apksigner sign failed::$base: $(printf '%s' "$sign_out" | tr '\n' '|' | cut -c1-2000)"
-                exit 1
-              }
-              rm -f "$out.aligned" "${out}.idsig"
-            else
-              cp "$apk" "$out"
-            fi
+            # 2. Always align and sign cleanly with the official Android SDK apksigner (v1+v2+v3)
+            #    so final APKs never suffer from AGP zipflinger incremental-signing quirks.
+            za_make="$("$ZIPALIGN" -f -P 16 4 "$apk" "$out.aligned" 2>&1)" || {
+              echo "::error title=zipalign failed::$base: $(printf '%s' "$za_make" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+            sign_out="$("$APKSIGNER" sign \
+              --ks "$CLEAN_KEYSTORE" \
+              --ks-pass "env:CLEAN_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$CLEAN_KEY_ALIAS" \
+              --key-pass "env:CLEAN_KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled false \
+              --out "$out" "$out.aligned" 2>&1)" || {
+              echo "::error title=apksigner sign failed::$base: $(printf '%s' "$sign_out" | tr '\n' '|' | cut -c1-2000)"
+              exit 1
+            }
+            rm -f "$out.aligned" "${out}.idsig"
 
             # 3. Verify v1 (JAR), v2, v3, and Android 16 (API 36) signatures + certificate digest.
             certs_v1="$("$APKSIGNER" verify --min-sdk-version 21 --max-sdk-version 23 --verbose --print-certs "$out" 2>&1)" || {
@@ -433,9 +423,14 @@ jobs:
           Релиз собран из \`MRTT-2.6-AdBlock\` (\`app.mrtt\`, \`versionCode ${APP_VERSION_CODE}\`, ветка \`${GITHUB_REF_NAME}\`, коммит \`${GITHUB_SHA}\`).
 
           ### Что добавлено и проверено в этой сборке
-          - **Liquid Glass и интерактивная нижняя панель навигации (вдохновлено KernelSU / Kyant0/AndroidLiquidGlass):** плавающая капсула с живым размытием и усилением насыщенности фона позади панели (Android 12+), AGSL-преломлением стекла, 7-полосной хроматической дисперсией и направленным зеркальным бликом по краю (Android 13+), а также аккуратным полупрозрачным фолбэком для Android 9–10. Поддерживается **удержание и плавное перетаскивание пальцем** между всеми вкладками с пружинной физикой, симметричным растяжением по скорости, увеличенной линзой-каплей, мягким overscroll-смещением панели и тактильным откликом при пересечении вкладок. На прокручиваемых вкладках («Профили», «Транспорт», «AdBlock») контент плавно проходит прямо под стеклянной панелью.
+          - **Исправление Liquid Glass нижней панели (после сборки 24):**
+            - В \`Modifier.drawLiquidBackdrop\` возвращалась цепочка без \`this then\`, из-за чего на Android 12+ сбрасывались предыдущие модификаторы (\`height\`, \`fillMaxWidth\`, \`alpha\`, \`translationX\`, \`shadow\`, \`layerLiquidBackdrop\`), панель растягивалась по центру экрана и перехватывала все касания. Цепочка \`this then\` восстановлена.
+            - Обрезка размытого и преломлённого слоя (\`clip = true; shape\`) и тень перенесены во внешний \`graphicsLayer\` до \`DrawLiquidBackdropNode\`, чтобы буфер отступа для размытия не выходил за контур капсулы.
+            - Слой акцентных иконок \`tabsBackdrop\` теперь записывается напрямую в offscreen (\`drawToScreen = false\`) без \`alpha(0f)\`, чтобы HWUI не пропускал его запись и не рисовал поверх панели.
+            - Внешний контейнер панели жёстко ограничен по высоте (\`66.dp\`), перехват касаний и свайпов (и \`DampedDragAnimation\`) перенесены на неподвижный внешний \`Box\` с детерминированным накоплением \`dragValue\`, а \`DrawLiquidBackdropNode\` инвалидируется при изменении координат.
+          - **Liquid Glass и интерактивная нижняя панель навигации (вдохновлено KernelSU / Kyant0/AndroidLiquidGlass):** плавающая капсула с живым размытием и усилением насыщенности фона позади панели (Android 12+), AGSL-преломлением стекла, 7-полосной хроматической дисперсией и направленным зеркальным бликом по краю (Android 13+), а также аккуратным полупрозрачным фолбэком для Android 9–10. Поддерживается **нажатие, удержание и плавное перетаскивание пальцем** между всеми вкладками с пружинной физикой, симметричным растяжением по скорости, увеличенной линзой-каплей, мягким overscroll-смещением панели и тактильным откликом при пересечении вкладок. На прокручиваемых вкладках («Профили», «Транспорт», «AdBlock») контент плавно проходит прямо под стеклянной панелью.
           - **Новый диалог «Выберите приложения»:** окно предупреждения при запуске VPN в режиме белого списка без выбранных приложений полностью переработано в стиле MRTT Liquid Glass — с живым размытием фона, фирменной иконкой (сетка приложений с акцентной галочкой), бейджем режима «Белый список», плавной пружинной анимацией и переходом по кнопке «Выбрать приложения» сразу в список приложений.
-          - **Проверка всех 3 схем подписи (v1 + v2 + v3):** каждый APK проходит проверку \`apksigner verify\` для **v1 (JAR, API 21–23)**, **v2 (API 24–27)**, **v3 (API 28+ и API 36)** и \`jarsigner -verify\` с проверкой SHA-256 сертификата (если Gradle когда-либо выпустит неподписанный APK или без v1, шаг автоматически выполнит \`zipalign -P 16 4\` + \`apksigner sign\` со схемами v1+v2+v3). Внешняя переподпись (например, в MT Manager в \`*_sign.apk\`) **не требуется**.
+          - **Каноническая подпись и проверка всех 3 схем (v1 + v2 + v3):** каждый APK после сборки выравнивается через \`zipalign -f -P 16 4\` и подписывается официальным \`apksigner sign\` (схемы **v1 + v2 + v3**, без особенностей инкрементальной подписи AGP \`zipflinger\`), после чего проходит проверку \`apksigner verify\` для **v1 (JAR, API 21–23)**, **v2 (API 24–27)**, **v3 (API 28+ и API 36)** и \`jarsigner -verify\` с проверкой SHA-256 сертификата. Внешняя переподпись (например, в MT Manager в \`*_sign.apk\`) **не требуется**.
           - **Полная проверка целостности ZIP и ассетов:** каждый APK проверяется через \`unzip -t\`, \`zipfile.ZipFile.testzip()\`, \`zipalign -c -P 16 4\`, побайтовое совпадение SHA-256 всех файлов \`assets/*\` (включая \`server-linux-*\`, \`cascade-linux-*\`, \`mdtt-server-linux-*\`, \`deploy.sh\`), хранение \`resources.arsc\` без сжатия и 16 KB выравнивание ELF \`.so\`. После публикации CI **повторно скачивает** все файлы из GitHub Releases и заново проверяет \`sha256sum -c\`, \`unzip -t\` и подписи v1/v2/v3.
           - **Диагностика извлечения ресурсов (\`DeployTab.kt\`):** если \`AssetManager\` бросает \`IOException\` с пустым сообщением, теперь логируется имя ассета и класс исключения (например, \`server-linux-amd64 (IOException)\`) вместо пустого \`Assets extraction failed: \`.
           - **Изменения 2.6.1:** белый список (БС) по умолчанию при первом запуске и обязательный выбор приложений перед стартом VPN; оптимизации скорости/стабильности (WRAP-SRTP в \`auto\`, \`ReplayProtectionWindow: 4096\`, буферы/очереди/QUIC-пиннинг); исправления AdBlock (\`NXDOMAIN\` swap, \`RWMutex\`, \`os.Stat\` throttle), \`directConn.Read\` / \`wrapPacketConn.ReadFrom\`, NAT/firewall и \`sysctl\`, динамический DNS и STUN keepalive.

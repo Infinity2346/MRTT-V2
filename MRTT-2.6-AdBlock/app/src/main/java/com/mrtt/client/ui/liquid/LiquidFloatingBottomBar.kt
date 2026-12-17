@@ -9,7 +9,8 @@ import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,7 +43,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -55,6 +55,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -193,6 +194,7 @@ internal fun LiquidFloatingBottomBar(
     val clampedSelected = selectedIndex.coerceIn(0, tabsCount - 1)
     var currentIndex by remember(tabsCount) { mutableIntStateOf(clampedSelected) }
     var lastHoveredIndex by remember(tabsCount) { mutableIntStateOf(clampedSelected) }
+    var dragValue by remember(tabsCount) { mutableFloatStateOf(clampedSelected.toFloat()) }
     val onSelectedUpdated by rememberUpdatedState(onSelected)
     val onHoverUpdated by rememberUpdatedState(onHoverTabChanged)
 
@@ -209,46 +211,54 @@ internal fun LiquidFloatingBottomBar(
             visibilityThreshold = 0.001f,
             initialScale = 1f,
             pressedScale = 76f / 56f,
-            canStartDrag = { offset -> offset.x in 0f..totalWidthPx },
-            onDragStarted = { position ->
-                val idx = liquidTabIndexAtX(position.x, totalWidthPx, horizontalPaddingPx, tabsCount, isLtr)
-                lastHoveredIndex = currentIndex
+            canStartDrag = { size, _ -> size.width > 0 && size.height > 0 },
+            onDragStarted = { size, position ->
+                val w = if (totalWidthPx > 0f) totalWidthPx else size.width.toFloat()
+                if (w > 0f && totalWidthPx != w) {
+                    totalWidthPx = w
+                    tabWidthPx = ((w - horizontalPaddingPx * 2f) / tabsCount).coerceAtLeast(0f)
+                }
+                val idx = liquidTabIndexAtX(position.x, w, horizontalPaddingPx, tabsCount, isLtr)
+                dragValue = idx.toFloat()
                 if (idx != lastHoveredIndex) {
                     lastHoveredIndex = idx
                     onHoverUpdated?.invoke(idx)
                 }
-                updateValue(idx.toFloat())
+                updateValue(dragValue)
             },
             onDragStopped = {
-                val targetIndex = targetValue.roundToInt().coerceIn(0, tabsCount - 1)
+                val targetIndex = dragValue.roundToInt().coerceIn(0, tabsCount - 1)
+                dragValue = targetIndex.toFloat()
                 lastHoveredIndex = targetIndex
                 if (currentIndex != targetIndex) {
                     currentIndex = targetIndex
                     onSelectedUpdated(targetIndex)
                 }
-                updateValue(targetIndex.toFloat())
+                updateValue(dragValue)
                 scope.launch {
                     offsetAnimation.animateTo(0f, spring(dampingRatio = 1f, stiffness = 320f, visibilityThreshold = 0.5f))
                 }
             },
             onDragCancelled = {
+                dragValue = currentIndex.toFloat()
                 lastHoveredIndex = currentIndex
-                updateValue(currentIndex.toFloat())
+                updateValue(dragValue)
                 scope.launch {
                     offsetAnimation.animateTo(0f, spring(dampingRatio = 1f, stiffness = 320f, visibilityThreshold = 0.5f))
                 }
             },
-            onDrag = { _, dragAmount ->
-                if (tabWidthPx > 0f && dragAmount.x != 0f) {
-                    val deltaTabs = dragAmount.x / tabWidthPx * if (isLtr) 1f else -1f
-                    val nextRaw = targetValue + deltaTabs
-                    val nextClamped = nextRaw.coerceIn(0f, (tabsCount - 1).toFloat())
-                    val hovered = nextClamped.roundToInt().coerceIn(0, tabsCount - 1)
+            onDrag = { size, dragAmount ->
+                val w = if (totalWidthPx > 0f) totalWidthPx else size.width.toFloat()
+                val tw = if (tabWidthPx > 0f) tabWidthPx else ((w - horizontalPaddingPx * 2f) / tabsCount).coerceAtLeast(0f)
+                if (tw > 0f && dragAmount.x != 0f) {
+                    val deltaTabs = dragAmount.x / tw * if (isLtr) 1f else -1f
+                    dragValue = (dragValue + deltaTabs).coerceIn(0f, (tabsCount - 1).toFloat())
+                    val hovered = dragValue.roundToInt().coerceIn(0, tabsCount - 1)
                     if (hovered != lastHoveredIndex) {
                         lastHoveredIndex = hovered
                         onHoverUpdated?.invoke(hovered)
                     }
-                    updateValue(nextClamped)
+                    updateValue(dragValue)
                     scope.launch {
                         offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
                     }
@@ -261,6 +271,7 @@ internal fun LiquidFloatingBottomBar(
         if (currentIndex != clampedSelected) {
             currentIndex = clampedSelected
             lastHoveredIndex = clampedSelected
+            dragValue = clampedSelected.toFloat()
             dampedDrag.animateToValue(clampedSelected.toFloat())
         }
     }
@@ -268,6 +279,7 @@ internal fun LiquidFloatingBottomBar(
     fun activateTab(index: Int) {
         if (index !in 0 until tabsCount) return
         lastHoveredIndex = index
+        dragValue = index.toFloat()
         if (currentIndex != index) {
             currentIndex = index
             onHoverUpdated?.invoke(index)
@@ -292,14 +304,40 @@ internal fun LiquidFloatingBottomBar(
 
     val barHeight = 66.dp
     val pillHeight = 58.dp
-    val baseRimColor = if (isDark) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.85f)
-    val baseSubtleStroke = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.09f)
+    val baseRimColor = if (isDark) Color.White.copy(alpha = 0.34f) else Color.White.copy(alpha = 0.88f)
+    val baseSubtleStroke = if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.09f)
+
+    val baseShadowPx = with(density) { (if (isDark) 12.dp else 10.dp).toPx() }
+    val pillShadowMaxPx = with(density) { (if (isDark) 10.dp else 8.dp).toPx() }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            // Перехватываем клики в фазе Main, чтобы нажатия на панель не проваливались в контент снизу.
-            .pointerInput(Unit) { detectTapGestures { } },
+            // Жёстко ограничиваем высоту контейнера, чтобы перехват касаний никогда не выходил за пределы капсулы.
+            // Обработчики жестов вешаем на неподвижный внешний Box, чтобы rubber-band и масштаб не сдвигали координаты пальца.
+            .height(barHeight)
+            .onGloballyPositioned { coords ->
+                val w = coords.size.width.toFloat()
+                if (w > 0f) {
+                    val nextTab = ((w - horizontalPaddingPx * 2f) / tabsCount).coerceAtLeast(0f)
+                    if (w != totalWidthPx) totalWidthPx = w
+                    if (nextTab != tabWidthPx) tabWidthPx = nextTab
+                }
+            }
+            .then(interactiveHighlight.gestureModifier)
+            .then(dampedDrag.modifier)
+            // Поглощаем нажатия и свайпы в фазе Main строго в пределах 66.dp, чтобы они не проваливались в контент снизу.
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
+                    down.consume()
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        event.changes.forEach { it.consume() }
+                        if (event.changes.none { it.pressed }) break
+                    }
+                }
+            },
         contentAlignment = Alignment.CenterStart,
     ) {
         // 1. Базовая стеклянная капсула панели и невыбранные вкладки.
@@ -307,25 +345,8 @@ internal fun LiquidFloatingBottomBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(barHeight)
-                .onGloballyPositioned { coords ->
-                    val w = coords.size.width.toFloat()
-                    if (w > 0f && w != totalWidthPx) {
-                        totalWidthPx = w
-                        tabWidthPx = ((w - horizontalPaddingPx * 2f) / tabsCount).coerceAtLeast(0f)
-                    } else if (w > 0f) {
-                        val nextTab = ((w - horizontalPaddingPx * 2f) / tabsCount).coerceAtLeast(0f)
-                        if (nextTab != tabWidthPx) tabWidthPx = nextTab
-                    }
-                }
                 .selectableGroup()
                 .graphicsLayer { translationX = panelOffset }
-                .shadow(
-                    elevation = if (isDark) 12.dp else 10.dp,
-                    shape = pillShape,
-                    clip = false,
-                    ambientColor = Color.Black.copy(alpha = if (isDark) 0.45f else 0.14f),
-                    spotColor = Color.Black.copy(alpha = if (isDark) 0.55f else 0.18f),
-                )
                 .then(
                     if (blurEnabled) {
                         Modifier.drawLiquidBackdrop(
@@ -346,6 +367,9 @@ internal fun LiquidFloatingBottomBar(
                                 scaleX = s
                                 scaleY = s
                             },
+                            shadowElevationPx = { baseShadowPx },
+                            ambientShadowColor = Color.Black.copy(alpha = if (isDark) 0.45f else 0.14f),
+                            spotShadowColor = Color.Black.copy(alpha = if (isDark) 0.55f else 0.18f),
                             onDrawSurface = {
                                 @Suppress("UNUSED_VARIABLE")
                                 val track = panelOffset
@@ -374,13 +398,18 @@ internal fun LiquidFloatingBottomBar(
                         )
                     } else {
                         Modifier
+                            .shadow(
+                                elevation = if (isDark) 12.dp else 10.dp,
+                                shape = pillShape,
+                                clip = false,
+                                ambientColor = Color.Black.copy(alpha = if (isDark) 0.45f else 0.14f),
+                                spotColor = Color.Black.copy(alpha = if (isDark) 0.55f else 0.18f),
+                            )
                             .background(containerColor, pillShape)
                             .mrttGlass(pillShape)
                     }
                 )
                 .then(interactiveHighlight.modifier)
-                .then(interactiveHighlight.gestureModifier)
-                .then(dampedDrag.modifier)
                 .padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -393,8 +422,9 @@ internal fun LiquidFloatingBottomBar(
             }
         }
 
-        // 2. Скрытый слой с акцентными иконками/подписями той же геометрии — сэмплируется линзой-капсулой,
-        //    чтобы внутри капли иконки плавно окрашивались, увеличивались и преломлялись без двоения.
+        // 2. Offscreen-слой с акцентными иконками/подписями той же геометрии — записывается в tabsBackdrop
+        //    без вывода на экран (drawToScreen = false, без alpha(0f)), чтобы линза-капля преломляла и
+        //    увеличивала активную иконку поверх капсулы без двоения.
         if (blurEnabled) {
             CompositionLocalProvider(
                 LocalLiquidTabScale provides { lerp(1f, 1.18f, dampedDrag.pressProgress) },
@@ -406,9 +436,8 @@ internal fun LiquidFloatingBottomBar(
                         .clearAndSetSemantics {}
                         .fillMaxWidth()
                         .height(barHeight)
-                        .alpha(0f)
                         .graphicsLayer { translationX = panelOffset }
-                        .layerLiquidBackdrop(tabsBackdrop)
+                        .layerLiquidBackdrop(tabsBackdrop, drawToScreen = false)
                         .drawLiquidBackdrop(
                             backdrop = backdrop,
                             shape = pillShape,
@@ -423,7 +452,7 @@ internal fun LiquidFloatingBottomBar(
                             },
                             onDrawSurface = {
                                 @Suppress("UNUSED_VARIABLE")
-                                val track = panelOffset
+                                val track = panelOffset + dampedDrag.pressProgress
                                 drawRect(containerColor)
                             },
                         )
@@ -443,17 +472,12 @@ internal fun LiquidFloatingBottomBar(
                 Box(
                     modifier = Modifier
                         .padding(horizontal = 4.dp)
+                        .width(tabWidthDp)
+                        .height(pillHeight)
                         .graphicsLayer {
                             val offset = dampedDrag.value * tabWidthPx
                             translationX = (if (isLtr) offset else -offset) + panelOffset
                         }
-                        .shadow(
-                            elevation = lerp(0f, if (isDark) 10f else 8f, dampedDrag.pressProgress).dp,
-                            shape = pillShape,
-                            clip = false,
-                            ambientColor = Color.Black.copy(alpha = 0.25f * dampedDrag.pressProgress),
-                            spotColor = Color.Black.copy(alpha = 0.35f * dampedDrag.pressProgress),
-                        )
                         .drawLiquidBackdrop(
                             backdrop = combinedBackdrop,
                             shape = pillShape,
@@ -473,14 +497,17 @@ internal fun LiquidFloatingBottomBar(
                                 scaleX = dampedDrag.scaleX * (1f + stretch)
                                 scaleY = dampedDrag.scaleY * (1f - stretch * 0.42f)
                             },
+                            shadowElevationPx = { pillShadowMaxPx * dampedDrag.pressProgress },
+                            ambientShadowColor = Color.Black.copy(alpha = if (isDark) 0.45f else 0.22f),
+                            spotShadowColor = Color.Black.copy(alpha = if (isDark) 0.55f else 0.30f),
                             onDrawSurface = {
                                 // Читаем смещение в фазе отрисовки, чтобы сэмпл подложки обновлялся на каждом кадре сдвига.
                                 @Suppress("UNUSED_VARIABLE")
                                 val track = dampedDrag.value + panelOffset
                                 val progress = dampedDrag.pressProgress
-                                val idleTint = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.085f)
+                                val idleTint = if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.085f)
                                 drawRect(color = idleTint, alpha = (1f - progress).coerceIn(0f, 1f))
-                                val activeTint = if (isDark) Color.White.copy(alpha = 0.055f) else Color.White.copy(alpha = 0.20f)
+                                val activeTint = if (isDark) Color.White.copy(alpha = 0.06f) else Color.White.copy(alpha = 0.22f)
                                 drawRect(color = activeTint, alpha = progress.coerceIn(0f, 1f))
                             },
                             onDrawFront = {
@@ -500,7 +527,7 @@ internal fun LiquidFloatingBottomBar(
                                 pillRim.draw(
                                     scope = this,
                                     shape = pillShape,
-                                    color = Color.White.copy(alpha = if (isDark) lerp(0.28f, 0.72f, progress) else lerp(0.65f, 0.95f, progress)),
+                                    color = Color.White.copy(alpha = if (isDark) lerp(0.32f, 0.78f, progress) else lerp(0.68f, 0.96f, progress)),
                                     angleDegrees = 45f + angleShift,
                                     falloff = 1.15f,
                                     strokeWidth = 1.15.dp,
@@ -517,9 +544,7 @@ internal fun LiquidFloatingBottomBar(
                                 color = Color.Black.copy(alpha = if (isDark) 0.26f else 0.14f),
                                 alpha = progress,
                             )
-                        }
-                        .width(tabWidthDp)
-                        .height(pillHeight),
+                        },
                 )
             } else {
                 // Фолбэк для Android 9–10 (API 28–30): та же пружинная механика и плавная смена цвета по краю пилюли.

@@ -26,7 +26,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
@@ -46,18 +45,13 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.Measurable
-import androidx.compose.ui.layout.MeasureResult
-import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
-import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.node.requireGraphicsContext
 import androidx.compose.ui.platform.InspectorInfo
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
@@ -162,21 +156,31 @@ internal fun rememberCombinedLiquidBackdrop(
 /**
  * Записывает отрисовку узла в [LayerLiquidBackdrop], чтобы соседние «стеклянные» элементы
  * могли размывать и преломлять содержимое позади себя.
+ * При [drawToScreen] = false слой только записывается в offscreen-буфер и не рисуется поверх
+ * родителя (без `alpha(0f)`, чтобы HWUI не пропускал запись дисплей-листа).
  * На API < 31 запись пропускается без лишних накладных расходов.
  */
-internal fun Modifier.layerLiquidBackdrop(backdrop: LayerLiquidBackdrop): Modifier =
-    if (isLiquidBlurSupported) this then LayerLiquidBackdropElement(backdrop) else this
+internal fun Modifier.layerLiquidBackdrop(
+    backdrop: LayerLiquidBackdrop,
+    drawToScreen: Boolean = true,
+): Modifier = if (isLiquidBlurSupported) {
+    this then LayerLiquidBackdropElement(backdrop, drawToScreen)
+} else {
+    this
+}
 
 private class LayerLiquidBackdropElement(
     val backdrop: LayerLiquidBackdrop,
+    val drawToScreen: Boolean,
 ) : ModifierNodeElement<LayerLiquidBackdropNode>() {
-    override fun create() = LayerLiquidBackdropNode(backdrop)
+    override fun create() = LayerLiquidBackdropNode(backdrop, drawToScreen)
 
     override fun update(node: LayerLiquidBackdropNode) {
         if (node.backdrop != backdrop) {
             node.backdrop.layerCoordinates = null
             node.backdrop = backdrop
         }
+        node.drawToScreen = drawToScreen
         node.invalidateDraw()
     }
 
@@ -185,13 +189,18 @@ private class LayerLiquidBackdropElement(
     }
 
     override fun equals(other: Any?): Boolean =
-        this === other || (other is LayerLiquidBackdropElement && backdrop == other.backdrop)
+        this === other || (
+            other is LayerLiquidBackdropElement &&
+                backdrop == other.backdrop &&
+                drawToScreen == other.drawToScreen
+            )
 
-    override fun hashCode(): Int = backdrop.hashCode()
+    override fun hashCode(): Int = 31 * backdrop.hashCode() + drawToScreen.hashCode()
 }
 
 private class LayerLiquidBackdropNode(
     var backdrop: LayerLiquidBackdrop,
+    var drawToScreen: Boolean,
 ) : DrawModifierNode, GlobalPositionAwareModifierNode, Modifier.Node() {
 
     override fun ContentDrawScope.draw() {
@@ -203,15 +212,19 @@ private class LayerLiquidBackdropNode(
             backdrop.graphicsLayer.record(IntSize(w, h)) {
                 this@draw.drawContent()
             }
-            drawLayer(backdrop.graphicsLayer)
-        } else {
+            if (drawToScreen) {
+                drawLayer(backdrop.graphicsLayer)
+            }
+        } else if (drawToScreen) {
             drawContent()
         }
     }
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         if (coordinates.isAttached) {
+            val changed = backdrop.layerCoordinates !== coordinates
             backdrop.layerCoordinates = coordinates
+            if (changed) invalidateDraw()
         }
     }
 
@@ -286,20 +299,29 @@ internal fun Modifier.drawLiquidBackdrop(
     shape: Shape,
     effects: LiquidEffectScope.() -> Unit,
     layerTransform: (LiquidLayerTransform.() -> Unit)? = null,
+    shadowElevationPx: (() -> Float)? = null,
+    ambientShadowColor: Color = Color.Black,
+    spotShadowColor: Color = Color.Black,
     onDrawSurface: (DrawScope.() -> Unit)? = null,
     onDrawFront: (DrawScope.() -> Unit)? = null,
 ): Modifier {
-    val transformModifier = if (layerTransform != null) {
-        Modifier.graphicsLayer {
+    val transformAndClip = Modifier.graphicsLayer {
+        this.shape = shape
+        this.clip = true
+        this.compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen
+        if (shadowElevationPx != null) {
+            this.shadowElevation = shadowElevationPx().coerceAtLeast(0f)
+            this.ambientShadowColor = ambientShadowColor
+            this.spotShadowColor = spotShadowColor
+        }
+        if (layerTransform != null) {
             val t = LiquidLayerTransform()
             t.layerTransform()
-            scaleX = t.scaleX
-            scaleY = t.scaleY
+            this.scaleX = t.scaleX
+            this.scaleY = t.scaleY
         }
-    } else {
-        Modifier
     }
-    return transformModifier then DrawLiquidBackdropElement(
+    return this then transformAndClip then DrawLiquidBackdropElement(
         backdrop = backdrop,
         shape = shape,
         effects = effects,
@@ -379,28 +401,15 @@ private class DrawLiquidBackdropNode(
     var layerTransform: (LiquidLayerTransform.() -> Unit)?,
     var onDrawSurface: (DrawScope.() -> Unit)?,
     var onDrawFront: (DrawScope.() -> Unit)?,
-) : LayoutModifierNode, DrawModifierNode, GlobalPositionAwareModifierNode, Modifier.Node() {
+) : DrawModifierNode, GlobalPositionAwareModifierNode, Modifier.Node() {
 
     private val effectScope = LiquidEffectScope()
     private val transform = LiquidLayerTransform()
     private var graphicsLayer: GraphicsLayer? = null
-    private var layoutCoordinates: LayoutCoordinates? = null
+    private var layoutCoordinates: LayoutCoordinates? by mutableStateOf(null)
     private var lastEffectKey: EffectCacheKey? = null
     private var cachedRenderEffect: RenderEffect? = null
     private val shaderCache = HashMap<String, Any>(2)
-
-    private val clipLayerBlock: GraphicsLayerScope.() -> Unit = {
-        clip = true
-        shape = this@DrawLiquidBackdropNode.shape
-        compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen
-    }
-
-    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
-        val placeable = measurable.measure(constraints)
-        return layout(placeable.width, placeable.height) {
-            placeable.placeWithLayer(IntOffset.Zero, layerBlock = clipLayerBlock)
-        }
-    }
 
     override fun ContentDrawScope.draw() {
         val w = size.width.toInt()
@@ -459,6 +468,7 @@ private class DrawLiquidBackdropNode(
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         if (coordinates.isAttached) {
             layoutCoordinates = coordinates
+            invalidateDraw()
         }
     }
 

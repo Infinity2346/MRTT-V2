@@ -100,8 +100,8 @@ internal class DampedDragAnimation(
     visibilityThreshold: Float = 0.001f,
     private val initialScale: Float = 1f,
     private val pressedScale: Float = 76f / 56f,
-    private val canStartDrag: (Offset) -> Boolean = { true },
-    private val onDragStarted: DampedDragAnimation.(position: Offset) -> Unit,
+    private val canStartDrag: (size: IntSize, position: Offset) -> Boolean = { _, _ -> true },
+    private val onDragStarted: DampedDragAnimation.(size: IntSize, position: Offset) -> Unit,
     private val onDragStopped: DampedDragAnimation.() -> Unit,
     private val onDragCancelled: DampedDragAnimation.() -> Unit = onDragStopped,
     private val onDrag: DampedDragAnimation.(size: IntSize, dragAmount: Offset) -> Unit,
@@ -137,9 +137,9 @@ internal class DampedDragAnimation(
     val modifier: Modifier = Modifier.pointerInput(this) {
         inspectLiquidDragGestures(
             onDragStart = { down ->
-                dragging = canStartDrag(down.position)
+                dragging = canStartDrag(size, down.position)
                 if (dragging) {
-                    onDragStarted(down.position)
+                    onDragStarted(size, down.position)
                     press()
                 }
             },
