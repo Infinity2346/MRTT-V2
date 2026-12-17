@@ -315,7 +315,7 @@ func (d *Dispatcher) readLoop() {
 								<-adOwnerSem
 								d.wg.Done()
 							}()
-							if filter.ownerWantsFilter(d.ctx, q) {
+							if !filter.disabled.Load() && filter.ownerWantsFilter(d.ctx, q) && !filter.disabled.Load() {
 								if replyLen, ok := writeDNSBlockReply(q, qEnd); ok && d.ctx.Err() == nil {
 									_, _ = tun.Write(q[:replyLen])
 								}
@@ -329,11 +329,7 @@ func (d *Dispatcher) readLoop() {
 						}()
 						continue
 					default:
-						// Too many concurrent UID lookups: keep blocking without stalling readLoop.
-						if replyLen, ok := writeDNSBlockReply(buf[:n], end); ok {
-							_, _ = d.tunFile.Write(buf[:replyLen])
-							continue
-						}
+						// Too many concurrent UID lookups: do not block exempt apps or stall readLoop.
 					}
 				}
 			} else if replyLen, ok := adFilter.Reply(buf[:n]); ok {

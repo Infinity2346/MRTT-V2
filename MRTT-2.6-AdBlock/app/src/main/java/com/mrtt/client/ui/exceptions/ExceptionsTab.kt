@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mrtt.client.AdBlock
 import com.mrtt.client.AppModes
 import com.mrtt.client.BypassRoutes
 import com.mrtt.client.BypassShare
@@ -127,6 +128,13 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
     val savedDomainWhitelist by settingsStore.domainBypassWhitelist.collectAsStateWithLifecycle(initialValue = "")
     val isRawTunMode = true
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle(initialValue = false)
+    val adBlockVersion by AdBlock.changes.collectAsStateWithLifecycle()
+    var adBlockEnabled by remember { mutableStateOf(false) }
+    LaunchedEffect(adBlockVersion) {
+        adBlockEnabled = withContext(Dispatchers.IO) {
+            runCatching { AdBlock(context.filesDir).isMasterEnabled() }.getOrDefault(false)
+        }
+    }
     val bypassRules = remember(savedBypass, savedDomainBlacklist, savedDomainWhitelist, routeWhitelist) {
         val addresses = BypassRoutes.parseRules(savedBypass).filter(BypassRoutes::isAddressRule)
         val domains = BypassRoutes.parseRules(if (routeWhitelist) savedDomainWhitelist else savedDomainBlacklist)
@@ -704,6 +712,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                         mode = if (isSelected || appModes.containsKey(app.packageName)) {
                                             AppModes.effective(app.packageName, selectedPackages, isWhitelist, appModes)
                                         } else null,
+                                        adBlockEnabled = adBlockEnabled,
                                         onLongPress = { modeApp = app },
                                         onClick = {
                                             scope.launch {
@@ -751,6 +760,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
             appName = app.name,
             current = AppModes.effective(app.packageName, selectedPackages, isWhitelist, appModes)
                 ?: if (isWhitelist) AppModes.DIRECT else AppModes.TUNNEL_ADBLOCK,
+            adBlockEnabled = adBlockEnabled,
             onSelect = { mode ->
                 scope.launch {
                     // Сохраняем выбранный режим и сразу отмечаем приложение галочкой,
@@ -1193,6 +1203,7 @@ fun AppRow(
     app: AppItem,
     isSelected: Boolean,
     mode: String?,
+    adBlockEnabled: Boolean = true,
     onClick: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -1241,17 +1252,26 @@ fun AppRow(
                 )
             }
 
-            if (mode != null) {
+            val badge = AppModes.displayBadge(mode, adBlockEnabled)
+            if (mode != null && badge != null) {
+                val (label, active) = badge
+                val tint = if (active) colors.primary else colors.onSurfaceVariant
+                val bg = if (active) colors.primary.copy(alpha = 0.12f) else colors.surfaceVariant.copy(alpha = 0.6f)
                 Row(
                     modifier = Modifier
                         .padding(end = 8.dp)
-                        .background(colors.primary.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                        .background(bg, RoundedCornerShape(10.dp))
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(appModeIcon(mode), contentDescription = null, tint = colors.primary, modifier = Modifier.size(14.dp))
-                    Text(AppModes.short(mode), style = MaterialTheme.typography.labelSmall, color = colors.primary)
+                    Icon(
+                        appModeIcon(AppModes.displayIconMode(mode, adBlockEnabled)),
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(label, style = MaterialTheme.typography.labelSmall, color = tint)
                 }
             }
             Checkbox(

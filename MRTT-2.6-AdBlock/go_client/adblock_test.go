@@ -155,3 +155,54 @@ func TestOwnerWantsFilterStopsOnContextCancel(t *testing.T) {
 		t.Fatal("expected fail-closed true when context is canceled")
 	}
 }
+
+func TestAdFilterSetEnabledAndRemovedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.txt")
+	if err := os.WriteFile(path, []byte("ads.example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := NewAdFilter(path, false)
+	src, dst := [4]byte{10, 77, 0, 2}, [4]byte{1, 1, 1, 1}
+	q := buildTestDNSQuery("ads.example", 10, src, dst, 51001, 0)
+
+	if _, ok := f.BlockedEnd(q); !ok {
+		t.Fatal("expected initial rule to match")
+	}
+	f.SetEnabled(false)
+	if _, ok := f.BlockedEnd(q); ok {
+		t.Fatal("expected disabled filter to stop blocking immediately")
+	}
+	f.SetEnabled(true)
+	if _, ok := f.BlockedEnd(q); !ok {
+		t.Fatal("expected re-enabled filter to block immediately")
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.checkedAt = time.Time{}
+	f.mu.Unlock()
+	if _, ok := f.BlockedEnd(q); ok {
+		t.Fatal("expected removed rules file to stop blocking")
+	}
+
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.checkedAt = time.Time{}
+	f.mu.Unlock()
+	if _, ok := f.BlockedEnd(q); ok {
+		t.Fatal("expected empty rules file to stop blocking")
+	}
+}
+
+func TestAdFilterDisabledSkipsOwnerLookup(t *testing.T) {
+	f := NewAdFilter(filepath.Join(t.TempDir(), "rules.txt"), true)
+	f.SetEnabled(false)
+	q := buildTestDNSQuery("ads.example", 11, [4]byte{10, 77, 0, 2}, [4]byte{1, 1, 1, 1}, 51002, 0)
+	if f.ownerWantsFilter(context.Background(), q) {
+		t.Fatal("expected disabled filter to return false without blocking")
+	}
+}

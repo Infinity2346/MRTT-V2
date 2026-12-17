@@ -1,5 +1,8 @@
 package com.mrtt.client
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -8,6 +11,7 @@ import java.net.URI
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Многоисточниковый фильтр рекламы и трекеров.
@@ -79,8 +83,35 @@ internal class AdBlock(private val dir: File) {
 
     // ───────────── Состояние ─────────────
 
+    /** Синхронизирует файл [active] с состоянием master и возвращает true, если фильтр реально включён. */
+    fun syncAndCheckEnabled(): Boolean = synchronized(lock) {
+        val state = readState()
+        if (!state.master) {
+            if (active.exists()) {
+                removeActiveFile()
+                notifyChanged()
+            }
+            false
+        } else {
+            active.isFile
+        }
+    }
+
+    /** Возвращает true, если главный выключатель AdBlock включён и активный список существует. */
+    fun isMasterEnabled(): Boolean = synchronized(lock) {
+        val state = readState()
+        if (!state.master && active.exists()) {
+            removeActiveFile()
+        }
+        state.master && active.isFile
+    }
+
     fun status(): Status = synchronized(lock) {
         val state = readState()
+        if (!state.master && active.exists()) {
+            removeActiveFile()
+        }
+        val activeReady = state.master && active.isFile
         val sources = allSources(state).map { source ->
             val file = sourceFile(source)
             SourceState(
@@ -92,9 +123,9 @@ internal class AdBlock(private val dir: File) {
             )
         }
         Status(
-            enabled = state.master && active.isFile,
-            rules = if (active.isFile) countLines(active) else 0,
-            updated = if (active.isFile) active.lastModified() else 0L,
+            enabled = activeReady,
+            rules = if (activeReady) countLines(active) else 0,
+            updated = if (activeReady) active.lastModified() else 0L,
             sources = sources,
             customRules = state.custom.size,
             allowRules = state.allow.size,
@@ -104,31 +135,38 @@ internal class AdBlock(private val dir: File) {
 
     /** Включить/выключить весь фильтр. */
     fun change(enabled: Boolean? = null): Status {
-        val snapshot = synchronized(lock) { readState() }
-        val turnOn = enabled ?: !active.isFile
+        val (gen, snapshot, turnOn) = synchronized(lock) {
+            val g = masterGeneration.incrementAndGet()
+            val s = readState()
+            val target = enabled ?: !(s.master && active.isFile)
+            Triple(g, s, target)
+        }
         if (turnOn) {
             // При первом включении скачиваем включённые списки, которых ещё нет.
             for (source in allSources(snapshot).filter { it.id in snapshot.enabled && !sourceFile(it).isFile }) {
+                if (masterGeneration.get() != gen) break
                 runCatching { fetch(source) }
             }
         }
         return synchronized(lock) {
+            if (masterGeneration.get() != gen) return@synchronized status()
             val state = readState()
             state.master = turnOn
+            if (!turnOn) localEnabledMaster = false
             commit(state)
             status()
         }
     }
 
-    /** Включить/выключить отдельный список. При включении скачивает его, если его ещё нет. */
+    /** Включить/выключить отдельный список без автоматического включения главного фильтра. */
     fun setSource(id: String, enabled: Boolean): Status {
         val source = requireNotNull(findSource(id)) { "Неизвестный список" }
-        if (enabled && !sourceFile(source).isFile) fetch(source)
+        val shouldFetch = enabled && synchronized(lock) { readState().master } && !sourceFile(source).isFile
+        if (shouldFetch) fetch(source)
         return synchronized(lock) {
             val state = readState()
             if (enabled) {
                 state.enabled.add(source.id)
-                state.master = true
             } else {
                 state.enabled.remove(source.id)
             }
@@ -137,7 +175,7 @@ internal class AdBlock(private val dir: File) {
         }
     }
 
-    /** Включить сразу несколько списков (каталог). Возвращает названия, которые не удалось скачать. */
+    /** Выбрать сразу несколько списков (каталог). Возвращает названия, которые не удалось скачать. */
     fun enableMany(ids: List<String>): Pair<Status, List<String>> {
         val failures = mutableListOf<String>()
         val ok = mutableListOf<String>()
@@ -149,7 +187,6 @@ internal class AdBlock(private val dir: File) {
         val result = synchronized(lock) {
             val state = readState()
             state.enabled.addAll(ok)
-            if (ok.isNotEmpty()) state.master = true
             commit(state)
             status()
         }
@@ -185,7 +222,14 @@ internal class AdBlock(private val dir: File) {
 
     /** Обновить списки, если с прошлого обновления прошло больше заданного числа часов. */
     fun autoUpdateIfStale(): Boolean {
-        val state = synchronized(lock) { readState() }
+        val state = synchronized(lock) {
+            val s = readState()
+            if (!s.master && active.exists()) {
+                removeActiveFile()
+                notifyChanged()
+            }
+            s
+        }
         if (!state.master || state.autoUpdateHours <= 0) return false
         val age = System.currentTimeMillis() - state.lastAuto
         if (age < state.autoUpdateHours * 3_600_000L) return false
@@ -196,6 +240,7 @@ internal class AdBlock(private val dir: File) {
         val state = readState()
         state.autoUpdateHours = hours.coerceIn(0, 24 * 30)
         writeState(state)
+        notifyChanged()
         status()
     }
 
@@ -213,7 +258,6 @@ internal class AdBlock(private val dir: File) {
         check(state.custom.size < MAX_CUSTOM) { "Лимит пользовательских доменов — $MAX_CUSTOM" }
         state.custom.add(domain)
         state.allow.remove(domain)
-        state.master = true
         commit(state)
         status()
     }
@@ -247,8 +291,12 @@ internal class AdBlock(private val dir: File) {
     /** Проверка домена по текущему объединённому фильтру. */
     fun verdict(raw: String): Verdict {
         val domain = ListParser.domainFromInput(raw) ?: throw IllegalStateException("Некорректный домен")
-        val rules = DnsRules.load(active)
-        val allowed = synchronized(lock) { readState() }.allow.let { allow ->
+        val (activeReady, allowSet) = synchronized(lock) {
+            val state = readState()
+            if (!state.master && active.exists()) removeActiveFile()
+            (state.master && active.isFile) to state.allow.toSet()
+        }
+        val allowed = allowSet.let { allow ->
             var current = domain
             var hit = false
             while (true) {
@@ -259,6 +307,8 @@ internal class AdBlock(private val dir: File) {
             }
             hit
         }
+        if (!activeReady) return Verdict(blocked = false, rule = null, allowed = allowed)
+        val rules = DnsRules.load(active)
         val rule = if (allowed) null else rules.explain(domain)
         return Verdict(blocked = rule != null, rule = rule, allowed = allowed)
     }
@@ -323,7 +373,6 @@ internal class AdBlock(private val dir: File) {
             check(state.customLists.size < MAX_CUSTOM_LISTS) { "Лимит своих списков — $MAX_CUSTOM_LISTS" }
             state.customLists.add(source)
             state.enabled.add(source.id)
-            state.master = true
             try {
                 commit(state)
             } catch (e: Exception) {
@@ -356,11 +405,19 @@ internal class AdBlock(private val dir: File) {
     private fun commit(state: State) {
         rebuild(state)
         writeState(state)
+        notifyChanged()
+    }
+
+    private fun removeActiveFile() {
+        if (active.exists() && !active.delete()) {
+            runCatching { active.writeText("") }
+        }
+        countCache.remove(active.absolutePath)
     }
 
     private fun rebuild(state: State) {
         if (!state.master) {
-            active.delete()
+            removeActiveFile()
             return
         }
         val rules = linkedSetOf<String>()
@@ -379,6 +436,7 @@ internal class AdBlock(private val dir: File) {
         try {
             temp.writeText(rules.joinToString("\n") + if (rules.isEmpty()) "" else "\n")
             check(temp.renameTo(active)) { "Не удалось сохранить список фильтра" }
+            countCache.remove(active.absolutePath)
         } finally {
             temp.delete()
         }
@@ -455,16 +513,25 @@ internal class AdBlock(private val dir: File) {
         } ?: mutableListOf()
         val known = (CATALOG.map { it.id } + customLists.map { it.id }).toSet()
         val defaults = CATALOG.filter { it.enabledByDefault }.map { it.id }.toSet()
+        val hasSavedEnabled = json.optJSONArray("enabled") != null
         val enabled = json.optJSONArray("enabled")?.let { arr ->
             (0 until arr.length()).mapNotNull { runCatching { arr.getString(it) }.getOrNull() }
                 .filter { it in known }.toMutableSet()
         } ?: defaults.toMutableSet()
-        // Новые источники по умолчанию должны подхватываться старым конфигом,
-        // иначе список остаётся «урезанным» после обновления приложения.
-        enabled.addAll(defaults)
+        val seenDefaults = json.optJSONArray("seenDefaults")?.let { arr ->
+            readStrings(arr).filter { it in known }.toMutableSet()
+        } ?: defaults.toMutableSet()
+        if (hasSavedEnabled) {
+            // Подключаем только по-настоящему новые источники по умолчанию, появившиеся после обновления;
+            // списки, которые пользователь уже видел и выключил вручную, обратно не включаем.
+            val addedDefaults = defaults - seenDefaults
+            enabled.addAll(addedDefaults)
+            seenDefaults.addAll(defaults)
+        }
         return State(
             master = json.optBoolean("master", false),
             enabled = enabled,
+            seenDefaults = seenDefaults,
             custom = readStrings(json.optJSONArray("custom")),
             allow = readStrings(json.optJSONArray("allow")),
             customLists = customLists,
@@ -481,6 +548,7 @@ internal class AdBlock(private val dir: File) {
         val json = JSONObject()
             .put("master", state.master)
             .put("enabled", JSONArray(state.enabled.toList()))
+            .put("seenDefaults", JSONArray(state.seenDefaults.sorted()))
             .put("custom", JSONArray(state.custom))
             .put("allow", JSONArray(state.allow))
             .put("autoUpdateHours", state.autoUpdateHours)
@@ -505,6 +573,7 @@ internal class AdBlock(private val dir: File) {
     private data class State(
         var master: Boolean,
         val enabled: MutableSet<String>,
+        val seenDefaults: MutableSet<String>,
         val custom: MutableList<String>,
         val allow: MutableList<String>,
         val customLists: MutableList<Source>,
@@ -515,6 +584,21 @@ internal class AdBlock(private val dir: File) {
     companion object {
         private val lock = Any()
         private val countCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Int>>()
+        private val masterGeneration = AtomicLong(0L)
+        private val changeSeq = AtomicLong(0L)
+        private val _changes = MutableStateFlow(0L)
+
+        /** Счётчик изменений состояния AdBlock для синхронизации всех экранов приложения. */
+        val changes: StateFlow<Long> = _changes.asStateFlow()
+
+        /** true, если главный выключатель был включён автоматически при запуске «Без VPN-туннеля». */
+        @Volatile
+        var localEnabledMaster: Boolean = false
+
+        private fun notifyChanged() {
+            _changes.value = changeSeq.incrementAndGet()
+        }
+
         private const val MIN_SOURCE_RULES = 10
         private const val MAX_SOURCE_RULES = 250_000
         private const val MAX_RULES = 400_000

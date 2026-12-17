@@ -41,6 +41,7 @@ internal fun appModeIcon(id: String): ImageVector = when (id) {
 internal fun AppModeDialog(
     appName: String,
     current: String,
+    adBlockEnabled: Boolean = true,
     onSelect: (String) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -50,6 +51,14 @@ internal fun AppModeDialog(
         title = { Text(appName, fontWeight = FontWeight.SemiBold, maxLines = 1) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!adBlockEnabled) {
+                    Text(
+                        "Общий AdBlock сейчас выключен — режимы с AdBlock начнут фильтровать после его включения во вкладке AdBlock.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
                 AppModes.options.forEach { option ->
                     val selected = option.id == current
                     Row(

@@ -34,12 +34,16 @@ class AdBlockVpnService : VpnService() {
     private var cachedUpstreamsAtMs: Long = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null || intent.action == ACTION_STOP) {
+            shutdown()
+            return START_NOT_STICKY
+        }
+        if (!AdBlock(filesDir).syncAndCheckEnabled()) {
             shutdown()
             return START_NOT_STICKY
         }
         if (tun == null) startFilter()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onRevoke() {
@@ -54,8 +58,17 @@ class AdBlockVpnService : VpnService() {
     }
 
     private fun startFilter() {
-        val excluded = runCatching { runBlocking(Dispatchers.IO) { AppRouting.localExcluded(applicationContext) } }
-            .getOrDefault(emptySet())
+        if (!AdBlock(filesDir).syncAndCheckEnabled()) {
+            shutdown()
+            return
+        }
+        val plan = runCatching { runBlocking(Dispatchers.IO) { AppRouting.localPlan(applicationContext) } }
+            .getOrNull()
+        if (plan == null) {
+            Log.w(TAG, "Не удалось построить план маршрутизации локального AdBlock")
+            shutdown()
+            return
+        }
         val builder = Builder()
             .setSession("MRTT AdBlock")
             .setMtu(MTU)
@@ -63,8 +76,21 @@ class AdBlockVpnService : VpnService() {
             .addDnsServer(DNS_IP)
             .addRoute(DNS_IP, 32)
             .setBlocking(true)
-        for (pkg in excluded + packageName) {
-            runCatching { builder.addDisallowedApplication(pkg) }
+        val allowed = plan.allowed
+        if (allowed != null) {
+            val targets = allowed.filter { it != packageName }
+            if (targets.isEmpty()) {
+                Log.w(TAG, "В белом списке нет приложений с AdBlock — локальный фильтр не запущен")
+                shutdown()
+                return
+            }
+            for (pkg in targets) {
+                runCatching { builder.addAllowedApplication(pkg) }
+            }
+        } else {
+            for (pkg in plan.disallowed + packageName) {
+                runCatching { builder.addDisallowedApplication(pkg) }
+            }
         }
         val fd = runCatching { builder.establish() }.getOrNull()
         if (fd == null) {
@@ -129,7 +155,8 @@ class AdBlockVpnService : VpnService() {
     private fun loop(fd: ParcelFileDescriptor) {
         val input = FileInputStream(fd.fileDescriptor)
         val output = FileOutputStream(fd.fileDescriptor)
-        val activeFile = AdBlock(filesDir).active
+        val adBlock = AdBlock(filesDir)
+        val activeFile = adBlock.active
         var rules = DnsRules.EMPTY
         var stamp = -1L
         val buf = ByteArray(32_767)
@@ -137,9 +164,14 @@ class AdBlockVpnService : VpnService() {
             while (!stopping) {
                 val n = input.read(buf)
                 if (n <= 0) continue
-                val modified = if (activeFile.isFile) activeFile.lastModified() xor activeFile.length() else 0L
+                val exists = activeFile.isFile
+                val modified = if (exists) activeFile.lastModified() xor activeFile.length() else 0L
                 if (modified != stamp) {
-                    rules = DnsRules.load(activeFile)
+                    if (!exists && !adBlock.syncAndCheckEnabled()) {
+                        shutdown()
+                        break
+                    }
+                    rules = if (exists) DnsRules.load(activeFile) else DnsRules.EMPTY
                     stamp = modified
                 }
                 val query = parseQuery(buf, n) ?: continue
@@ -287,8 +319,13 @@ class AdBlockVpnService : VpnService() {
         }
 
         fun stop(context: Context) {
+            val app = context.applicationContext
+            val base = Intent(app, AdBlockVpnService::class.java)
             if (running.value) {
-                context.startService(Intent(context, AdBlockVpnService::class.java).setAction(ACTION_STOP))
+                runCatching { app.startService(Intent(base).setAction(ACTION_STOP)) }
+                    .onFailure { runCatching { app.stopService(base) } }
+            } else {
+                runCatching { app.stopService(base) }
             }
         }
     }

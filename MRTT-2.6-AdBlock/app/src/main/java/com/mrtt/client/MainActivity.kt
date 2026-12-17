@@ -343,10 +343,17 @@ fun MainScreen(
     }.collectAsStateWithLifecycle<ProfileListState?>(null)
     val hideProfileAddress by settingsStore.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)
     LaunchedEffect(serversStore) { serversStore.migrateLegacyServerIfNeeded() }
-    // Автообновление списков AdBlock (если включено в настройках фильтра).
+    // Синхронизация состояния AdBlock и автообновление списков (только если фильтр включён).
     LaunchedEffect(Unit) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching { AdBlock(context.filesDir).autoUpdateIfStale() }
+            runCatching {
+                val adBlock = AdBlock(context.filesDir)
+                if (!adBlock.syncAndCheckEnabled()) {
+                    AdBlockVpnService.stop(context)
+                } else {
+                    adBlock.autoUpdateIfStale()
+                }
+            }
         }
     }
     val currentTransport = transportState

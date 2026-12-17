@@ -178,11 +178,16 @@ internal fun RuDomainsDialog(
                         error = null
                         scope.launch {
                             try {
-                                val (_, failures) = withContext(Dispatchers.IO) {
+                                val (status, failures) = withContext(Dispatchers.IO) {
                                     AdBlock(context.filesDir).enableMany(listOf(preset.key))
                                 }
                                 if (failures.isEmpty()) {
-                                    Toast.makeText(context, "«${preset.name}» подключён к AdBlock", Toast.LENGTH_SHORT).show()
+                                    val msg = if (status.enabled) {
+                                        "«${preset.name}» подключён к AdBlock"
+                                    } else {
+                                        "«${preset.name}» добавлен. Включите AdBlock во вкладке AdBlock"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     onClose()
                                 } else {
                                     error = "Не удалось скачать: ${failures.joinToString()}"

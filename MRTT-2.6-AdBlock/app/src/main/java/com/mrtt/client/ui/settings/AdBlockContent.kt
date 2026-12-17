@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.AdBlock
 import com.mrtt.client.AdBlockVpnService
+import com.mrtt.client.AppRouting
 import com.mrtt.client.TunnelManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +99,7 @@ internal fun AdBlockContent(filter: AdBlock) {
     val localRunning by AdBlockVpnService.running.collectAsStateWithLifecycle()
     val blockedCount by AdBlockVpnService.blocked.collectAsStateWithLifecycle()
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle()
+    val adBlockVersion by AdBlock.changes.collectAsStateWithLifecycle()
 
     fun perform(action: () -> AdBlock.Status) {
         busy = true
@@ -117,11 +119,30 @@ internal fun AdBlockContent(filter: AdBlock) {
         }
     }
 
-    LaunchedEffect(filter) { perform { filter.status() } }
+    LaunchedEffect(filter, adBlockVersion) {
+        if (busy) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching { Triple(filter.status(), filter.customDomains(), filter.allowDomains()) }.getOrNull()
+        } ?: return@LaunchedEffect
+        status = loaded.first
+        custom = loaded.second
+        allow = loaded.third
+    }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) AdBlockVpnService.start(context)
-        else Toast.makeText(context, "Разрешение VPN не выдано", Toast.LENGTH_SHORT).show()
+        if (result.resultCode == Activity.RESULT_OK) {
+            AdBlockVpnService.start(context)
+        } else {
+            Toast.makeText(context, "Разрешение VPN не выдано", Toast.LENGTH_SHORT).show()
+            if (AdBlock.localEnabledMaster) {
+                AdBlock.localEnabledMaster = false
+                perform {
+                    val next = filter.change(false)
+                    TunnelManager.setAdBlockEnabled(false)
+                    next
+                }
+            }
+        }
     }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -135,12 +156,34 @@ internal fun AdBlockContent(filter: AdBlock) {
     fun toggleLocal(on: Boolean) {
         if (!on) {
             AdBlockVpnService.stop(context)
+            if (AdBlock.localEnabledMaster) {
+                AdBlock.localEnabledMaster = false
+                perform {
+                    val next = filter.change(false)
+                    TunnelManager.setAdBlockEnabled(false)
+                    next
+                }
+            }
             return
         }
+        if (busy) return
+        busy = true
+        error = null
         scope.launch {
             try {
+                val missing = withContext(Dispatchers.IO) {
+                    val plan = AppRouting.localPlan(context.applicationContext)
+                    AppRouting.missingLocalAppsError(plan, context.packageName)
+                }
+                if (missing != null) {
+                    error = missing
+                    return@launch
+                }
                 if (status?.enabled != true) {
-                    status = withContext(Dispatchers.IO) { filter.change(true) }
+                    val next = withContext(Dispatchers.IO) { filter.change(true) }
+                    status = next
+                    TunnelManager.setAdBlockEnabled(next.enabled)
+                    if (next.enabled) AdBlock.localEnabledMaster = true
                 }
                 val intent = AdBlockVpnService.permissionIntent(context)
                 if (intent != null) permission.launch(intent) else AdBlockVpnService.start(context)
@@ -148,6 +191,8 @@ internal fun AdBlockContent(filter: AdBlock) {
                 throw e
             } catch (e: Exception) {
                 error = e.localizedMessage
+            } finally {
+                busy = false
             }
         }
     }
@@ -178,7 +223,15 @@ internal fun AdBlockContent(filter: AdBlock) {
                 Switch(
                     checked = status?.enabled == true,
                     enabled = !busy && status != null,
-                    onCheckedChange = { value -> perform { filter.change(value) } },
+                    onCheckedChange = { value ->
+                        perform {
+                            AdBlock.localEnabledMaster = false
+                            val next = filter.change(value)
+                            TunnelManager.setAdBlockEnabled(next.enabled)
+                            if (!next.enabled) AdBlockVpnService.stop(context)
+                            next
+                        }
+                    },
                 )
             }
             Text(status?.summary ?: "Проверка…", style = MaterialTheme.typography.bodyMedium)
@@ -190,14 +243,17 @@ internal fun AdBlockContent(filter: AdBlock) {
                     Text("Без VPN-туннеля", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
                     Text(
                         when {
-                            tunnelRunning -> "Недоступно, пока запущен VPN-туннель: он уже фильтрует DNS внутри себя"
+                            tunnelRunning && status?.enabled == true ->
+                                "Недоступно, пока запущен VPN-туннель: фильтрация DNS работает внутри него"
+                            tunnelRunning ->
+                                "Недоступно, пока запущен VPN-туннель (сейчас фильтр выключен)"
                             localRunning -> "Работает: заблокировано запросов — $blockedCount. Остальной трафик идёт напрямую"
                             else -> "Локальный DNS-фильтр. Трафик идёт напрямую, блокируются только рекламные домены"
                         },
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     )
                 }
-                Switch(checked = localRunning, enabled = !tunnelRunning, onCheckedChange = { toggleLocal(it) })
+                Switch(checked = localRunning, enabled = !tunnelRunning && !busy, onCheckedChange = { toggleLocal(it) })
             }
             Text(
                 "Режим каждого приложения задаётся в «Маршрут» → «Приложения» долгим нажатием. " +
@@ -232,15 +288,19 @@ internal fun AdBlockContent(filter: AdBlock) {
                 testInput = testInput, onTestInput = { testInput = it; verdict = null },
                 verdict = verdict,
                 onTest = {
-                    verdict = try {
-                        val v = filter.verdict(testInput)
-                        when {
-                            v.allowed -> "Разрешён: домен в исключениях"
-                            v.blocked -> "Заблокирован правилом ${v.rule}"
-                            else -> "Не заблокирован"
+                    verdict = if (status?.enabled != true) {
+                        "Фильтр выключен — домен не блокируется"
+                    } else {
+                        try {
+                            val v = filter.verdict(testInput)
+                            when {
+                                v.allowed -> "Разрешён: домен в исключениях"
+                                v.blocked -> "Заблокирован правилом ${v.rule}"
+                                else -> "Не заблокирован"
+                            }
+                        } catch (e: Exception) {
+                            e.localizedMessage ?: "Некорректный домен"
                         }
-                    } catch (e: Exception) {
-                        e.localizedMessage ?: "Некорректный домен"
                     }
                 },
             )
@@ -302,10 +362,18 @@ private fun ListsTab(
             }
         }
         HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.4f))
+        val masterEnabled = status?.enabled == true
+        if (status != null && !masterEnabled) {
+            Text(
+                "Фильтр выключен — выбранные списки заработают только после включения переключателя выше.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
         if (sources.isEmpty()) Text("Загрузка…", style = MaterialTheme.typography.bodySmall)
         else if (shown.isEmpty()) Text("Ничего не найдено", style = MaterialTheme.typography.bodySmall)
         shown.forEach { state ->
-            SourceRow(state, busy, onToggle = { onToggle(state.source.id, it) },
+            SourceRow(state, masterEnabled, busy, onToggle = { onToggle(state.source.id, it) },
                 onRefresh = { onRefresh(state.source.id) }, onRemove = { onRemove(state.source.id) })
             HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.2f))
         }
@@ -476,23 +544,25 @@ private fun SettingsPane(
 @Composable
 private fun SourceRow(
     state: AdBlock.SourceState,
+    masterEnabled: Boolean,
     busy: Boolean,
     onToggle: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val active = state.enabled && masterEnabled
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
         Box(
             Modifier.size(36.dp).background(
-                if (state.enabled) colors.primary.copy(alpha = 0.16f) else colors.surfaceVariant.copy(alpha = 0.5f),
+                if (active) colors.primary.copy(alpha = 0.16f) else colors.surfaceVariant.copy(alpha = 0.5f),
                 RoundedCornerShape(12.dp),
             ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 kindIcon(state.source.kind), contentDescription = null,
-                tint = if (state.enabled) colors.primary else colors.onSurfaceVariant,
+                tint = if (active) colors.primary else colors.onSurfaceVariant,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -504,6 +574,7 @@ private fun SourceRow(
                     if (state.downloaded) append(" · ${state.rules} правил")
                     else append(" · не загружен")
                     if (!state.downloaded && state.source.sizeHint.isNotEmpty()) append(" (${state.source.sizeHint})")
+                    if (state.enabled && !masterEnabled) append(" · выбран (неактивен)")
                 },
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
             )

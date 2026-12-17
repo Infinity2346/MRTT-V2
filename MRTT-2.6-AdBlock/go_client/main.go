@@ -158,6 +158,10 @@ func main() {
 				lowPowerMode.Store(true)
 			case line == "SCREEN_ON":
 				lowPowerMode.Store(false)
+			case line == "ADBLOCK_ON":
+				adblockSetEnabled(true)
+			case line == "ADBLOCK_OFF":
+				adblockSetEnabled(false)
 			case line == "STOP":
 				cancel()
 				return

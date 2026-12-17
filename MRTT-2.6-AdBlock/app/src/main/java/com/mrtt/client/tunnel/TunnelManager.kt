@@ -759,13 +759,20 @@ object TunnelManager {
                         return@launch
                     }
                 }
+                val adBlock = AdBlock(context.filesDir)
+                val adBlockOn = adBlock.syncAndCheckEnabled()
+                adBlockEnabled = adBlockOn
+                if (!adBlockOn) AdBlockVpnService.stop(appContext)
                 dnsExemptPackages = appPlan?.dnsExempt ?: emptySet()
                 when (appPlan?.dnsPolicy ?: DnsPolicyKind.ALL) {
                     DnsPolicyKind.NONE -> Unit
-                    DnsPolicyKind.ALL ->
-                        env["MRTT_ADBLOCK"] = AdBlock(context.filesDir).active.absolutePath
+                    DnsPolicyKind.ALL -> {
+                        env["MRTT_ADBLOCK"] = adBlock.active.absolutePath
+                        env["MRTT_ADBLOCK_ENABLED"] = if (adBlockOn) "1" else "0"
+                    }
                     DnsPolicyKind.PER_APP -> {
-                        env["MRTT_ADBLOCK"] = AdBlock(context.filesDir).active.absolutePath
+                        env["MRTT_ADBLOCK"] = adBlock.active.absolutePath
+                        env["MRTT_ADBLOCK_ENABLED"] = if (adBlockOn) "1" else "0"
                         env["MRTT_ADBLOCK_UID"] = "1"
                     }
                 }
@@ -803,6 +810,7 @@ object TunnelManager {
                     return@launch
                 }
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
+                writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
 
             } catch (e: kotlinx.coroutines.CancellationException) {
                 if (!isSwitching) {
@@ -2159,28 +2167,44 @@ object TunnelManager {
     @Volatile
     private var dnsExemptPackages: Set<String> = emptySet()
 
+    /** Актуальное состояние главного выключателя AdBlock для текущей Go-сессии. */
+    @Volatile
+    private var adBlockEnabled: Boolean = false
+
+    /** Немедленно включает или выключает DNS-фильтр AdBlock в работающем Go-процессе. */
+    fun setAdBlockEnabled(enabled: Boolean) {
+        adBlockEnabled = enabled
+        writeGoCommand(if (enabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
+    }
+
     /**
-     * Rust спрашивает, нужно ли фильтровать DNS-запрос: «DNS_OWNER|id|src|sport|dst|dport».
+     * Go-движок спрашивает, нужно ли фильтровать DNS-запрос: «DNS_OWNER|id|src|sport|dst|dport».
      * Владельца UDP-потока определяет Android по UID, затем сопоставляем его с режимом приложения.
-     * Любая неопределённость — фильтруем (поведение глобального AdBlock).
+     * Если общий AdBlock выключен или приложение в исключениях / владельца не удалось определить —
+     * не блокируем запрос.
      */
     private fun answerDnsOwner(line: String, proc: Process) {
         val fields = line.split('|')
         val id = fields.getOrNull(1)?.toLongOrNull() ?: return
-        val wants = runCatching {
-            val exempt = dnsExemptPackages
-            if (exempt.isEmpty() || android.os.Build.VERSION.SDK_INT < 29) return@runCatching true
-            val ctx = lastContext?.get() ?: return@runCatching true
-            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-            val uid = cm.getConnectionOwnerUid(
-                android.system.OsConstants.IPPROTO_UDP,
-                InetSocketAddress(java.net.InetAddress.getByName(fields[2]), fields[3].toInt()),
-                InetSocketAddress(java.net.InetAddress.getByName(fields[4]), fields[5].toInt()),
-            )
-            if (uid < 0) return@runCatching true
-            val packages = ctx.packageManager.getPackagesForUid(uid)
-            packages == null || packages.none { it in exempt }
-        }.getOrDefault(true)
+        val wants = if (!adBlockEnabled) {
+            false
+        } else {
+            runCatching {
+                val exempt = dnsExemptPackages
+                if (exempt.isEmpty()) return@runCatching true
+                if (android.os.Build.VERSION.SDK_INT < 29) return@runCatching false
+                val ctx = lastContext?.get() ?: return@runCatching false
+                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+                val uid = cm.getConnectionOwnerUid(
+                    android.system.OsConstants.IPPROTO_UDP,
+                    InetSocketAddress(java.net.InetAddress.getByName(fields[2]), fields[3].toInt()),
+                    InetSocketAddress(java.net.InetAddress.getByName(fields[4]), fields[5].toInt()),
+                )
+                if (uid < 0) return@runCatching false
+                val packages = ctx.packageManager.getPackagesForUid(uid)
+                packages != null && packages.none { it in exempt }
+            }.getOrDefault(false)
+        }
         writeGoCommand("DNS_OWNER_ANSWER|$id|${if (wants) 1 else 0}", proc)
     }
 

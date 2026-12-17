@@ -76,8 +76,9 @@ const adRefreshInterval = 500 * time.Millisecond
 
 // AdFilter reloads rules whenever the active list file is atomically replaced.
 type AdFilter struct {
-	path   string
-	perApp bool
+	path     string
+	perApp   bool
+	disabled atomic.Bool
 
 	mu        sync.RWMutex
 	modTime   time.Time
@@ -88,12 +89,17 @@ type AdFilter struct {
 }
 
 // adFilter is enabled by MRTT_ADBLOCK (path to the merged rule file).
+// MRTT_ADBLOCK_ENABLED=0 starts with filtering disabled until ADBLOCK_ON is received.
 // MRTT_ADBLOCK_UID turns on per-app decisions via DNS_OWNER commands.
 var adFilter *AdFilter
 
 func init() {
 	if path := os.Getenv("MRTT_ADBLOCK"); path != "" {
-		adFilter = &AdFilter{path: path, perApp: os.Getenv("MRTT_ADBLOCK_UID") != ""}
+		f := &AdFilter{path: path, perApp: os.Getenv("MRTT_ADBLOCK_UID") != ""}
+		if os.Getenv("MRTT_ADBLOCK_ENABLED") == "0" {
+			f.disabled.Store(true)
+		}
+		adFilter = f
 	}
 }
 
@@ -101,12 +107,34 @@ func NewAdFilter(path string, perApp bool) *AdFilter {
 	return &AdFilter{path: path, perApp: perApp}
 }
 
+// SetEnabled immediately enables or disables DNS filtering without waiting for adRefreshInterval.
+func (f *AdFilter) SetEnabled(enabled bool) {
+	f.disabled.Store(!enabled)
+	f.mu.Lock()
+	f.checkedAt = time.Time{}
+	if !enabled {
+		f.hasStamp = false
+		f.rules = newAdRules()
+	}
+	f.mu.Unlock()
+}
+
+func adblockSetEnabled(enabled bool) {
+	if adFilter != nil {
+		adFilter.SetEnabled(enabled)
+	}
+}
+
 func (f *AdFilter) refresh() bool {
+	if f.disabled.Load() {
+		return false
+	}
 	now := time.Now()
 	f.mu.RLock()
 	if f.hasStamp && now.Sub(f.checkedAt) < adRefreshInterval {
+		hasRules := len(f.rules.exact) > 0 || len(f.rules.suffix) > 0
 		f.mu.RUnlock()
-		return true
+		return hasRules
 	}
 	f.mu.RUnlock()
 
@@ -114,6 +142,7 @@ func (f *AdFilter) refresh() bool {
 	if err != nil {
 		f.mu.Lock()
 		f.hasStamp = false
+		f.rules = newAdRules()
 		f.mu.Unlock()
 		return false
 	}
@@ -122,13 +151,27 @@ func (f *AdFilter) refresh() bool {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.disabled.Load() {
+		f.hasStamp = false
+		f.rules = newAdRules()
+		return false
+	}
+	if size == 0 {
+		f.rules = newAdRules()
+		f.modTime = mod
+		f.fileSize = 0
+		f.checkedAt = now
+		f.hasStamp = true
+		return false
+	}
 	if f.hasStamp && f.modTime.Equal(mod) && f.fileSize == size {
 		f.checkedAt = now
-		return true
+		return len(f.rules.exact) > 0 || len(f.rules.suffix) > 0
 	}
 	data, err := os.ReadFile(f.path)
 	if err != nil {
 		f.hasStamp = false
+		f.rules = newAdRules()
 		return false
 	}
 	f.rules = parseAdRules(string(data))
@@ -136,7 +179,7 @@ func (f *AdFilter) refresh() bool {
 	f.fileSize = size
 	f.checkedAt = now
 	f.hasStamp = true
-	return true
+	return len(f.rules.exact) > 0 || len(f.rules.suffix) > 0
 }
 
 // IsDNS recognizes the IPv4/UDP query packets emitted by apps into the TUN.
@@ -280,6 +323,9 @@ func adblockAnswerOwner(line string) {
 }
 
 func (f *AdFilter) ownerWantsFilter(ctx context.Context, p []byte) bool {
+	if f.disabled.Load() {
+		return false
+	}
 	id := atomic.AddUint64(&ownerNextID, 1)
 	ch := make(chan bool, 1)
 	ownerMu.Lock()
@@ -294,7 +340,7 @@ func (f *AdFilter) ownerWantsFilter(ctx context.Context, p []byte) bool {
 	defer timer.Stop()
 	select {
 	case wants := <-ch:
-		return wants
+		return wants && !f.disabled.Load()
 	case <-ctx.Done():
 		ownerMu.Lock()
 		delete(ownerPending, id)
@@ -304,6 +350,6 @@ func (f *AdFilter) ownerWantsFilter(ctx context.Context, p []byte) bool {
 		ownerMu.Lock()
 		delete(ownerPending, id)
 		ownerMu.Unlock()
-		return true
+		return false
 	}
 }

@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.AdBlock
 import com.mrtt.client.AdBlockVpnService
+import com.mrtt.client.TunnelManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -44,9 +45,10 @@ internal fun ConnectionAdBlockCard(modifier: Modifier = Modifier) {
     var status by remember { mutableStateOf<AdBlock.Status?>(null) }
     var busy by remember { mutableStateOf(false) }
     val localRunning by AdBlockVpnService.running.collectAsStateWithLifecycle()
+    val adBlockVersion by AdBlock.changes.collectAsStateWithLifecycle()
     val shape = RoundedCornerShape(20.dp)
 
-    LaunchedEffect(filter, localRunning) {
+    LaunchedEffect(filter, localRunning, adBlockVersion) {
         status = withContext(Dispatchers.IO) { runCatching { filter.status() }.getOrNull() }
     }
 
@@ -75,7 +77,13 @@ internal fun ConnectionAdBlockCard(modifier: Modifier = Modifier) {
                 onCheckedChange = { value ->
                     busy = true
                     scope.launch {
-                        status = withContext(Dispatchers.IO) { runCatching { filter.change(value) }.getOrNull() ?: filter.status() }
+                        val next = withContext(Dispatchers.IO) {
+                            AdBlock.localEnabledMaster = false
+                            runCatching { filter.change(value) }.getOrNull() ?: filter.status()
+                        }
+                        status = next
+                        TunnelManager.setAdBlockEnabled(next.enabled)
+                        if (!next.enabled) AdBlockVpnService.stop(context)
                         busy = false
                     }
                 },

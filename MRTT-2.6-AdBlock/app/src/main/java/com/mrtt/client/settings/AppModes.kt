@@ -123,6 +123,19 @@ internal object AppModes {
             whitelist -> TUNNEL_ADBLOCK
             else -> DIRECT
         }
+
+    /** Подпись и признак активности бейджа с учётом того, включён ли общий AdBlock. */
+    fun displayBadge(mode: String?, adBlockEnabled: Boolean): Pair<String, Boolean>? = when {
+        mode == null -> null
+        adBlockEnabled -> short(mode) to true
+        mode == TUNNEL_ADBLOCK -> short(TUNNEL) to true
+        mode == ADBLOCK -> "AD · выкл." to false
+        else -> short(mode) to true
+    }
+
+    /** Режим, иконку которого показывать на бейдже приложения. */
+    fun displayIconMode(mode: String, adBlockEnabled: Boolean): String =
+        if (!adBlockEnabled && mode == TUNNEL_ADBLOCK) TUNNEL else mode
 }
 
 /** Как фильтровать DNS внутри туннеля. */
@@ -139,8 +152,18 @@ internal data class AppRoutingPlan(
     val dnsExempt: Set<String>,
 )
 
+/** Итог разбора режимов приложений для локального DNS-фильтра (без VPN-туннеля). */
+internal data class LocalAdBlockPlan(
+    /** Приложения, чьи DNS фильтруются (режим «белый список»); null — не используется. */
+    val allowed: Set<String>?,
+    /** Приложения, исключаемые из фильтра (режим «чёрный список»). */
+    val disallowed: Set<String>,
+)
+
 internal object AppRouting {
     const val NO_APPS_SELECTED_MESSAGE = "Нужно выбрать хотя бы одно приложение, чтобы запустить VPN"
+    const val NO_ADBLOCK_APPS_SELECTED_MESSAGE =
+        "В белом списке не выбрано ни одного приложения с AdBlock. Выберите приложение в «Маршрут» → «Приложения»."
 
     /** Возвращает текст ошибки, если в текущем режиме не выбрано ни одного приложения для VPN. */
     suspend fun missingTunnelAppsError(context: Context): String? {
@@ -151,6 +174,11 @@ internal object AppRouting {
     internal fun missingTunnelAppsError(plan: AppRoutingPlan, selfPackage: String): String? {
         val allowed = plan.allowed ?: return null
         return if (allowed.any { it != selfPackage }) null else NO_APPS_SELECTED_MESSAGE
+    }
+
+    internal fun missingLocalAppsError(plan: LocalAdBlockPlan, selfPackage: String): String? {
+        val allowed = plan.allowed ?: return null
+        return if (allowed.any { it != selfPackage }) null else NO_ADBLOCK_APPS_SELECTED_MESSAGE
     }
 
     /** Строит план для основного VPN-туннеля. */
@@ -197,17 +225,34 @@ internal object AppRouting {
         )
     }
 
-    /** Пакеты, исключаемые из локального DNS-фильтра (режимы «Только VPN» и «Напрямую»). */
-    suspend fun localExcluded(context: Context): Set<String> {
+    /** Строит план для локального DNS-фильтра (без VPN-туннеля). */
+    suspend fun localPlan(context: Context): LocalAdBlockPlan {
         val store = SettingsStore(context)
+        store.migrateLegacyWhitelistMode()
         val selected = store.excludedApps.first().split(',').map(String::trim).filter(String::isNotEmpty).toSet()
         val whitelist = store.isWhitelist.first()
         val modes = AppModes.parse(store.appModes.first())
-        val pm = context.packageManager
-        return (selected + modes.keys).filter { isInstalled(pm, it) }.filter { pkg ->
-            val mode = if (whitelist) modes[pkg] else AppModes.effective(pkg, selected, false, modes)
+        return buildLocalPlan(selected, whitelist, modes) { isInstalled(context.packageManager, it) }
+    }
+
+    internal fun buildLocalPlan(
+        selected: Set<String>,
+        whitelist: Boolean,
+        modes: Map<String, String>,
+        installed: (String) -> Boolean,
+    ): LocalAdBlockPlan {
+        val known = (selected + modes.keys).filter(installed).toSet()
+        if (whitelist) {
+            val allowed = known.filter { pkg ->
+                AppModes.effective(pkg, selected, true, modes)?.let(AppModes::usesAdBlock) == true
+            }.toSet()
+            return LocalAdBlockPlan(allowed = allowed, disallowed = emptySet())
+        }
+        val disallowed = known.filter { pkg ->
+            val mode = AppModes.effective(pkg, selected, false, modes)
             mode == AppModes.DIRECT || mode == AppModes.TUNNEL
         }.toSet()
+        return LocalAdBlockPlan(allowed = null, disallowed = disallowed)
     }
 
     private fun isInstalled(pm: PackageManager, pkg: String): Boolean = try {
