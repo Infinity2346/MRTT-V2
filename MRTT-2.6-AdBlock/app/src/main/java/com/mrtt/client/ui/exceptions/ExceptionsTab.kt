@@ -201,6 +201,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
     var shareBusy by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showRuDialog by remember { mutableStateOf(false) }
+    var showGeoDialog by remember { mutableStateOf(false) }
 
     var showExportDialog by remember { mutableStateOf(false) }
     var exportScope by remember { mutableStateOf(BypassShare.Scope.All) }
@@ -539,7 +540,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 18.dp, end = 8.dp, top = 14.dp, bottom = 8.dp),
+                                .padding(start = 18.dp, end = 8.dp, top = 14.dp, bottom = 2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
@@ -551,6 +552,28 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                 color = colors.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
                             )
+                            if (bypassRules.isNotEmpty()) {
+                                TextButton(
+                                    onClick = { showClearConfirm = true },
+                                    enabled = !bypassBusy,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        "Очистить",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.error
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             TextButton(
                                 onClick = { showRuDialog = true },
                                 enabled = !bypassBusy && bypassRules.size < BypassRoutes.MAX_RULES,
@@ -564,18 +587,18 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                 Spacer(Modifier.width(4.dp))
                                 Text("RU домены", style = MaterialTheme.typography.labelLarge)
                             }
-                            if (bypassRules.isNotEmpty()) {
-                                TextButton(
-                                    onClick = { showClearConfirm = true },
-                                    enabled = !bypassBusy,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        "Очистить",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = colors.error
-                                    )
-                                }
+                            TextButton(
+                                onClick = { showGeoDialog = true },
+                                enabled = !bypassBusy,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.Language,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Геобазы", style = MaterialTheme.typography.labelLarge)
                             }
                         }
 
@@ -924,6 +947,64 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                     } catch (e: Exception) {
                         bypassHint = "Ошибка: ${e.message}"
                     } finally { bypassBusy = false }
+                }
+            },
+        )
+    }
+
+    if (showGeoDialog) {
+        val existingSet = remember(bypassRules) {
+            bypassRules.mapTo(hashSetOf()) { it.lowercase(Locale.US) }
+        }
+        GeoDatabaseDialog(
+            onClose = { showGeoDialog = false },
+            existingRules = existingSet,
+            onUseRule = { rawRule ->
+                val rule = rawRule.trim()
+                if (rule.isEmpty() || bypassBusy) return@GeoDatabaseDialog
+                val isAddress = BypassRoutes.isAddressRule(rule)
+                val targetWhitelist = if (isAddress) false else routeWhitelist
+                val currentRaw = when {
+                    isAddress -> savedBypass
+                    targetWhitelist -> savedDomainWhitelist
+                    else -> savedDomainBlacklist
+                }
+                val wasRunning = tunnelRunning
+                scope.launch {
+                    bypassBusy = true
+                    try {
+                        val (mergedText, added) = withContext(Dispatchers.Default) {
+                            val existing = BypassRoutes.parseRules(currentRaw)
+                            if (existing.any { it.equals(rule, ignoreCase = true) }) {
+                                currentRaw to false
+                            } else {
+                                val merged = BypassRoutes.limitRules(existing + rule)
+                                merged.joinToString("\n") to (merged.size > existing.size)
+                            }
+                        }
+                        if (added) {
+                            when {
+                                isAddress -> settingsStore.saveBypassRoutes(mergedText)
+                                targetWhitelist -> settingsStore.saveDomainBypassWhitelist(mergedText)
+                                else -> settingsStore.saveDomainBypassBlacklist(mergedText)
+                            }
+                            val note = if (wasRunning) {
+                                "Добавлено: $rule (переподключитесь для применения)"
+                            } else {
+                                "Добавлено: $rule"
+                            }
+                            bypassHint = note
+                            Toast.makeText(context, note, Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "$rule уже в списке", Toast.LENGTH_SHORT).show()
+                        }
+                    } catch (e: Exception) {
+                        val err = "Ошибка: ${e.message}"
+                        bypassHint = err
+                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                    } finally {
+                        bypassBusy = false
+                    }
                 }
             },
         )

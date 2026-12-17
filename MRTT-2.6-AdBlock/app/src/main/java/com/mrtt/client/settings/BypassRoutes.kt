@@ -44,6 +44,17 @@ object BypassRoutes {
     /** Макс. число исключённых префиксов при нативном excludeRoute (Android 13+). */
     internal const val MAX_EXCLUDE_ROUTES = 1_024
 
+    /**
+     * Расширенный безопасный лимит excludeRoute (Android 13+) при активном geoip:*.
+     * 4 096 RouteInfo ≈ 280 КБ (значительно ниже 1 МБ Binder), покрывает >90% IPv4 РФ;
+     * при отказе на конкретной прошивке RawTunVpnService автоматически снижает порог.
+     */
+    internal const val MAX_GEOIP_EXCLUDE_ROUTES = 4_096
+
+    /** Верхний предел чтения записей из одной категории геобазы (без выброса исключения). */
+    private const val MAX_GEOIP_READ_ENTRIES = 65_536
+    private const val MAX_GEOSITE_READ_ENTRIES = 32_768
+
     /** Макс. число CIDR в AllowedIPs при вычитании на Android 9–12 (безопасно для Binder/netd). */
     internal const val MAX_COMPLEMENT_ROUTES = 1_024
 
@@ -114,6 +125,54 @@ object BypassRoutes {
         mustCidr("216.58.192.0/19"),
     )
 
+    /**
+     * Зарубежные CDN и платформы, чьи мелкие anycast/WARP-подсети (например 255 штук
+     * Cloudflare 104.28.x.x, 6 Akamai 2.16–22.x, 3 Fastly 146.75.169.x) попадают в
+     * MetaCubeX geoip:ru и не должны выкидываться из VPN при российском ЧС.
+     */
+    private val FOREIGN_CDN_OR_BLOCKED_CIDRS: List<Ipv4Cidr> = listOf(
+        // Cloudflare
+        mustCidr("1.1.1.0/24"),
+        mustCidr("1.0.0.0/24"),
+        mustCidr("103.21.244.0/22"),
+        mustCidr("103.22.200.0/22"),
+        mustCidr("103.31.4.0/22"),
+        mustCidr("104.16.0.0/12"),
+        mustCidr("108.162.192.0/18"),
+        mustCidr("131.0.72.0/22"),
+        mustCidr("141.101.64.0/18"),
+        mustCidr("162.158.0.0/15"),
+        mustCidr("172.64.0.0/13"),
+        mustCidr("173.245.48.0/20"),
+        mustCidr("188.114.96.0/22"),
+        mustCidr("190.93.240.0/20"),
+        mustCidr("197.234.240.0/22"),
+        mustCidr("198.41.128.0/17"),
+        // Akamai
+        mustCidr("2.16.0.0/13"),
+        mustCidr("23.0.0.0/12"),
+        mustCidr("23.32.0.0/11"),
+        mustCidr("23.64.0.0/14"),
+        mustCidr("23.192.0.0/11"),
+        mustCidr("104.64.0.0/10"),
+        mustCidr("184.24.0.0/13"),
+        mustCidr("184.50.0.0/15"),
+        mustCidr("184.84.0.0/14"),
+        // Fastly
+        mustCidr("146.75.0.0/16"),
+        mustCidr("151.101.0.0/16"),
+        mustCidr("199.232.0.0/16"),
+        // Discord voice/gateway (основная часть уже в Cloudflare 162.158.0.0/15)
+        mustCidr("66.22.192.0/18"),
+        // Meta (Instagram / Facebook / WhatsApp)
+        mustCidr("31.13.24.0/21"),
+        mustCidr("31.13.64.0/18"),
+        mustCidr("69.171.224.0/19"),
+        mustCidr("157.240.0.0/16"),
+        mustCidr("179.60.192.0/22"),
+        mustCidr("185.60.216.0/22"),
+    )
+
     private fun mustCidr(raw: String): Ipv4Cidr = requireNotNull(parseCidr(raw))
 
     private data class CacheEntry(
@@ -170,6 +229,7 @@ object BypassRoutes {
         val cidrs: List<Ipv4Cidr>?,
         val isDomain: Boolean,
         val geoError: String? = null,
+        val isGeoIp: Boolean = false,
     )
 
     private fun safeLogD(msg: String) {
@@ -231,6 +291,94 @@ object BypassRoutes {
         cidrs: Collection<Ipv4Cidr>,
         extraProtected: Collection<Ipv4Cidr> = emptyList(),
     ): List<Ipv4Cidr> = cidrs.filterNot { isProtectedDomainBypassCidr(it, extraProtected) }
+
+    internal fun isRussianGeoTag(tag: String): Boolean {
+        val normalized = tag.trim().lowercase(Locale.US)
+        return normalized == "ru" || normalized == "russia" || normalized.endsWith("-ru")
+    }
+
+    /**
+     * Подготавливает IPv4-подсети из категории GeoIP:
+     * - отбрасывает `0.0.0.0/0`, loopback и защищённые адреса (DNS туннеля);
+     * - для российских категорий в режиме ЧС дополнительно убирает зарубежные CDN,
+     *   Telegram, Google/YouTube, Meta, Discord и bogon/RFC1918;
+     * - схлопывает перекрывающиеся/смежные блоки и сортирует от крупнейших префиксов
+     *   к меньшим, чтобы каждый слот `excludeRoute` покрывал максимум адресов.
+     */
+    internal fun prepareGeoIpCidrs(
+        tag: String,
+        entries: Collection<String>,
+        filterForeign: Boolean,
+        extraProtected: Collection<Ipv4Cidr> = emptyList(),
+    ): List<Ipv4Cidr> {
+        val scrubRussian = filterForeign && isRussianGeoTag(tag)
+        val parsed = ArrayList<Ipv4Cidr>(entries.size)
+        for (raw in entries) {
+            val cidr = parseCidr(raw)?.networkCidr() ?: continue
+            if (cidr.prefixLen == 0 || LOOPBACK_CIDR.overlaps(cidr)) continue
+            if (extraProtected.any { it.overlaps(cidr) }) continue
+            if (scrubRussian) {
+                if (isBogonOrPrivate(cidr)) continue
+                if (PROTECTED_DOMAIN_BYPASS_CIDRS.any { it.overlaps(cidr) }) continue
+                if (FOREIGN_CDN_OR_BLOCKED_CIDRS.any { it.overlaps(cidr) }) continue
+            }
+            parsed.add(cidr)
+        }
+        return mergeCidrs(parsed).sortedWith(compareBy<Ipv4Cidr> { it.prefixLen }.thenBy { it.network })
+    }
+
+    /**
+     * Подготавливает домены для DNS-резолва из категории GeoSite.
+     * Для российских категорий (например `geosite:category-ru` из MetaCubeX):
+     * - пропускает все записи через строгий фильтр [RuDomainLists.isStrictlyRussianDomain]
+     *   (отсеивает зарубежные домены, общие CDN, рекламу и голые TLD);
+     * - при наличии голого RU-TLD (`+.ru`, `+.рф` и т.д.) или тега `category-ru`
+     *   раскрывает базовые [RuDomainLists.CORE_RU_DOMAINS], так как сырой `category-ru`
+     *   схлопывает конкретные `.ru`-сайты в `+.ru`, который нельзя разрешить по DNS.
+     */
+    internal fun prepareGeoSiteHosts(
+        tag: String,
+        entries: Collection<String>,
+        excludeTelegram: Boolean = true,
+        limit: Int = MAX_DNS_RULES_PER_BUILD,
+    ): List<String> {
+        if (limit <= 0) return emptyList()
+        val out = LinkedHashSet<String>()
+        fun addHost(raw: String): Boolean {
+            if (out.size >= limit) return false
+            val hosts = domainLookupHosts(raw) ?: return true
+            for (host in hosts) {
+                if (out.size >= limit) return false
+                if (isYouTubeRule(host)) continue
+                if (excludeTelegram && isTelegramRule(host)) continue
+                out.add(host)
+            }
+            return true
+        }
+        if (isRussianGeoTag(tag)) {
+            val hasBareRussianTld = tag.equals("category-ru", ignoreCase = true) || entries.any { entry ->
+                val stripped = entry.trim().removePrefix("*.").removePrefix("+.").removePrefix(".")
+                    .trimEnd('.').lowercase(Locale.US)
+                '.' !in stripped && stripped in RuDomainLists.RUSSIAN_TLDS
+            }
+            if (hasBareRussianTld) {
+                for (core in RuDomainLists.CORE_RU_DOMAINS) {
+                    if (!addHost(core)) return out.toList()
+                }
+            }
+            for (entry in entries) {
+                val cleaned = entry.trim().removePrefix("*.").removePrefix("+.").removePrefix(".")
+                    .trimEnd('.').lowercase(Locale.US)
+                if (!RuDomainLists.isStrictlyRussianDomain(cleaned)) continue
+                if (!addHost(cleaned)) return out.toList()
+            }
+            return out.toList()
+        }
+        for (entry in entries) {
+            if (!addHost(entry)) return out.toList()
+        }
+        return out.toList()
+    }
 
     fun parseRules(raw: String): List<String> {
         return raw.lineSequence()
@@ -402,9 +550,17 @@ object BypassRoutes {
             MAX_EXCLUDE_ROUTES
         }
 
-        data class PendingDomain(val index: Int, val rule: String, val hosts: List<String>)
+        data class PendingDomain(
+            val index: Int,
+            val rule: String,
+            val hosts: List<String>,
+            val geoSiteBucket: MutableSet<Ipv4Cidr>? = null,
+        )
 
         val uncachedDomains = ArrayList<PendingDomain>()
+        val geoSiteBuckets = LinkedHashMap<Int, MutableSet<Ipv4Cidr>>()
+        var geoDatabases: GeoDatabases? = null
+        fun geoDb(): GeoDatabases = geoDatabases ?: GeoDatabases(app).also { geoDatabases = it }
         val now = System.currentTimeMillis()
 
         // 1. Мгновенно обрабатываем статические IP/CIDR/wildcard, geoip и свежий DNS-кэш.
@@ -412,10 +568,17 @@ object BypassRoutes {
             val kind = GeoDatabases.kindOf(rule)
             if (kind == GeoKind.IP) {
                 try {
-                    val entries = GeoDatabases(app).entries(rule, MAX_EXCLUDE_ROUTES)
-                    val cidrs = entries.mapNotNull(::parseCidr)
-                    results[index] = RuleResult(rule, cidrs.ifEmpty { null }, isDomain = false)
-                    collectedCidrs.addAndGet(cidrs.size)
+                    val entries = geoDb().entries(rule, MAX_GEOIP_READ_ENTRIES, truncate = true)
+                    if (entries.size >= MAX_GEOIP_READ_ENTRIES) truncated = true
+                    val cidrs = prepareGeoIpCidrs(
+                        tag = GeoDatabases.tagOf(rule),
+                        entries = entries,
+                        filterForeign = !addressWhitelist,
+                        extraProtected = protectedCidrs,
+                    )
+                    // Не засчитываем geoip в collectedCidrs, чтобы большой список вроде geoip:ru
+                    // (13k+ подсетей) не блокировал DNS-резолв явных доменов и geosite:*.
+                    results[index] = RuleResult(rule, cidrs.ifEmpty { null }, isDomain = false, isGeoIp = true)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -425,10 +588,39 @@ object BypassRoutes {
             }
             if (kind == GeoKind.SITE) {
                 try {
-                    val entries = GeoDatabases(app).entries(rule, 64)
-                    val hosts = entries.flatMap { domainLookupHosts(it).orEmpty() }.distinct()
+                    val entries = geoDb().entries(rule, MAX_GEOSITE_READ_ENTRIES, truncate = true)
+                    val targetsBlacklist = when {
+                        explicitDomainWhitelist != null -> rule.lowercase(Locale.US) !in explicitDomainWhitelist
+                        else -> !domainWhitelist
+                    }
+                    val expanded = prepareGeoSiteHosts(
+                        tag = GeoDatabases.tagOf(rule),
+                        entries = entries,
+                        excludeTelegram = targetsBlacklist,
+                        limit = MAX_DNS_RULES_PER_BUILD + 1,
+                    )
+                    val hosts = if (expanded.size > MAX_DNS_RULES_PER_BUILD) {
+                        truncated = true
+                        expanded.subList(0, MAX_DNS_RULES_PER_BUILD)
+                    } else {
+                        expanded
+                    }
                     if (hosts.isNotEmpty()) {
-                        uncachedDomains.add(PendingDomain(index, rule, hosts))
+                        val bucket = ConcurrentHashMap.newKeySet<Ipv4Cidr>()
+                        geoSiteBuckets[index] = bucket
+                        for (host in hosts) {
+                            val single = listOf(host)
+                            val cached = lookupFreshCache(goDnsArg, single, now)
+                            if (cached != null) {
+                                if (cached.isNotEmpty()) {
+                                    bucket.addAll(cached)
+                                    collectedCidrs.addAndGet(cached.size)
+                                }
+                            } else {
+                                uncachedDomains.add(PendingDomain(index, rule, single, geoSiteBucket = bucket))
+                            }
+                        }
+                        results[index] = RuleResult(rule, emptyList(), isDomain = true)
                     } else {
                         results[index] = RuleResult(rule, null, isDomain = true)
                     }
@@ -474,7 +666,11 @@ object BypassRoutes {
 
         // 2. Резолвим только некэшированные домены — с однократной проверкой DNS,
         //    ограниченным параллелизмом, ранней остановкой по бюджету и жёстким дедлайном.
+        //    Явные домены пользователя идут раньше развёрнутых из geosite:*.
         if (uncachedDomains.isNotEmpty() && collectedCidrs.get() < cidrBudget) {
+            if (geoSiteBuckets.isNotEmpty()) {
+                uncachedDomains.sortBy { if (it.geoSiteBucket == null) 0 else 1 }
+            }
             val toResolve = if (uncachedDomains.size > MAX_DNS_RULES_PER_BUILD) {
                 truncated = true
                 uncachedDomains.subList(0, MAX_DNS_RULES_PER_BUILD)
@@ -515,7 +711,12 @@ object BypassRoutes {
                                     operatorDns = operatorDns,
                                     newCacheWrites = newCacheWrites,
                                 )
-                                if (resolved.isNotEmpty()) {
+                                if (item.geoSiteBucket != null) {
+                                    if (resolved.isNotEmpty()) {
+                                        collectedCidrs.addAndGet(resolved.size)
+                                        item.geoSiteBucket.addAll(resolved)
+                                    }
+                                } else if (resolved.isNotEmpty()) {
                                     collectedCidrs.addAndGet(resolved.size)
                                     results[item.index] = RuleResult(item.rule, resolved.toList(), isDomain = true)
                                 } else {
@@ -541,11 +742,18 @@ object BypassRoutes {
             saveDiskCache(cacheDir)
         }
 
-        // 3. Собираем отверстия/принудительные сети в исходном порядке приоритета.
+        for ((index, bucket) in geoSiteBuckets) {
+            results[index] = RuleResult(rules[index], bucket.toList().ifEmpty { null }, isDomain = true)
+        }
+
+        // 3. Собираем отверстия/принудительные сети в порядке приоритета:
+        //    явные IP -> разрешённые домены/geosite -> крупные подсети geoip.
         val domainHoles = linkedSetOf<Ipv4Cidr>()
-        val addressHoles = linkedSetOf<Ipv4Cidr>()
+        val explicitAddressHoles = linkedSetOf<Ipv4Cidr>()
+        val geoIpHoles = linkedSetOf<Ipv4Cidr>()
         val domainForced = linkedSetOf<Ipv4Cidr>()
-        val addressForced = linkedSetOf<Ipv4Cidr>()
+        val explicitAddressForced = linkedSetOf<Ipv4Cidr>()
+        val geoIpForced = linkedSetOf<Ipv4Cidr>()
         val unresolved = mutableListOf<String>()
         val resolvedPreview = mutableListOf<String>()
         val geoErrors = mutableListOf<String>()
@@ -562,10 +770,15 @@ object BypassRoutes {
             }
             if (r.cidrs.isEmpty()) continue
 
+            if (r.isGeoIp) {
+                if (addressWhitelist) geoIpForced.addAll(r.cidrs) else geoIpHoles.addAll(r.cidrs)
+                continue
+            }
+
             val isAddress = isAddressRule(r.rule)
             val target = when {
-                isAddress && addressWhitelist -> addressForced
-                isAddress -> addressHoles
+                isAddress && addressWhitelist -> explicitAddressForced
+                isAddress -> explicitAddressHoles
                 explicitDomainWhitelist != null && r.rule.lowercase(Locale.US) in explicitDomainWhitelist -> domainForced
                 explicitDomainWhitelist != null -> domainHoles
                 domainWhitelist -> domainForced
@@ -584,10 +797,19 @@ object BypassRoutes {
             }
         }
 
-        // Явные IP-правила пользователя идут первыми, затем доменные.
-        val holes = (addressHoles.toList() + domainHoles.toList()).distinct()
-        val forced = (addressForced.toList() + domainForced.toList()).distinct()
-        val maxRoutes = if (forced.isEmpty() && preferExcludeRoutes) MAX_EXCLUDE_ROUTES else MAX_COMPLEMENT_ROUTES
+        val sortedGeoHoles = if (geoIpHoles.isEmpty()) emptyList() else
+            mergeCidrs(geoIpHoles.toList()).sortedWith(compareBy<Ipv4Cidr> { it.prefixLen }.thenBy { it.network })
+        val sortedGeoForced = if (geoIpForced.isEmpty()) emptyList() else
+            mergeCidrs(geoIpForced.toList()).sortedWith(compareBy<Ipv4Cidr> { it.prefixLen }.thenBy { it.network })
+
+        // Явные IP-правила -> домены/geosite (чтобы Госуслуги/Сбер/Ozon/WB не вытеснялись) -> geoip.
+        val holes = (explicitAddressHoles.toList() + domainHoles.toList() + sortedGeoHoles).distinct()
+        val forced = (explicitAddressForced.toList() + domainForced.toList() + sortedGeoForced).distinct()
+        val maxRoutes = when {
+            forced.isEmpty() && preferExcludeRoutes && sortedGeoHoles.isNotEmpty() -> MAX_GEOIP_EXCLUDE_ROUTES
+            forced.isEmpty() && preferExcludeRoutes -> MAX_EXCLUDE_ROUTES
+            else -> MAX_COMPLEMENT_ROUTES
+        }
         val plan = computeRoutePlan(holes, forced, preferExcludeRoutes, maxRoutes)
         truncated = truncated || plan.truncated
 
@@ -658,14 +880,24 @@ object BypassRoutes {
             }
             if (preferExcludeRoutes) {
                 val kept = ArrayList<Ipv4Cidr>(minOf(cleanHoles.size, safeMax))
+                val keptSet = HashSet<Long>(minOf(cleanHoles.size, safeMax) * 2 + 16)
+                fun cidrKey(network: Long, prefix: Int): Long = (network shl 6) or prefix.toLong()
+                fun isCovered(cidr: Ipv4Cidr): Boolean {
+                    for (p in 1..cidr.prefixLen) {
+                        val mask = (-1L shl (32 - p)) and 0xFFFF_FFFFL
+                        if (cidrKey(cidr.network and mask, p) in keptSet) return true
+                    }
+                    return false
+                }
                 var dropped = false
                 for (hole in cleanHoles) {
-                    if (kept.any { it.contains(hole) }) continue
+                    if (isCovered(hole)) continue
                     if (kept.size >= safeMax) {
                         dropped = true
                         break
                     }
                     kept.add(hole)
+                    keptSet.add(cidrKey(hole.network, hole.prefixLen))
                 }
                 val merged = mergeCidrs(kept)
                 return RoutePlan(
@@ -735,11 +967,25 @@ object BypassRoutes {
                 return (0 until items.length()).map(items::getString)
             }
             val databases = GeoDatabases(context)
+            val domainsOnly = routing.optString("domains_mode") == "tunnel"
+            val ipsOnly = routing.optString("ips_mode") == "tunnel"
             val domains = values("domains").flatMap { rule ->
-                if (GeoDatabases.kindOf(rule) == GeoKind.SITE) databases.entries(rule, 64) else listOf(rule)
+                if (GeoDatabases.kindOf(rule) == GeoKind.SITE) {
+                    val raw = databases.entries(rule, MAX_GEOSITE_READ_ENTRIES, truncate = true)
+                    prepareGeoSiteHosts(GeoDatabases.tagOf(rule), raw, excludeTelegram = !domainsOnly, limit = 64)
+                } else {
+                    listOf(rule)
+                }
             }
             val ips = values("ips").flatMap { rule ->
-                if (GeoDatabases.kindOf(rule) == GeoKind.IP) databases.entries(rule, MAX_EXCLUDE_ROUTES) else listOf(rule)
+                if (GeoDatabases.kindOf(rule) == GeoKind.IP) {
+                    val raw = databases.entries(rule, MAX_GEOIP_READ_ENTRIES, truncate = true)
+                    prepareGeoIpCidrs(GeoDatabases.tagOf(rule), raw, filterForeign = !ipsOnly)
+                        .take(MAX_COMPLEMENT_ROUTES)
+                        .map { it.toString() }
+                } else {
+                    listOf(rule)
+                }
             }
             if (domains.isEmpty() && ips.isEmpty()) return@withContext null
             val dns = SettingsStore(context).resolveGoDnsArg()
@@ -761,8 +1007,6 @@ object BypassRoutes {
             }
             val include = mutableListOf<Ipv4Cidr>()
             val exclude = mutableListOf<Ipv4Cidr>()
-            val domainsOnly = routing.optString("domains_mode") == "tunnel"
-            val ipsOnly = routing.optString("ips_mode") == "tunnel"
             (if (domainsOnly) include else exclude).addAll(domainCidrs)
             (if (ipsOnly) include else exclude).addAll(ipCidrs)
             val allowed = if (domainsOnly || ipsOnly) {
@@ -1074,37 +1318,27 @@ object BypassRoutes {
 
     private fun mergeCidrs(list: List<Ipv4Cidr>): List<Ipv4Cidr> {
         if (list.isEmpty()) return emptyList()
-        val sorted = list.map { it.networkCidr() }.distinct().sortedWith(
-            compareBy<Ipv4Cidr> { it.prefixLen }.thenBy { it.network }
-        )
-        val kept = mutableListOf<Ipv4Cidr>()
-        for (c in sorted) {
-            if (kept.any { it.contains(c) }) continue
-            kept.removeAll { c.contains(it) }
-            kept.add(c)
-        }
-        var changed = true
-        var cur = kept.sortedWith(compareBy({ it.network }, { it.prefixLen })).toMutableList()
-        while (changed) {
-            changed = false
-            val next = mutableListOf<Ipv4Cidr>()
-            var i = 0
-            while (i < cur.size) {
-                if (i + 1 < cur.size) {
-                    val merged = cur[i].tryMerge(cur[i + 1])
-                    if (merged != null) {
-                        next.add(merged)
-                        i += 2
-                        changed = true
-                        continue
-                    }
-                }
-                next.add(cur[i])
-                i++
+        val ranges = list.map { c ->
+            val n = c.networkCidr()
+            val hostBits = 32 - n.prefixLen
+            val size = if (hostBits >= 32) 0x1_0000_0000L else (1L shl hostBits)
+            n.network to (n.network + size - 1)
+        }.sortedBy { it.first }
+        val out = ArrayList<Ipv4Cidr>(ranges.size)
+        var curStart = ranges[0].first
+        var curEnd = ranges[0].second
+        for (i in 1 until ranges.size) {
+            val (start, end) = ranges[i]
+            if (start <= curEnd + 1) {
+                if (end > curEnd) curEnd = end
+            } else {
+                out.addAll(rangeToCidrs(curStart, curEnd))
+                curStart = start
+                curEnd = end
             }
-            cur = next
         }
-        return cur.sortedWith(compareBy({ it.network }, { it.prefixLen }))
+        out.addAll(rangeToCidrs(curStart, curEnd))
+        return out
     }
 }
 

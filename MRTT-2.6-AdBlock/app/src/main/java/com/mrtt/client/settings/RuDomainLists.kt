@@ -1,5 +1,6 @@
 package com.mrtt.client
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -7,7 +8,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -35,7 +35,7 @@ internal object RuDomainLists {
     private const val MAX_DOMAINS_PER_PRESET = 1_500
 
     /** Исключительно российские национальные и кириллические TLD (punycode). */
-    private val RUSSIAN_TLDS = setOf(
+    internal val RUSSIAN_TLDS = setOf(
         "ru",
         "su",
         "xn--p1ai",     // .рф
@@ -130,7 +130,7 @@ internal object RuDomainLists {
         "target", "telemeter", "telemetry", "track", "tracker", "tracking",
     )
 
-    private val CORE_RU_DOMAINS: List<String> = listOf(
+    internal val CORE_RU_DOMAINS: List<String> = listOf(
         // Государство и ключевые сервисы
         "gosuslugi.ru", "esia.gosuslugi.ru", "gu-st.ru", "mos.ru", "nalog.gov.ru",
         "gov.ru", "sfr.gov.ru", "fssp.gov.ru", "emias.mos.ru", "emias.info",
@@ -562,10 +562,11 @@ internal object RuDomainLists {
             "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/$key.list",
             "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/$key.list",
         )
+        val connect = TunnelHttpConnection.route(limit = 4 * 1024 * 1024)
         var lastError: Exception? = null
         for (url in urls) {
             currentCoroutineContext().ensureActive()
-            val connection = URI.create(url).toURL().openConnection() as HttpURLConnection
+            val connection = connect(URI.create(url).toURL())
             try {
                 connection.connectTimeout = 8_000
                 connection.readTimeout = 15_000
@@ -585,7 +586,9 @@ internal object RuDomainLists {
                     }
                 }
                 return domains
-            } catch (e: java.io.IOException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 lastError = e
             } finally {
                 connection.disconnect()

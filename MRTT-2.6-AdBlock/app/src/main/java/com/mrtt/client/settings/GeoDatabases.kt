@@ -27,6 +27,10 @@ internal data class GeoSource(
     val kind: GeoKind,
     val url: String,
     val builtIn: Boolean = false,
+    val singleTag: String? = null,
+    val mirrorUrls: List<String> = emptyList(),
+    val description: String = "",
+    val autoInstall: Boolean = true,
 )
 
 internal class GeoDatabases(context: Context) {
@@ -38,24 +42,48 @@ internal class GeoDatabases(context: Context) {
         val items = JSONArray(preferences.getString("custom", "[]"))
         return defaults + List(items.length()) { index ->
             val item = items.getJSONObject(index)
-            GeoSource(item.getString("id"), item.getString("name"), GeoKind.valueOf(item.getString("kind")), item.getString("url"))
+            val singleTag = item.optString("singleTag").ifEmpty { null }
+            GeoSource(
+                id = item.getString("id"),
+                name = item.getString("name"),
+                kind = GeoKind.valueOf(item.getString("kind")),
+                url = item.getString("url"),
+                singleTag = singleTag,
+            )
         }
     }
 
-    private fun file(source: GeoSource) = File(root, "${source.id}.dat")
+    private fun file(source: GeoSource) = File(
+        root,
+        if (source.singleTag != null) "${source.id}.list" else "${source.id}.dat",
+    )
 
     fun installed(source: GeoSource) = file(source).isFile
+
+    fun fileSize(source: GeoSource): Long = file(source).takeIf(File::isFile)?.length() ?: 0L
 
     fun lastChecked(source: GeoSource): Long = preferences.getLong("checked:${source.id}", 0L)
 
     suspend fun add(name: String, kind: GeoKind, url: String, progress: (Float?) -> Unit): GeoSource = withContext(Dispatchers.IO) {
         val address = URL(url.trim())
-        require(address.protocol == "https" && address.userInfo == null &&
-            address.host.lowercase() in setOf("github.com", "raw.githubusercontent.com")) {
-            "Укажите прямую HTTPS-ссылку на .dat в GitHub"
+        val host = address.host.lowercase()
+        require(address.protocol == "https" && address.userInfo == null && isAllowedEntryHost(host)) {
+            "Укажите прямую HTTPS-ссылку на .dat или .list (GitHub / jsDelivr)"
         }
         check(name.isNotBlank())
-        val source = GeoSource(UUID.randomUUID().toString(), name.trim(), kind, address.toExternalForm())
+        val pathLower = address.path.lowercase()
+        val singleTag = if (pathLower.endsWith(".list") || pathLower.endsWith(".txt")) {
+            GeoList.deriveTag(address.path)
+        } else {
+            null
+        }
+        val source = GeoSource(
+            id = UUID.randomUUID().toString(),
+            name = name.trim(),
+            kind = kind,
+            url = address.toExternalForm(),
+            singleTag = singleTag,
+        )
         mutations.withLock {
             download(source, progress)
             writeCustom(sources().filterNot { it.builtIn } + source)
@@ -81,15 +109,22 @@ internal class GeoDatabases(context: Context) {
 
     private fun writeCustom(entries: List<GeoSource>) {
         val arr = JSONArray()
-        for (entry in entries) arr.put(JSONObject().put("id", entry.id).put("name", entry.name)
-            .put("kind", entry.kind.name).put("url", entry.url))
+        for (entry in entries) {
+            val obj = JSONObject()
+                .put("id", entry.id)
+                .put("name", entry.name)
+                .put("kind", entry.kind.name)
+                .put("url", entry.url)
+            entry.singleTag?.let { obj.put("singleTag", it) }
+            arr.put(obj)
+        }
         check(preferences.edit().putString("custom", arr.toString()).commit())
     }
 
     suspend fun installMissingDefaults(progress: (Float?) -> Unit = {}) = withContext(Dispatchers.IO) {
         val failures = mutableListOf<String>()
         for (source in defaults) {
-            if (installed(source)) continue
+            if (!source.autoInstall || installed(source)) continue
             try {
                 mutations.withLock { if (!installed(source)) download(source, progress) }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -99,9 +134,26 @@ internal class GeoDatabases(context: Context) {
     }
 
     private suspend fun download(source: GeoSource, progress: (Float?) -> Unit) {
+        val candidates = (listOf(source.url) + source.mirrorUrls).distinct()
+        var lastError: Exception? = null
+        for (candidateUrl in candidates) {
+            currentCoroutineContext().ensureActive()
+            try {
+                downloadFromUrl(source, candidateUrl, progress)
+                return
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: java.io.IOException("Не удалось загрузить ${source.name}")
+    }
+
+    private suspend fun downloadFromUrl(source: GeoSource, startUrl: String, progress: (Float?) -> Unit) {
         progress(null)
         root.mkdirs()
-        var target = URL(source.url)
+        var target = URL(startUrl)
         val connect = TunnelHttpConnection.route(MAX_BYTES)
         val installedFile = file(source)
         val atomic = AtomicFile(installedFile)
@@ -110,12 +162,13 @@ internal class GeoDatabases(context: Context) {
             preferences.edit().putString(versionKey, version)
                 .putLong("checked:${source.id}", System.currentTimeMillis()).apply()
         }
-        val temp = File.createTempFile("geo-download-", ".dat", root)
+        val temp = File.createTempFile("geo-download-", ".tmp", root)
         try {
             repeat(6) { hop ->
-                require(target.protocol == "https" && target.userInfo == null &&
-                    (target.host == "github.com" || target.host == "raw.githubusercontent.com" ||
-                        target.host.endsWith(".githubusercontent.com"))) { "Недопустимый адрес геобазы" }
+                val host = target.host.lowercase()
+                require(target.protocol == "https" && target.userInfo == null && isAllowedDownloadHost(host)) {
+                    "Недопустимый адрес геобазы"
+                }
                 val connection = connect(target).apply {
                     instanceFollowRedirects = false
                     connectTimeout = 12_000
@@ -165,7 +218,15 @@ internal class GeoDatabases(context: Context) {
                             recordCheck(validator)
                             return
                         }
-                        check(temp.mapGeo { GeoDat.tags(it) }.isNotEmpty()) { "Файл не содержит геокатегорий" }
+                        val valid = if (source.singleTag != null) {
+                            GeoList.entries(temp, source.kind, source.singleTag, 1, truncate = true).isNotEmpty()
+                        } else {
+                            temp.mapGeo { GeoDat.tags(it) }.isNotEmpty()
+                        }
+                        check(valid) {
+                            if (source.singleTag != null) "Список не содержит поддерживаемых записей"
+                            else "Файл не содержит геокатегорий"
+                        }
                         currentCoroutineContext().ensureActive()
                         val output = atomic.startWrite()
                         try {
@@ -175,6 +236,7 @@ internal class GeoDatabases(context: Context) {
                             atomic.failWrite(output)
                             throw e
                         }
+                        tagCache.remove(installedFile.absolutePath)
                         recordCheck(validator)
                         return
                     }
@@ -198,6 +260,8 @@ internal class GeoDatabases(context: Context) {
 
     fun tags(source: GeoSource): Set<String> {
         val file = file(source)
+        if (!file.isFile) return emptySet()
+        source.singleTag?.let { return setOf(it) }
         val stamp = file.lastModified()
         val key = file.absolutePath
         tagCache[key]?.takeIf { it.first == stamp }?.let { return it.second }
@@ -205,14 +269,23 @@ internal class GeoDatabases(context: Context) {
             .also { tagCache[key] = stamp to it }
     }
 
-    fun entries(selector: String, limit: Int): List<String> {
+    fun entries(selector: String, limit: Int, truncate: Boolean = false): List<String> {
         val parts = selector.lowercase().split(':')
         require(parts.size in 2..3)
         val kind = GeoKind.entries.first { it.prefix == parts.first() }
+        val tag = parts.last()
         val candidates = sources().filter { it.kind == kind && (parts.size == 2 || it.id == parts[1]) && installed(it) }
         check(candidates.isNotEmpty()) { "Сначала загрузите базу ${kind.label}" }
         for (source in candidates) {
-            val result = file(source).mapGeo { GeoDat.entries(it, kind, parts.last(), limit) }
+            val result = if (source.singleTag != null) {
+                if (source.singleTag.equals(tag, ignoreCase = true)) {
+                    GeoList.entries(file(source), kind, tag, limit, truncate)
+                } else {
+                    null
+                }
+            } else {
+                file(source).mapGeo { GeoDat.entries(it, kind, tag, limit, truncate) }
+            }
             if (result != null) return result
         }
         error("Нет категории $selector в установленных геобазах")
@@ -220,9 +293,68 @@ internal class GeoDatabases(context: Context) {
 
     companion object {
         const val MAX_BYTES = 128 * 1024 * 1024
+        private val ALLOWED_ENTRY_HOSTS = setOf(
+            "github.com",
+            "raw.githubusercontent.com",
+            "cdn.jsdelivr.net",
+            "testingcf.jsdelivr.net",
+            "fastly.jsdelivr.net",
+            "gcore.jsdelivr.net",
+        )
         private val mutations = Mutex()
         private val tagCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Set<String>>>()
-        private val defaults = GeoKind.entries.flatMap { kind ->
+        private val defaults = listOf(
+            GeoSource(
+                id = "metacubex-geoip-ru",
+                name = "MetaCubeX · geoip-ru",
+                kind = GeoKind.IP,
+                url = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/ru.list",
+                builtIn = true,
+                singleTag = "ru",
+                mirrorUrls = listOf(
+                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/ru.list",
+                ),
+                description = "MetaCubeX/meta-rules-dat · ~450 КБ · geoip:ru",
+                autoInstall = true,
+            ),
+            GeoSource(
+                id = "metacubex-geosite-category-ru",
+                name = "MetaCubeX · geosite-category-ru",
+                kind = GeoKind.SITE,
+                url = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ru.list",
+                builtIn = true,
+                singleTag = "category-ru",
+                mirrorUrls = listOf(
+                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ru.list",
+                ),
+                description = "MetaCubeX/meta-rules-dat · ~20 КБ · geosite:category-ru",
+                autoInstall = true,
+            ),
+            GeoSource(
+                id = "metacubex-geoip",
+                name = "MetaCubeX",
+                kind = GeoKind.IP,
+                url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
+                builtIn = true,
+                mirrorUrls = listOf(
+                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
+                ),
+                description = "MetaCubeX/meta-rules-dat · полная база (~17 МБ)",
+                autoInstall = false,
+            ),
+            GeoSource(
+                id = "metacubex-geosite",
+                name = "MetaCubeX",
+                kind = GeoKind.SITE,
+                url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
+                builtIn = true,
+                mirrorUrls = listOf(
+                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+                ),
+                description = "MetaCubeX/meta-rules-dat · полная база (~4,4 МБ)",
+                autoInstall = false,
+            ),
+        ) + GeoKind.entries.flatMap { kind ->
             listOf(
                 GeoSource("runetfreedom-${kind.prefix}", "Runetfreedom", kind,
                     "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/${kind.prefix}.dat", true),
@@ -231,7 +363,14 @@ internal class GeoDatabases(context: Context) {
             )
         }
 
+        private fun isAllowedEntryHost(host: String): Boolean = host in ALLOWED_ENTRY_HOSTS
+
+        private fun isAllowedDownloadHost(host: String): Boolean =
+            host in ALLOWED_ENTRY_HOSTS || host.endsWith(".githubusercontent.com")
+
         fun kindOf(rule: String): GeoKind? = GeoKind.entries.firstOrNull { rule.startsWith("${it.prefix}:", ignoreCase = true) }
+
+        fun tagOf(selector: String): String = selector.trim().lowercase().substringAfterLast(':')
     }
 }
 
@@ -289,11 +428,13 @@ internal object GeoDat {
         }
     }
 
+    private val TAG_REGEX = Regex("[a-z0-9_.@!-]+")
+
     private fun children(data: ByteBuffer, field: Field) = fields(data, field.start, field.start + field.length)
     private fun tag(data: ByteBuffer, entry: Field): String? =
         children(data, entry).firstOrNull { it.number == 1 && it.length in 1..128 }
             ?.let { text(data, it).lowercase() }
-            ?.takeIf { it.matches(Regex("[a-z0-9_.-]+")) }
+            ?.takeIf { TAG_REGEX.matches(it) }
 
     private fun text(data: ByteBuffer, field: Field): String {
         val bytes = ByteArray(field.length)
@@ -304,13 +445,15 @@ internal object GeoDat {
     }
 
     fun tags(data: ByteArray) = tags(ByteBuffer.wrap(data))
-    fun entries(data: ByteArray, kind: GeoKind, tag: String, limit: Int) = entries(ByteBuffer.wrap(data), kind, tag, limit)
+    fun entries(data: ByteArray, kind: GeoKind, tag: String, limit: Int, truncate: Boolean = false) =
+        entries(ByteBuffer.wrap(data), kind, tag, limit, truncate)
 
     fun tags(data: ByteBuffer): Set<String> = fields(data).filter { it.number == 1 && it.length > 0 }
         .mapNotNull { tag(data, it) }.toSet()
 
-    fun entries(data: ByteBuffer, kind: GeoKind, tag: String, limit: Int): List<String>? {
+    fun entries(data: ByteBuffer, kind: GeoKind, tag: String, limit: Int, truncate: Boolean = false): List<String>? {
         val category = fields(data).firstOrNull { it.number == 1 && it.length > 0 && tag(data, it) == tag } ?: return null
+        if (truncate && limit <= 0) return emptyList()
         val results = linkedSetOf<String>()
         for (item in children(data, category)) {
             if (kind == GeoKind.IP && item.number == 3 && item.length == -1 && item.value == 1L) {
@@ -334,9 +477,107 @@ internal object GeoDat {
                 }
             }
             results += result
-            check(results.size <= limit) { "Категория $tag содержит больше $limit записей" }
+            if (truncate) {
+                if (results.size >= limit) break
+            } else {
+                check(results.size <= limit) { "Категория $tag содержит больше $limit записей" }
+            }
         }
         check(results.isNotEmpty()) { "В категории $tag нет поддерживаемых записей" }
         return results.toList()
+    }
+}
+
+/** Парсер текстовых списков MetaCubeX/mihomo (`.list`, ветка `meta`). */
+internal object GeoList {
+    private val INVALID_TAG_CHARS = Regex("[^a-z0-9_.@!-]")
+
+    fun deriveTag(path: String): String {
+        val fileName = path.substringAfterLast('/').substringBefore('?').substringBefore('#')
+        val stem = fileName.removeSuffix(".list").removeSuffix(".LIST")
+            .removeSuffix(".txt").removeSuffix(".TXT")
+            .lowercase()
+            .replace(INVALID_TAG_CHARS, "-")
+            .trim('-')
+        return stem.take(128).ifEmpty { "custom" }
+    }
+
+    fun entries(file: File, kind: GeoKind, tag: String, limit: Int, truncate: Boolean = false): List<String> {
+        check(file.length() in 1..GeoDatabases.MAX_BYTES.toLong()) { "Недопустимый размер геобазы" }
+        return file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+            entries(lines, kind, tag, limit, truncate)
+        }
+    }
+
+    fun entries(lines: Sequence<String>, kind: GeoKind, tag: String, limit: Int, truncate: Boolean = false): List<String> {
+        if (truncate && limit <= 0) return emptyList()
+        val results = linkedSetOf<String>()
+        for (raw in lines) {
+            val line = raw.substringBefore('#').substringBefore("//").trim()
+            if (line.isEmpty()) continue
+            val parsed = when (kind) {
+                GeoKind.IP -> parseIpv4Line(line)
+                GeoKind.SITE -> parseSiteLine(line)
+            } ?: continue
+            results += parsed
+            if (truncate) {
+                if (results.size >= limit) break
+            } else {
+                check(results.size <= limit) { "Категория $tag содержит больше $limit записей" }
+            }
+        }
+        check(results.isNotEmpty()) { "В категории $tag нет поддерживаемых записей" }
+        return results.toList()
+    }
+
+    private fun parseIpv4Line(line: String): String? {
+        val token = when {
+            line.startsWith("IP-CIDR,", ignoreCase = true) ->
+                line.substringAfter(',').substringBefore(',').trim()
+            line.startsWith("IP-CIDR6,", ignoreCase = true) -> return null
+            ',' in line -> return null
+            else -> line
+        }
+        if (token.isEmpty() || ':' in token) return null
+        val slash = token.indexOf('/')
+        val ipPart = if (slash >= 0) token.substring(0, slash) else token
+        val prefix = if (slash >= 0) token.substring(slash + 1).toIntOrNull() ?: return null else 32
+        if (prefix !in 0..32) return null
+        val parts = ipPart.split('.')
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (i in 0..3) {
+            val value = parts[i].toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            octets[i] = value
+        }
+        return "${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}/$prefix"
+    }
+
+    private fun parseSiteLine(line: String): String? {
+        val (wildcard, rawHost) = when {
+            line.startsWith("DOMAIN-SUFFIX,", ignoreCase = true) ->
+                true to line.substringAfter(',').substringBefore(',').trim()
+            line.startsWith("DOMAIN,", ignoreCase = true) ->
+                false to line.substringAfter(',').substringBefore(',').trim()
+            line.startsWith("domain:", ignoreCase = true) ->
+                true to line.substringAfter(':').trim()
+            line.startsWith("full:", ignoreCase = true) ->
+                false to line.substringAfter(':').trim()
+            ',' in line -> return null
+            line.startsWith("regexp:", ignoreCase = true) ||
+                line.startsWith("keyword:", ignoreCase = true) ||
+                line.startsWith("include:", ignoreCase = true) -> return null
+            line.startsWith("+.") -> true to line.substring(2)
+            line.startsWith("*.") -> true to line.substring(2)
+            line.startsWith(".") -> true to line.substring(1)
+            else -> false to line
+        }
+        val host = rawHost.trim().trimEnd('.').lowercase()
+        if (host.length !in 1..253 || ' ' in host || '\t' in host || '/' in host || ':' in host || '*' in host) {
+            return null
+        }
+        if (".." in host || host.startsWith('.') || host.endsWith('.')) return null
+        return if (wildcard) "*.$host" else host
     }
 }

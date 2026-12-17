@@ -30,21 +30,36 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun GeoDatabaseDialog(onClose: () -> Unit) {
+internal fun GeoDatabaseDialog(
+    onClose: () -> Unit,
+    existingRules: Set<String> = emptySet(),
+    onUseRule: ((String) -> Unit)? = null,
+) {
     val context = LocalContext.current
     val databases = remember(context) { GeoDatabases(context) }
     val scope = rememberCoroutineScope()
     var sources by remember { mutableStateOf(databases.sources()) }
-    var checked by remember { mutableStateOf(sources.associate { it.id to databases.lastChecked(it) }) }
+    var installedIds by remember { mutableStateOf(sources.filter { databases.installed(it) }.mapTo(hashSetOf()) { it.id }) }
+    var sizes by remember { mutableStateOf(sources.associate { it.id to databases.fileSize(it) }) }
     var selected by remember { mutableStateOf<GeoSource?>(null) }
     var adding by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf(false) }
     val downloads by DownloadTasks.entries.collectAsStateWithLifecycle()
     val download = downloads[DownloadTasks.GEO]
     val busy = removing || download?.state is DownloadState.Downloading || download?.state == DownloadState.Cancelling
-    LaunchedEffect(download?.state is DownloadState.Finished) {
-        sources = databases.sources()
-        checked = sources.associate { it.id to databases.lastChecked(it) }
+    val normalizedExisting = remember(existingRules) { existingRules.mapTo(hashSetOf()) { it.lowercase() } }
+
+    fun refreshState() {
+        val list = databases.sources()
+        sources = list
+        installedIds = list.filter { databases.installed(it) }.mapTo(hashSetOf()) { it.id }
+        sizes = list.associate { it.id to databases.fileSize(it) }
+    }
+
+    LaunchedEffect(download?.state) {
+        if (download?.state is DownloadState.Finished || download?.state == null) {
+            refreshState()
+        }
     }
     var message by remember { mutableStateOf("") }
 
@@ -53,7 +68,7 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
         removing = true
         message = ""
         scope.launch {
-            try { block(); sources = databases.sources().toList() }
+            try { block(); refreshState() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { message = e.message ?: "Не удалось обновить геобазу" }
             finally { removing = false }
@@ -77,18 +92,59 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                 DownloadState.Cancelled -> Text("Загрузка отменена", style = MaterialTheme.typography.bodySmall)
                 else -> Unit
             }
-            for (source in sources) {
-                val installed = databases.installed(source)
+            sources.forEachIndexed { index, source ->
+                val installed = source.id in installedIds
+                val singleTag = source.singleTag
+                val title = if (singleTag != null) source.name else "${source.name} · ${source.kind.label}"
                 key(source.id) {
+                    if (index > 0) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("${source.name} · ${source.kind.label}")
-                            if (installed && checked.getOrDefault(source.id, 0L) > 0) {
-                                Text("Проверена", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (source.description.isNotBlank()) {
+                                Text(
+                                    source.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
-                            TextButton(enabled = installed && !busy, onClick = { selected = source }) {
-                                Text(if (installed) "Категории" else "Не установлена")
+                            if (installed) {
+                                val size = sizes.getOrDefault(source.id, 0L)
+                                val label = if (size > 0L) "Установлена · ${formatGeoSize(size)}" else "Установлена"
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (singleTag != null) {
+                                val selector = "${source.kind.prefix}:$singleTag"
+                                if (installed && onUseRule != null) {
+                                    val already = selector.lowercase() in normalizedExisting
+                                    TextButton(
+                                        enabled = !busy && !already,
+                                        contentPadding = PaddingValues(0.dp),
+                                        onClick = { onUseRule(selector) },
+                                    ) {
+                                        Text(if (already) "Уже в списке" else "Добавить $selector")
+                                    }
+                                } else if (!installed) {
+                                    Text(
+                                        "Не установлена",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            } else {
+                                TextButton(
+                                    enabled = installed && !busy,
+                                    contentPadding = PaddingValues(0.dp),
+                                    onClick = { selected = source },
+                                ) {
+                                    Text(if (installed) "Категории" else "Не установлена")
+                                }
                             }
                         }
                         TextButton(enabled = !busy, onClick = {
@@ -97,7 +153,7 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                                 null
                             }
                         }) {
-                            Text(if (installed) "Проверить" else "Установить")
+                            Text(if (installed) "Обновить" else "Установить")
                         }
                         if (!source.builtIn) IconButton(enabled = !busy, onClick = { perform { databases.remove(source) } }) {
                             Icon(Icons.Filled.DeleteOutline, "Удалить ${source.name}")
@@ -106,14 +162,59 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                 }
             }
         }
-    }, confirmButton = { Button(enabled = !busy, onClick = { adding = true }) { Text("Добавить") } })
+    }, confirmButton = { Button(enabled = !busy, onClick = { adding = true }) { Text("Своя ссылка") } })
 
     selected?.let { source ->
         val tags by produceState<List<String>>(emptyList(), source) {
             value = withContext(Dispatchers.IO) { databases.tags(source).sorted() }
         }
+        var query by remember(source) { mutableStateOf("") }
+        val filtered = remember(tags, query) {
+            val q = query.trim().lowercase()
+            if (q.isEmpty()) tags else tags.filter { q in it }
+        }
+        val visible = remember(filtered) { filtered.take(200) }
         MrttDialog(onDismissRequest = { selected = null }, title = { Text("${source.name} · ${source.kind.label}") },
-            text = { Text(tags.joinToString("\n")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (tags.size > 15) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { query = it.take(64) },
+                            label = { Text("Поиск (${tags.size})") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (visible.isEmpty()) {
+                        Text(
+                            if (tags.isEmpty()) "Загрузка…" else "Ничего не найдено",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (onUseRule != null) {
+                        for (tag in visible) {
+                            val selector = "${source.kind.prefix}:$tag"
+                            val already = selector.lowercase() in normalizedExisting
+                            TextButton(
+                                enabled = !already,
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                onClick = { onUseRule(selector) },
+                            ) {
+                                Text(if (already) "$selector (в списке)" else selector)
+                            }
+                        }
+                    } else {
+                        Text(visible.joinToString("\n"))
+                    }
+                    if (filtered.size > visible.size) {
+                        Text(
+                            "Показаны первые ${visible.size} из ${filtered.size} — уточните поиск",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
             confirmButton = { TextButton(onClick = { selected = null }) { Text("Готово") } })
     }
 
@@ -125,7 +226,7 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(name, { name = it.take(80) }, label = { Text("Название") }, singleLine = true)
-                    OutlinedTextField(link, { link = it.take(2048) }, label = { Text("Ссылка на .dat в GitHub") }, singleLine = true)
+                    OutlinedTextField(link, { link = it.take(2048) }, label = { Text("Ссылка на .dat или .list (GitHub / jsDelivr)") }, singleLine = true)
                     MrttChoice("Тип", kind.name, GeoKind.entries.map { it.name to it.label }) { kind = GeoKind.valueOf(it) }
                     if (message.isNotBlank()) Text(message, color = MaterialTheme.colorScheme.error)
                 }
@@ -142,6 +243,15 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                 }) { Text("Установить") }
             }, dismissButton = { TextButton(enabled = !busy, onClick = { adding = false }) { Text("Отмена") } })
     }
+}
+
+private fun formatGeoSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> {
+        val tenths = (bytes * 10L) / (1024L * 1024L)
+        "${tenths / 10},${tenths % 10} МБ"
+    }
+    bytes >= 1024L -> "${bytes / 1024L} КБ"
+    else -> "$bytes Б"
 }
 
 @Composable

@@ -131,4 +131,102 @@ class BypassRoutePlanTest {
         assertFalse(BypassRoutes.isTelegramRule("tele2.ru"))
         assertFalse(BypassRoutes.isTelegramRule("gosuslugi.ru"))
     }
+
+    @Test
+    fun prepareGeoIpCidrsFiltersForeignCdnsForRuAndSortsLargestFirst() {
+        val raw = listOf(
+            "194.54.12.0/22",    // Sber (RU)
+            "2.92.0.0/14",       // Rostelecom (RU, крупный)
+            "77.88.32.0/20",     // Yandex (RU) — смежная пара с .48.0/20
+            "77.88.48.0/20",
+            "104.28.12.176/28",  // Cloudflare WARP (утечка из MetaCubeX geoip/ru)
+            "172.68.10.0/24",    // Cloudflare
+            "74.125.61.176/29",  // Google (утечка из MetaCubeX geoip/ru)
+            "2.16.20.0/23",      // Akamai (утечка из MetaCubeX geoip/ru)
+            "146.75.169.192/28", // Fastly (утечка из MetaCubeX geoip/ru)
+            "149.154.167.50/32", // Telegram
+            "157.240.1.0/24",    // Meta
+            "66.22.192.0/24",    // Discord
+            "10.0.0.0/8",        // RFC1918
+            "9.9.9.9/32",        // extraProtected DNS
+        )
+        val ru = BypassRoutes.prepareGeoIpCidrs(
+            tag = "ru",
+            entries = raw,
+            filterForeign = true,
+            extraProtected = listOf(cidr("9.9.9.9/32")),
+        )
+        assertEquals(
+            listOf(cidr("2.92.0.0/14"), cidr("77.88.32.0/19"), cidr("194.54.12.0/22")),
+            ru,
+        )
+
+        // Для явно запрошенной не-RU категории (например geoip:cloudflare) Cloudflare не вырезается.
+        val cf = BypassRoutes.prepareGeoIpCidrs(
+            tag = "cloudflare",
+            entries = listOf("104.28.12.176/28", "127.0.0.1/32"),
+            filterForeign = true,
+        )
+        assertEquals(listOf(cidr("104.28.12.176/28")), cf)
+    }
+
+    @Test
+    fun prepareGeoSiteHostsExpandsCategoryRuAndRejectsForeignLeaks() {
+        val raw = listOf(
+            "*.ru",
+            "*.su",
+            "*.xn--p1ai",
+            "bilet.nspk.ru",
+            "*.vk.com",
+            "kp-config-smart-tv.akamaized.net",
+            "kp-configs-smart-tv.s3.eu-central-1.amazonaws.com",
+            "mvideo.edna.io",
+            "*.ubs.com",
+            "*.2gis.ae",
+            "*.ozonru.eu",
+            "*.adriver.ru",
+            "*.ads.sber.ru",
+            "*.youtube.com",
+            "*.telegram.org",
+        )
+        val hosts = BypassRoutes.prepareGeoSiteHosts("category-ru", raw, excludeTelegram = true)
+        assertTrue("Expected gosuslugi.ru from +.ru expansion", "gosuslugi.ru" in hosts)
+        assertTrue("Expected sberbank.ru from +.ru expansion", "sberbank.ru" in hosts)
+        assertTrue("Expected yandex.ru from +.ru expansion", "yandex.ru" in hosts)
+        assertTrue("Expected bilet.nspk.ru", "bilet.nspk.ru" in hosts)
+        assertTrue("Expected vk.com", "vk.com" in hosts)
+        assertFalse("ru" in hosts)
+        assertFalse("kp-config-smart-tv.akamaized.net" in hosts)
+        assertFalse("kp-configs-smart-tv.s3.eu-central-1.amazonaws.com" in hosts)
+        assertFalse("mvideo.edna.io" in hosts)
+        assertFalse("ubs.com" in hosts)
+        assertFalse("2gis.ae" in hosts)
+        assertFalse("ozonru.eu" in hosts)
+        assertFalse("adriver.ru" in hosts)
+        assertFalse("ads.sber.ru" in hosts)
+        assertFalse("youtube.com" in hosts)
+        assertFalse("telegram.org" in hosts)
+    }
+
+    @Test
+    fun excludeRouteModeHandlesLargeGeoIpSetAndPreservesPriority() {
+        val priorityDomain = cidr("194.54.14.186/32")
+        val largeGeo = (0 until 13_500).map { i ->
+            val a = 5 + (i / 1_024)
+            val b = (i / 4) % 256
+            val c = (i % 4) * 64
+            cidr("$a.$b.$c.0/26")
+        }
+        val plan = BypassRoutes.computeRoutePlan(
+            holes = listOf(priorityDomain) + largeGeo,
+            forced = emptyList(),
+            preferExcludeRoutes = true,
+            maxRoutes = BypassRoutes.MAX_GEOIP_EXCLUDE_ROUTES,
+        )
+        assertTrue(plan.useExcludeRoutes)
+        assertTrue(plan.truncated)
+        assertEquals(listOf(Ipv4Cidr.ALL), plan.allowed)
+        assertTrue(plan.excluded.size <= BypassRoutes.MAX_GEOIP_EXCLUDE_ROUTES)
+        assertTrue("Priority domain IP must survive geoip truncation", plan.excluded.any { it.contains(priorityDomain) })
+    }
 }

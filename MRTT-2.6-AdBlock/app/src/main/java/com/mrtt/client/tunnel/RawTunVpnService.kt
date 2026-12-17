@@ -57,51 +57,130 @@ class RawTunVpnService : VpnService() {
         }
         diag("VpnService.prepare() OK — permission already granted")
 
-        val builder = Builder()
-        runCatching {
-            builder.setSession("MRTT")
-            diag("Builder.setSession OK")
-        }.onFailure { diag("Builder.setSession FAILED: ${it}", isError = true) }
-
-        runCatching {
-            builder.setMtu(mtu)
-            diag("Builder.setMtu($mtu) OK")
-        }.onFailure { diag("Builder.setMtu($mtu) FAILED: ${it}", isError = true) }
-
-        runCatching {
-            builder.addAddress(ip, 32)
-            diag("Builder.addAddress($ip/32) OK")
-        }.onFailure { diag("Builder.addAddress($ip/32) FAILED: ${it}", isError = true) }
-
-        // setMetered() тоже НЕ вызывается — оставляем минимальный набор
-        // Builder-вызовов.
-        // allowBypass() НЕ вызывается — намеренно. Он разрешает системе/
-        // приложениям обходить этот VPN через Socket.protect(), даже без
-        // системного тумблера "Заблокировать соединения без VPN". С
-        // allowBypass() на некоторых устройствах/прошивках реальный
-        // browser-трафик мог полностью обходить туннель (IP клиента вместо
-        // IP сервера), при этом addRoute(0.0.0.0/0) технически применялся
-        // корректно.
-        diag("Builder.allowBypass() НЕ вызывается (полный туннель без обхода)")
-
         val dnsServers = dnsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() && ':' !in it }
             .ifEmpty { listOf("1.1.1.1", "1.0.0.1") }
         diag("DNS servers to add: $dnsServers")
-        for (dnsServer in dnsServers) {
+        // allowBypass() НЕ вызывается — намеренно (полный туннель без обхода).
+        diag("Builder.allowBypass() НЕ вызывается (полный туннель без обхода)")
+
+        fun createBaseBuilder(verbose: Boolean): Builder {
+            val b = Builder()
             runCatching {
-                builder.addDnsServer(dnsServer)
-                diag("Builder.addDnsServer($dnsServer) OK")
-            }.onFailure { diag("Builder.addDnsServer($dnsServer) FAILED: ${it}", isError = true) }
+                b.setSession("MRTT")
+                if (verbose) diag("Builder.setSession OK")
+            }.onFailure { diag("Builder.setSession FAILED: $it", isError = true) }
+            runCatching {
+                b.setMtu(mtu)
+                if (verbose) diag("Builder.setMtu($mtu) OK")
+            }.onFailure { diag("Builder.setMtu($mtu) FAILED: $it", isError = true) }
+            runCatching {
+                b.addAddress(ip, 32)
+                if (verbose) diag("Builder.addAddress($ip/32) OK")
+            }.onFailure { diag("Builder.addAddress($ip/32) FAILED: $it", isError = true) }
+            for (dnsServer in dnsServers) {
+                runCatching {
+                    b.addDnsServer(dnsServer)
+                    if (verbose) diag("Builder.addDnsServer($dnsServer) OK")
+                }.onFailure { diag("Builder.addDnsServer($dnsServer) FAILED: $it", isError = true) }
+            }
+            return b
         }
 
-        val localResult: BypassRoutes.BuildResult?
-        val routes: String
+        val previousTun = tunFd
+        val pfd: ParcelFileDescriptor
         if (routing.isEmpty()) {
-            applyAppFilters(builder)
+            val initialBuilder = createBaseBuilder(verbose = true)
+            applyAppFilters(initialBuilder)
             val built = localRoutePlan(dnsServers)
-            localResult = built
-            routes = built.allowedIps.ifBlank { "0.0.0.0/0" }
+            val routes = built.allowedIps.ifBlank { "0.0.0.0/0" }
+            if (built.useExcludeRoutes && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val allExcluded = built.excludedCidrs
+                val caps = if (allExcluded.size > BypassRoutes.MAX_EXCLUDE_ROUTES) {
+                    listOf(allExcluded.size, 2_048, BypassRoutes.MAX_EXCLUDE_ROUTES, 512, 0)
+                        .filter { it <= allExcluded.size }
+                        .distinct()
+                } else {
+                    listOf(allExcluded.size)
+                }
+                var established: ParcelFileDescriptor? = null
+                var lastError: Exception? = null
+                for ((attempt, cap) in caps.withIndex()) {
+                    val builder = if (attempt == 0) {
+                        initialBuilder
+                    } else {
+                        createBaseBuilder(verbose = false).also(::applyAppFilters)
+                    }
+                    try {
+                        builder.addRoute("0.0.0.0", 0)
+                    } catch (e: Exception) {
+                        diag("Builder.addRoute(0.0.0.0/0) FAILED: $e", isError = true)
+                        throw IllegalStateException("Android не применил основной маршрут VPN", e)
+                    }
+                    val subset = if (cap >= allExcluded.size) {
+                        allExcluded
+                    } else {
+                        // При аварийном снижении лимита сохраняем сначала /32 (разрешённые домены),
+                        // затем крупнейшие подсети geoip.
+                        allExcluded.sortedWith(
+                            compareBy<Ipv4Cidr> { if (it.prefixLen == 32) 0 else 1 }
+                                .thenBy { it.prefixLen }
+                                .thenBy { it.network }
+                        ).take(cap)
+                    }
+                    var appliedExcludes = 0
+                    var skippedExcludes = 0
+                    for (cidr in subset) {
+                        val ok = runCatching {
+                            val prefix = IpPrefix(InetAddress.getByAddress(cidr.toBytes()), cidr.prefixLen)
+                            builder.excludeRoute(prefix)
+                        }.isSuccess
+                        if (ok) appliedExcludes++ else skippedExcludes++
+                    }
+                    diag("Applied excludeRoute (cap=$cap): ok=$appliedExcludes skipped=$skippedExcludes")
+                    diag("Calling Builder.establish()...")
+                    try {
+                        val candidate = builder.establish()
+                        if (candidate != null) {
+                            established = candidate
+                            break
+                        }
+                        diag("Builder.establish() returned NULL (cap=$cap)", isError = true)
+                    } catch (e: Exception) {
+                        lastError = e
+                        diag("Builder.establish() THREW (cap=$cap): ${e.javaClass.simpleName}: ${e.message}", isError = true)
+                        if (attempt == caps.lastIndex) throw e
+                    }
+                }
+                pfd = established ?: run {
+                    lastError?.let { throw it }
+                    diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
+                    error("android: VpnService.Builder.establish() failed")
+                }
+            } else {
+                val builder = initialBuilder
+                for (route in routes.split(',').map(String::trim).filter(String::isNotEmpty)) {
+                    val address = route.substringBefore('/')
+                    if (address == "::1" || address.startsWith("127.")) continue
+                    try {
+                        builder.addRoute(address, route.substringAfter('/').toInt())
+                    } catch (e: Exception) {
+                        diag("Builder.addRoute($route) FAILED: $e", isError = true)
+                        throw IllegalStateException("Android не применил маршрут VPN $route", e)
+                    }
+                }
+                diag("Calling Builder.establish()...")
+                pfd = try {
+                    builder.establish()
+                } catch (e: Exception) {
+                    diag("Builder.establish() THREW: ${e.javaClass.simpleName}: ${e.message}", isError = true)
+                    throw e
+                } ?: run {
+                    diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
+                    error("android: VpnService.Builder.establish() failed")
+                }
+            }
         } else {
+            val builder = createBaseBuilder(verbose = true)
             require(routing.length <= 32_768) { "Недопустимый размер App routing" }
             val rule = org.json.JSONObject(java.util.Base64.getDecoder().decode(routing).toString(Charsets.UTF_8))
             val mode = rule.optString("apps_mode")
@@ -117,35 +196,10 @@ class RawTunVpnService : VpnService() {
                 val excluded = if (mode == "except") transport + selected else transport
                 excluded.filter(::isInstalled).forEach { builder.addDisallowedApplication(it) }
             }
-            localResult = null
-            routes = BypassRoutes.panelAllowedIps(rule, applicationContext) ?: "0.0.0.0/0"
-        }
-
-        if (localResult != null && localResult.useExcludeRoutes && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            try {
-                builder.addRoute("0.0.0.0", 0)
-            } catch (e: Exception) {
-                diag("Builder.addRoute(0.0.0.0/0) FAILED: $e", isError = true)
-                throw IllegalStateException("Android не применил основной маршрут VPN", e)
-            }
-            var appliedExcludes = 0
-            var skippedExcludes = 0
-            for (cidr in localResult.excludedCidrs) {
-                val ok = runCatching {
-                    val prefix = IpPrefix(InetAddress.getByAddress(cidr.toBytes()), cidr.prefixLen)
-                    builder.excludeRoute(prefix)
-                }.isSuccess
-                if (ok) appliedExcludes++ else skippedExcludes++
-            }
-            diag("Applied excludeRoute: ok=$appliedExcludes skipped=$skippedExcludes")
-        } else {
+            val routes = BypassRoutes.panelAllowedIps(rule, applicationContext) ?: "0.0.0.0/0"
             for (route in routes.split(',').map(String::trim).filter(String::isNotEmpty)) {
                 val address = route.substringBefore('/')
-                // Android rejects loopback in VPN routes ("Bad address"); loopback
-                // never goes through the tunnel anyway, so skip it safely.
-                if (address == "::1" || address.startsWith("127.")) {
-                    continue
-                }
+                if (address == "::1" || address.startsWith("127.")) continue
                 try {
                     builder.addRoute(address, route.substringAfter('/').toInt())
                 } catch (e: Exception) {
@@ -153,19 +207,16 @@ class RawTunVpnService : VpnService() {
                     throw IllegalStateException("Android не применил маршрут VPN $route", e)
                 }
             }
-        }
-
-        val previousTun = tunFd
-        diag("Calling Builder.establish()...")
-        val pfd = try {
-            builder.establish()
-        } catch (e: Exception) {
-            diag("Builder.establish() THREW: ${e.javaClass.simpleName}: ${e.message}", isError = true)
-            throw e
-        }
-        if (pfd == null) {
-            diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
-            error("android: VpnService.Builder.establish() failed")
+            diag("Calling Builder.establish()...")
+            pfd = try {
+                builder.establish()
+            } catch (e: Exception) {
+                diag("Builder.establish() THREW: ${e.javaClass.simpleName}: ${e.message}", isError = true)
+                throw e
+            } ?: run {
+                diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
+                error("android: VpnService.Builder.establish() failed")
+            }
         }
         tunFd = pfd
         BypassRoutes.noteAppliedAllowedIps(localResult?.routeSignature ?: routes)
