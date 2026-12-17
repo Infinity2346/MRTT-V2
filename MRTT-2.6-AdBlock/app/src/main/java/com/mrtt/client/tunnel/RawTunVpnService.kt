@@ -88,6 +88,7 @@ class RawTunVpnService : VpnService() {
 
         val previousTun = tunFd
         val pfd: ParcelFileDescriptor
+        val appliedSignature: String
         if (routing.isEmpty()) {
             val initialBuilder = createBaseBuilder(verbose = true)
             applyAppFilters(initialBuilder)
@@ -156,6 +157,7 @@ class RawTunVpnService : VpnService() {
                     diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
                     error("android: VpnService.Builder.establish() failed")
                 }
+                appliedSignature = built.routeSignature
             } else {
                 val builder = initialBuilder
                 for (route in routes.split(',').map(String::trim).filter(String::isNotEmpty)) {
@@ -178,6 +180,7 @@ class RawTunVpnService : VpnService() {
                     diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
                     error("android: VpnService.Builder.establish() failed")
                 }
+                appliedSignature = built.routeSignature
             }
         } else {
             val builder = createBaseBuilder(verbose = true)
@@ -217,9 +220,10 @@ class RawTunVpnService : VpnService() {
                 diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
                 error("android: VpnService.Builder.establish() failed")
             }
+            appliedSignature = routes
         }
         tunFd = pfd
-        BypassRoutes.noteAppliedAllowedIps(localResult?.routeSignature ?: routes)
+        BypassRoutes.noteAppliedAllowedIps(appliedSignature)
         runCatching { previousTun?.close() }
         diag("Raw TUN established OK: fd=${pfd.fd} ip=$ip mtu=$mtu")
         Log.i(TAG, "Raw TUN established fd=${pfd.fd} ip=$ip mtu=$mtu")

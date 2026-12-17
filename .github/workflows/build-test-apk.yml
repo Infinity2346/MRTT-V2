@@ -160,8 +160,8 @@ jobs:
           if os.path.isfile(log):
               with open(log, "r", encoding="utf-8", errors="replace") as f:
                   lines = [ln.rstrip("\n") for ln in f]
-              pat = re.compile(r"^(e: |> Task .*FAILED|FAILURE:|> |Caused by:|Error:|Exception:)|FAILED$|Compilation error")
-              hits = [ln for ln in lines if pat.search(ln)][:60]
+              pat = re.compile(r"^(e: |w:.*error|> Task .*FAILED|FAILURE:|Caused by:|Error:|Exception:|\* What went wrong:)|FAILED$|Compilation error")
+              hits = [ln for ln in lines if pat.search(ln) and not (ln.startswith("> Task ") and "FAILED" not in ln)][:80]
               emit("Gradle errors", "\n".join(hits))
               emit("Gradle tail", "\n".join(lines[-80:]))
           else:
