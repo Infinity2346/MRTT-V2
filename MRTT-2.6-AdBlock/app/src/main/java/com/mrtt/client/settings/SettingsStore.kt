@@ -1303,7 +1303,7 @@ class SettingsStore(context: Context) {
     private fun installedSplitTunnelPackages(): Set<String> {
         return runCatching {
             appContext.packageManager
-                .getInstalledApplications(PackageManager.GET_META_DATA)
+                .getInstalledApplications(0)
                 .map { it.packageName }
                 .filter {
                     it != appContext.packageName &&

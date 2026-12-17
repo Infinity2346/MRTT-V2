@@ -2,13 +2,18 @@ package com.mrtt.client
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.net.InetAddress
 
 /**
  * VpnService для raw-IP режима (без WireGuard): TUN устанавливается сам и
@@ -89,9 +94,13 @@ class RawTunVpnService : VpnService() {
             }.onFailure { diag("Builder.addDnsServer($dnsServer) FAILED: ${it}", isError = true) }
         }
 
-        val routes = if (routing.isEmpty()) {
+        val localResult: BypassRoutes.BuildResult?
+        val routes: String
+        if (routing.isEmpty()) {
             applyAppFilters(builder)
-            localAllowedIps()
+            val built = localRoutePlan(dnsServers)
+            localResult = built
+            routes = built.allowedIps.ifBlank { "0.0.0.0/0" }
         } else {
             require(routing.length <= 32_768) { "Недопустимый размер App routing" }
             val rule = org.json.JSONObject(java.util.Base64.getDecoder().decode(routing).toString(Charsets.UTF_8))
@@ -108,21 +117,41 @@ class RawTunVpnService : VpnService() {
                 val excluded = if (mode == "except") transport + selected else transport
                 excluded.filter(::isInstalled).forEach { builder.addDisallowedApplication(it) }
             }
-            BypassRoutes.panelAllowedIps(rule, applicationContext) ?: "0.0.0.0/0"
+            localResult = null
+            routes = BypassRoutes.panelAllowedIps(rule, applicationContext) ?: "0.0.0.0/0"
         }
-        for (route in routes.split(',').map(String::trim).filter(String::isNotEmpty)) {
-            val address = route.substringBefore('/')
-            // Android rejects loopback in VPN routes ("Bad address"); loopback
-            // never goes through the tunnel anyway, so skip it safely.
-            if (address == "::1" || address.startsWith("127.")) {
-                diag("Builder.addRoute($route) skipped: loopback")
-                continue
-            }
+
+        if (localResult != null && localResult.useExcludeRoutes && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             try {
-                builder.addRoute(address, route.substringAfter('/').toInt())
+                builder.addRoute("0.0.0.0", 0)
             } catch (e: Exception) {
-                diag("Builder.addRoute($route) FAILED: $e", isError = true)
-                throw IllegalStateException("Android не применил маршрут VPN $route", e)
+                diag("Builder.addRoute(0.0.0.0/0) FAILED: $e", isError = true)
+                throw IllegalStateException("Android не применил основной маршрут VPN", e)
+            }
+            var appliedExcludes = 0
+            var skippedExcludes = 0
+            for (cidr in localResult.excludedCidrs) {
+                val ok = runCatching {
+                    val prefix = IpPrefix(InetAddress.getByAddress(cidr.toBytes()), cidr.prefixLen)
+                    builder.excludeRoute(prefix)
+                }.isSuccess
+                if (ok) appliedExcludes++ else skippedExcludes++
+            }
+            diag("Applied excludeRoute: ok=$appliedExcludes skipped=$skippedExcludes")
+        } else {
+            for (route in routes.split(',').map(String::trim).filter(String::isNotEmpty)) {
+                val address = route.substringBefore('/')
+                // Android rejects loopback in VPN routes ("Bad address"); loopback
+                // never goes through the tunnel anyway, so skip it safely.
+                if (address == "::1" || address.startsWith("127.")) {
+                    continue
+                }
+                try {
+                    builder.addRoute(address, route.substringAfter('/').toInt())
+                } catch (e: Exception) {
+                    diag("Builder.addRoute($route) FAILED: $e", isError = true)
+                    throw IllegalStateException("Android не применил маршрут VPN $route", e)
+                }
             }
         }
 
@@ -139,7 +168,7 @@ class RawTunVpnService : VpnService() {
             error("android: VpnService.Builder.establish() failed")
         }
         tunFd = pfd
-        BypassRoutes.noteAppliedAllowedIps(routes)
+        BypassRoutes.noteAppliedAllowedIps(localResult?.routeSignature ?: routes)
         runCatching { previousTun?.close() }
         diag("Raw TUN established OK: fd=${pfd.fd} ip=$ip mtu=$mtu")
         Log.i(TAG, "Raw TUN established fd=${pfd.fd} ip=$ip mtu=$mtu")
@@ -152,43 +181,69 @@ class RawTunVpnService : VpnService() {
     }
 
     /**
-     * Обход/исключения сайтов: в отличие от WireGuard (AllowedIPs можно
-     * поменять на лету без разрыва туннеля), здесь список читается только
-     * при подъёме TUN — VpnService.Builder не поддерживает изменение
-     * маршрутов уже установленного интерфейса. Если список меняют при
-     * активном Raw-туннеле, применится только при следующем подключении.
+     * Обход/исключения сайтов: читается при подъёме TUN, полностью suspend (отменяемо)
+     * и ограничено по времени, чтобы даже большой список доменов не вешал запуск туннеля.
+     * На Android 13+ использует нативный excludeRoute вместо дробления всего IPv4.
      */
-    private fun localAllowedIps(): String {
+    private suspend fun localRoutePlan(dnsServers: List<String>): BypassRoutes.BuildResult {
         if (FORCE_FULL_TUNNEL) {
             diag("FORCE_FULL_TUNNEL: игнорирую bypass routes — 0.0.0.0/0")
-            return "0.0.0.0/0"
+            return BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false, allowedCount = 1)
         }
-        val store = SettingsStore(applicationContext)
-        val (raw, whitelistDomains) = runBlocking(Dispatchers.IO) {
-            val legacy = BypassRoutes.parseRules(store.bypassRoutes.first())
-                .filter(BypassRoutes::isAddressRule)
-            val blacklist = store.domainBypassBlacklist.first()
-            val whitelist = store.domainBypassWhitelist.first()
-            ( (legacy + BypassRoutes.parseRules(blacklist) + BypassRoutes.parseRules(whitelist)).distinct().joinToString("\n") to whitelist )
-        }
-        diag("Bypass routes raw setting: ${if (raw.isBlank()) "(empty)" else raw}")
-        if (raw.isBlank()) return "0.0.0.0/0"
-        val result = runBlocking(Dispatchers.IO) {
-            BypassRoutes.buildAllowedIps(
-                raw, applicationContext,
-                false,
-                store.addressWhitelist.first(),
-                whitelistDomains,
+        val startedAt = SystemClock.elapsedRealtime()
+        return try {
+            val store = SettingsStore(applicationContext)
+            val routeWhitelist: Boolean
+            val addressWhitelist: Boolean
+            val addresses: List<String>
+            val domains: List<String>
+            withContext(Dispatchers.IO) {
+                routeWhitelist = store.routeWhitelist.first()
+                addressWhitelist = store.addressWhitelist.first()
+                addresses = BypassRoutes.parseRules(store.bypassRoutes.first())
+                    .filter(BypassRoutes::isAddressRule)
+                domains = BypassRoutes.parseRules(
+                    if (routeWhitelist) store.domainBypassWhitelist.first()
+                    else store.domainBypassBlacklist.first()
+                )
+            }
+            val totalRules = addresses.size + domains.size
+            if (totalRules == 0) {
+                diag("Bypass rules: (empty)")
+                return BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false, allowedCount = 1)
+            }
+            val domMode = if (routeWhitelist) "БС" else "ЧС"
+            val ipMode = if (addressWhitelist) "БС" else "ЧС"
+            diag("Bypass rules: total=$totalRules (domains=${domains.size} $domMode, addresses=${addresses.size} $ipMode)")
+            val raw = (addresses + domains).joinToString("\n")
+            val result = BypassRoutes.buildAllowedIpsSuspend(
+                rawRules = raw,
+                context = applicationContext,
+                domainWhitelist = routeWhitelist,
+                addressWhitelist = addressWhitelist,
+                preferExcludeRoutes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+                protectedIps = dnsServers,
+                deadlineMs = BypassRoutes.DEFAULT_BUILD_DEADLINE_MS,
             )
+            val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+            val sampleUnresolved = if (result.unresolved.isEmpty()) "" else
+                " sample=${result.unresolved.take(5).joinToString()}"
+            diag(
+                "BypassRoutes: mode=${if (result.useExcludeRoutes) "excludeRoute" else "allowedIps"} " +
+                    "excludes=${result.excludeCount} allowed=${result.allowedCount} " +
+                    "unresolved=${result.unresolved.size}$sampleUnresolved " +
+                    "truncated=${result.truncated} timedOut=${result.timedOut} elapsed=${elapsedMs}ms"
+            )
+            if (result.geoErrors.isNotEmpty()) {
+                diag("Bypass geoErrors (${result.geoErrors.size}): ${result.geoErrors.take(3).joinToString("; ")}", isError = true)
+            }
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            diag("BypassRoutes failed, falling back to 0.0.0.0/0: ${e.message}", isError = true)
+            BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false, allowedCount = 1)
         }
-        diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} truncated=${result.truncated} unresolved=${result.unresolved} geoErrors=${result.geoErrors}")
-        if (result.unresolved.isNotEmpty()) {
-            Log.w(TAG, "Bypass unresolved: ${result.unresolved.joinToString()}")
-        }
-        if (result.truncated) {
-            Log.w(TAG, "Bypass routes truncated (excludes=${result.excludeCount})")
-        }
-        return result.allowedIps.ifBlank { "0.0.0.0/0" }
     }
 
     private fun applyAppFilters(builder: Builder) {

@@ -1,7 +1,8 @@
 package com.mrtt.client.ui
 
+import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.rememberScrollState
@@ -45,7 +46,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -62,24 +65,74 @@ import com.mrtt.client.BypassShare
 import com.mrtt.client.SettingsStore
 import com.mrtt.client.TunnelManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 @Stable
 data class AppItem(
     val name: String,
     val packageName: String,
-    val icon: ImageBitmap?,
-    val isSystem: Boolean = false
+    val icon: ImageBitmap? = null,
+    val isSystem: Boolean = false,
+    val nameLower: String = name.lowercase(Locale.getDefault()),
 )
 
 object AppCache {
+    @Volatile
+    var cachedUserList: List<AppItem>? = null
+
+    @Volatile
     var cachedList: List<AppItem>? = null
+
+    @Volatile
+    var migrationDone: Boolean = false
+
+    private val iconCache = LruCache<String, ImageBitmap>(256)
+    private val missingIcons = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val iconSemaphore = Semaphore(4)
+
+    fun cachedIcon(packageName: String): ImageBitmap? = iconCache.get(packageName)
+
+    suspend fun loadIcon(context: Context, packageName: String, sizePx: Int): ImageBitmap? {
+        iconCache.get(packageName)?.let { return it }
+        if (packageName in missingIcons) return null
+        return withContext(Dispatchers.IO) {
+            iconSemaphore.withPermit {
+                iconCache.get(packageName)?.let { return@withPermit it }
+                if (packageName in missingIcons) return@withPermit null
+                val decoded = runCatching {
+                    val drawable = context.packageManager.getApplicationIcon(packageName)
+                    val target = sizePx.coerceIn(48, 128)
+                    val iw = drawable.intrinsicWidth
+                    val ih = drawable.intrinsicHeight
+                    val (w, h) = if (iw > 0 && ih > 0 && iw != ih) {
+                        val scale = target.toFloat() / maxOf(iw, ih).toFloat()
+                        (iw * scale).toInt().coerceAtLeast(1) to (ih * scale).toInt().coerceAtLeast(1)
+                    } else {
+                        target to target
+                    }
+                    drawable.toBitmap(w, h).asImageBitmap()
+                }.getOrNull()
+                if (decoded != null) {
+                    iconCache.put(packageName, decoded)
+                } else {
+                    missingIcons.add(packageName)
+                }
+                decoded
+            }
+        }
+    }
 }
 
 private enum class ExceptionsPane { Overview, Routes, Apps }
@@ -114,9 +167,11 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
     var modeApp by remember { mutableStateOf<AppItem?>(null) }
     var modeFilter by rememberSaveable { mutableStateOf<String?>(null) }
 
-    var appsList by remember { mutableStateOf<List<AppItem>>(AppCache.cachedList ?: emptyList()) }
-    var isLoading by remember { mutableStateOf(AppCache.cachedList == null) }
-    var isMigrationReady by remember { mutableStateOf(false) }
+    val initialApps = AppCache.cachedList ?: AppCache.cachedUserList
+    var appsList by remember { mutableStateOf<List<AppItem>>(initialApps ?: emptyList()) }
+    var isLoading by remember { mutableStateOf(initialApps == null) }
+    var isLoadingSystem by remember { mutableStateOf(false) }
+    var isMigrationReady by remember { mutableStateOf(AppCache.migrationDone) }
     var searchQuery by remember { mutableStateOf("") }
     var showSystemApps by remember { mutableStateOf(false) }
 
@@ -270,52 +325,111 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
     }
 
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            settingsStore.migrateLegacyWhitelistMode()
-        }
-        isMigrationReady = true
-        if (AppCache.cachedList != null) return@LaunchedEffect
-        isLoading = true
-        withContext(Dispatchers.IO) {
-            val list = mutableListOf<AppItem>()
-            val pm = context.packageManager
-            val launchable = pm.queryIntentActivities(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
-            ).mapTo(hashSetOf()) { it.activityInfo.packageName }
-            pm.getInstalledApplications(PackageManager.GET_META_DATA).forEach { app ->
-                if (app.packageName != context.packageName) {
-                    val isSystem = app.packageName !in launchable &&
-                        (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
-                    val drawable = app.loadIcon(pm)
-                    val iconBitmap = if (drawable != null) {
-                        val w = if (drawable.intrinsicWidth > 0) drawable.intrinsicWidth else 128
-                        val h = if (drawable.intrinsicHeight > 0) drawable.intrinsicHeight else 128
-                        runCatching { drawable.toBitmap(w, h).asImageBitmap() }.getOrNull()
-                    } else null
-                    list.add(
-                        AppItem(
-                            name = app.loadLabel(pm).toString(),
-                            packageName = app.packageName,
-                            icon = iconBitmap,
-                            isSystem = isSystem
-                        )
-                    )
+        coroutineScope {
+            val migrationJob = async(Dispatchers.IO) {
+                if (!AppCache.migrationDone) {
+                    settingsStore.migrateLegacyWhitelistMode()
+                    AppCache.migrationDone = true
                 }
             }
-            appsList = list.sortedBy { it.name.lowercase() }
-            AppCache.cachedList = appsList
+            if (AppCache.cachedList == null && AppCache.cachedUserList == null) {
+                isLoading = true
+                val userApps = withContext(Dispatchers.IO) {
+                    val pm = context.packageManager
+                    val selfPkg = context.packageName
+                    val launchable = pm.queryIntentActivities(
+                        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+                    ).mapTo(hashSetOf()) { it.activityInfo.packageName }
+                    val locale = Locale.getDefault()
+                    val list = ArrayList<AppItem>(launchable.size + 16)
+                    // Без GET_META_DATA и без декодирования иконок: иконки подгружаются лениво
+                    // в AppRow только для видимых строк, системные — только при включении тумблера.
+                    pm.getInstalledApplications(0).forEach { app ->
+                        if (app.packageName != selfPkg) {
+                            val isSystem = app.packageName !in launchable &&
+                                (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                            if (!isSystem) {
+                                val label = app.loadLabel(pm).toString()
+                                list.add(
+                                    AppItem(
+                                        name = label,
+                                        packageName = app.packageName,
+                                        isSystem = false,
+                                        nameLower = label.lowercase(locale),
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    list.sortWith(compareBy<AppItem> { it.nameLower }.thenBy { it.packageName })
+                    list
+                }
+                AppCache.cachedUserList = userApps
+                appsList = AppCache.cachedList ?: userApps
+                isLoading = false
+            }
+            migrationJob.await()
+            isMigrationReady = true
         }
-        isLoading = false
+    }
+
+    LaunchedEffect(showSystemApps, isLoading) {
+        if (!showSystemApps || isLoading) return@LaunchedEffect
+        AppCache.cachedList?.let { cachedAll ->
+            if (appsList !== cachedAll) appsList = cachedAll
+            return@LaunchedEffect
+        }
+        isLoadingSystem = true
+        try {
+            val existingByPkg = (AppCache.cachedUserList ?: appsList).associateBy { it.packageName }
+            val allApps = withContext(Dispatchers.IO) {
+                val pm = context.packageManager
+                val selfPkg = context.packageName
+                val launchable = pm.queryIntentActivities(
+                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+                ).mapTo(hashSetOf()) { it.activityInfo.packageName }
+                val installed = pm.getInstalledApplications(0)
+                val locale = Locale.getDefault()
+                val list = ArrayList<AppItem>(installed.size)
+                installed.forEach { app ->
+                    if (app.packageName != selfPkg) {
+                        val isSystem = app.packageName !in launchable &&
+                            (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                        val reused = existingByPkg[app.packageName]
+                        if (reused != null && reused.isSystem == isSystem) {
+                            list.add(reused)
+                        } else {
+                            val label = app.loadLabel(pm).toString()
+                            list.add(
+                                AppItem(
+                                    name = label,
+                                    packageName = app.packageName,
+                                    isSystem = isSystem,
+                                    nameLower = label.lowercase(locale),
+                                )
+                            )
+                        }
+                    }
+                }
+                list.sortWith(compareBy<AppItem> { it.nameLower }.thenBy { it.packageName })
+                list
+            }
+            AppCache.cachedList = allApps
+            appsList = allApps
+        } finally {
+            isLoadingSystem = false
+        }
     }
 
     val filteredApps = remember(appsList, showSystemApps, searchQuery, selectedPackages, modeFilter, appModes, isWhitelist) {
         val baseList = if (showSystemApps) appsList else appsList.filter { !it.isSystem }
-        val searched = if (searchQuery.isBlank()) {
+        val needle = searchQuery.trim().lowercase(Locale.getDefault())
+        val searched = if (needle.isEmpty()) {
             baseList
         } else {
             baseList.filter {
-                it.name.contains(searchQuery, ignoreCase = true) ||
-                    it.packageName.contains(searchQuery, ignoreCase = true)
+                it.nameLower.contains(needle) ||
+                    it.packageName.contains(needle, ignoreCase = true)
             }
         }
         val matchingApps = modeFilter?.let { wanted ->
@@ -326,7 +440,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
         } ?: searched
         matchingApps.sortedWith(
             compareByDescending<AppItem> { it.packageName in selectedPackages || it.packageName in appModes }
-                .thenBy { it.name.lowercase(Locale.getDefault()) }
+                .thenBy { it.nameLower }
                 .thenBy { it.packageName }
         )
     }
@@ -694,6 +808,10 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
 
                         HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.35f))
 
+                        if (isLoadingSystem) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+
                         if (!isMigrationReady || isLoading) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
@@ -704,7 +822,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(bottom = 12.dp)
                             ) {
-                                items(filteredApps, key = { it.packageName }) { app ->
+                                items(filteredApps, key = { it.packageName }, contentType = { "app" }) { app ->
                                     val isSelected = selectedPackages.contains(app.packageName)
                                     AppRow(
                                         app = app,
@@ -777,14 +895,32 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
             available = BypassRoutes.MAX_RULES - bypassRules.size,
             onClose = { showRuDialog = false },
             onAdd = { incoming ->
-                val existing = BypassRoutes.parseRules(savedDomainBlacklist)
-                val merged = BypassRoutes.limitRules(existing + incoming.filterNot { it in existing })
-                val added = merged.size - existing.size
+                val currentRaw = savedDomainBlacklist
+                val wasRunning = tunnelRunning
                 scope.launch {
                     bypassBusy = true
                     try {
-                        settingsStore.saveDomainBypassBlacklist(merged.joinToString("\n"))
-                        bypassHint = "Добавлено в ЧС $added доменов; они пойдут напрямую, мимо VPN"
+                        val (mergedText, added) = withContext(Dispatchers.Default) {
+                            val existing = BypassRoutes.parseRules(currentRaw)
+                            val existingSet = existing.mapTo(hashSetOf()) { it.lowercase(Locale.US) }
+                            val uniqueIncoming = incoming.filter { rule ->
+                                existingSet.add(rule.lowercase(Locale.US))
+                            }
+                            val merged = BypassRoutes.limitRules(existing + uniqueIncoming)
+                            merged.joinToString("\n") to (merged.size - existing.size)
+                        }
+                        settingsStore.saveDomainBypassBlacklist(mergedText)
+                        if (routeWhitelist) {
+                            settingsStore.saveRouteWhitelist(false)
+                        }
+                        bypassHint = buildString {
+                            if (added == 0) {
+                                append("Все выбранные RU-домены уже есть в ЧС")
+                            } else {
+                                append("Добавлено в ЧС $added RU-доменов — пойдут напрямую, мимо VPN")
+                            }
+                            if (wasRunning && added > 0) append(". Переподключитесь для применения")
+                        }
                     } catch (e: Exception) {
                         bypassHint = "Ошибка: ${e.message}"
                     } finally { bypassBusy = false }
@@ -918,10 +1054,13 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                 ) {
                                     withContext(Dispatchers.IO) {
                                         val raw = settingsStore.bypassRoutes.first()
-                                        BypassRoutes.buildAllowedIps(
-                                            raw, context,
-                                            settingsStore.routeWhitelist.first(),
-                                            settingsStore.addressWhitelist.first(),
+                                        BypassRoutes.buildAllowedIpsSuspend(
+                                            rawRules = raw,
+                                            context = context,
+                                            domainWhitelist = settingsStore.routeWhitelist.first(),
+                                            addressWhitelist = settingsStore.addressWhitelist.first(),
+                                            preferExcludeRoutes = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU,
+                                            deadlineMs = 3_000L,
                                         )
                                     }
                                 } else null
@@ -1221,18 +1360,37 @@ fun AppRow(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (app.icon != null) {
+            val iconContext = LocalContext.current.applicationContext
+            val iconSizePx = with(LocalDensity.current) { 36.dp.roundToPx().coerceIn(48, 128) }
+            var iconBitmap by remember(app.packageName) {
+                mutableStateOf(app.icon ?: AppCache.cachedIcon(app.packageName))
+            }
+            LaunchedEffect(app.packageName, iconSizePx) {
+                if (iconBitmap == null) {
+                    iconBitmap = AppCache.loadIcon(iconContext, app.packageName, iconSizePx)
+                }
+            }
+            val renderedIcon = iconBitmap
+            if (renderedIcon != null) {
                 Image(
-                    bitmap = app.icon,
+                    bitmap = renderedIcon,
                     contentDescription = null,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.size(36.dp).clip(RoundedCornerShape(8.dp))
                 )
             } else {
                 Box(
                     modifier = Modifier
                         .size(36.dp)
-                        .background(colors.surfaceVariant, RoundedCornerShape(8.dp))
-                )
+                        .background(colors.surfaceVariant, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = app.name.firstOrNull()?.uppercaseChar()?.toString().orEmpty(),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(14.dp))

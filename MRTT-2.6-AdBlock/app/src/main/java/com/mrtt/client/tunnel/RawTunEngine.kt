@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -67,7 +68,12 @@ object RawTunEngine {
                 currentCoroutineContext().ensureActive()
                 val appFilterKey = if (routing.isEmpty() && !FORCE_FULL_TUNNEL) {
                     val plan = AppRouting.tunnelPlan(app)
-                    "a=${plan.allowed?.sorted()?.joinToString(",")}|d=${plan.disallowed.sorted().joinToString(",")}"
+                    val store = SettingsStore(app)
+                    val rw = store.routeWhitelist.first()
+                    val aw = store.addressWhitelist.first()
+                    val bp = store.bypassRoutes.first()
+                    val dom = if (rw) store.domainBypassWhitelist.first() else store.domainBypassBlacklist.first()
+                    "a=${plan.allowed?.sorted()?.joinToString(",")}|d=${plan.disallowed.sorted().joinToString(",")}|r=$rw:$aw:${bp.hashCode()}:${dom.hashCode()}"
                 } else {
                     ""
                 }
