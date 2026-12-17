@@ -43,7 +43,7 @@ class RuDomainListsTest {
             "dzen.ru", "rutube.ru", "kinopoisk.ru", "2gis.ru", "mts.ru",
             "megafon.ru", "beeline.ru", "t2.ru", "rt.ru", "mos.ru", "nalog.gov.ru",
             "rzd.ru", "pochta.ru", "cdek.ru", "dns-shop.ru", "mvideo.ru",
-            "goldapple.ru", "autodoc.ru", "hh.ru", "emias.info", "4pda.to",
+            "goldapple.ru", "auto.ru", "hh.ru", "emias.info", "4pda.to",
         )
         for (domain in expected) {
             assertTrue("Core RU list missing $domain", domain in core)
@@ -51,6 +51,8 @@ class RuDomainListsTest {
         // Приоритетные сайты должны идти в начале списка (не теряться при алфавитной сортировке).
         assertTrue(core.indexOf("gosuslugi.ru") < 10)
         assertTrue(core.indexOf("sberbank.ru") < 20)
+        val travel = RuDomainLists.filterRussianDomains(requireNotNull(RuDomainLists.byId("ru-travel")).seedDomains)
+        assertTrue("Travel RU list missing autodoc.ru", "autodoc.ru" in travel)
     }
 
     @Test
