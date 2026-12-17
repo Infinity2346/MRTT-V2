@@ -156,6 +156,13 @@ internal fun AppModeDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.error,
                     )
+                } else if (currentDns.isNotEmpty() && current == AppModes.ADBLOCK) {
+                    Text(
+                        "Отдельный DNS этого приложения работает через локальный фильтр, только пока VPN-туннель не запущен. " +
+                            "Пока туннель работает, DNS приложения идёт мимо MRTT (Android даёт таким приложениям прямой доступ в сеть).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.error,
+                    )
                 }
                 if (supportsPerAppDns && currentDns.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

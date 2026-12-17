@@ -2,6 +2,7 @@ package com.mrtt.client
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -214,11 +215,12 @@ class AppRoutingSelectionTest {
     }
 
     @Test
-    fun adblockModeAppsJoinTunnelSoFilterAndPerAppDnsKeepWorking() {
+    fun adblockModeAppsBypassTunnelByDesign() {
         val installed = setOf(selfPkg, "com.example.game", "com.direct.app", "com.vpn.only")
 
-        // ЧС: «Только AdBlock» больше не обходит туннель — Android не позволяет второй VPN,
-        // поэтому при работающем туннеле фильтр и отдельный DNS работают внутри него.
+        // «Только AdBlock» и «Напрямую» всегда обходят туннель — обещание режима «без VPN».
+        // Android разрешает только один VPN, поэтому при работающем туннеле фильтр и
+        // отдельный DNS для таких приложений невозможны (работают без туннеля).
         val chS = AppRouting.buildTunnelPlan(
             setOf("com.example.game", "com.direct.app"),
             whitelist = false,
@@ -227,22 +229,22 @@ class AppRoutingSelectionTest {
                 "com.direct.app" to AppModes.DIRECT,
             ),
         ) { it in installed }
-        assertFalse("ADBLOCK-приложение не должно обходить туннель", "com.example.game" in chS.disallowed)
-        assertTrue("DIRECT-приложение должно обходить туннель", "com.direct.app" in chS.disallowed)
+        assertTrue("ADBLOCK-приложение обходит туннель", "com.example.game" in chS.disallowed)
+        assertTrue("DIRECT-приложение обходит туннель", "com.direct.app" in chS.disallowed)
         assertNull(chS.allowed)
         assertEquals(DnsPolicyKind.ALL, chS.dnsPolicy)
         assertEquals(emptySet<String>(), chS.dnsExempt)
 
-        // БС: «Только AdBlock» входит в туннель (allowed), ошибка «нет приложений» не возникает.
+        // БС: «Только AdBlock» не входит в allowed — для запуска туннеля нужно приложение в туннеле.
         val bS = AppRouting.buildTunnelPlan(
             setOf("com.example.game"),
             whitelist = true,
             mapOf("com.example.game" to AppModes.ADBLOCK),
         ) { it in installed }
-        assertEquals(setOf("com.example.game"), bS.allowed)
-        assertNull(AppRouting.missingTunnelAppsError(bS, selfPkg))
+        assertTrue(bS.allowed.isNullOrEmpty())
+        assertNotNull(AppRouting.missingTunnelAppsError(bS, selfPkg))
 
-        // «Только VPN» по-прежнему вне DNS-фильтра, «Напрямую» — вне туннеля.
+        // «Только VPN» — в туннеле, но вне DNS-фильтра; «Напрямую» — вне туннеля.
         val plan = AppRouting.buildTunnelPlan(
             setOf("com.vpn.only", "com.direct.app"),
             whitelist = false,
