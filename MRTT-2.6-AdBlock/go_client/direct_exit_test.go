@@ -240,8 +240,8 @@ func TestDirectExitDirectFlowAnswersWithSynAck(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("нет SYN-ACK от стека; tun=%d; injected=%d; stackErr=%v; flows=%s; %s",
-				len(tun.packets()), r.injectCount.Load(), r.stackErr, r.flowStatesLocked(), r.gvisorStatsLocked())
+			t.Fatalf("tun=%d inj=%d stackErr=%v %s",
+				len(tun.packets()), r.injectCount.Load(), r.stackErr, r.failureReport())
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -261,30 +261,23 @@ func (r *directExitRouter) flowStatesLocked() string {
 	return "flows[" + strings.Join(parts, ",") + "]"
 }
 
-// gvisorStatsLocked — счётчики gvisor: по ним видно, на каком этапе пакет
-// приложения умирает (вход / парсинг / доставка / TCP / отправка).
-func (r *directExitRouter) gvisorStatsLocked() string {
+// failureReport — компактный отчёт о месте гибели SYN: счётчик L4-отказов,
+// срабатывания TCP-форвардера и результат парсинга пакета теми же
+// функциями gvisor, что и боевой путь.
+func (r *directExitRouter) failureReport() string {
 	r.stackMu.Lock()
-	defer r.stackMu.Unlock()
-	if r.stack == nil {
-		return "gvisor=not-created"
+	st, serr := r.stack, r.stackErr
+	r.stackMu.Unlock()
+	if st == nil {
+		return fmt.Sprintf("gvisor=not-created err=%v", serr)
 	}
-	s := r.stack.s.Stats()
-	fwdErr, _ := r.stack.tcpFwdErr.Load().(string)
-	return fmt.Sprintf(
-		"gvisor=ip{recv=%d ok=%d deliv=%d mal=%d srcInv=%d dstInv=%d iptIn=%d} "+
-			"l4{malformed=%d} tcp{ok=%d bad=%d sent=%d sendErr=%d rst=%d fwdDrop=%d} "+
-			"nicTx=%d drop=%d fwd{hits=%d err=%q} %s",
-		s.IP.PacketsReceived.Value(), s.IP.ValidPacketsReceived.Value(),
-		s.IP.PacketsDelivered.Value(),
-		s.IP.MalformedPacketsReceived.Value(), s.IP.InvalidSourceAddressesReceived.Value(),
-		s.IP.InvalidDestinationAddressesReceived.Value(), s.IP.IPTablesInputDropped.Value(),
-		s.NICs.MalformedL4RcvdPackets.Value(),
-		s.TCP.ValidSegmentsReceived.Value(), s.TCP.InvalidSegmentsReceived.Value(),
-		s.TCP.SegmentsSent.Value(), s.TCP.SegmentSendErrors.Value(),
-		s.TCP.ResetsSent.Value(), s.TCP.ForwardMaxInFlightDrop.Value(),
-		s.NICs.Tx.Packets.Value(), s.DroppedPackets.Value(),
-		r.stack.tcpFwdHits.Load(), fwdErr, synParseReport())
+	s := st.s.Stats()
+	msg := fmt.Sprintf("l4mal=%d fwdHits=%d %s",
+		s.NICs.MalformedL4RcvdPackets.Value(), st.tcpFwdHits.Load(), synParseReport())
+	if e, _ := st.tcpFwdErr.Load().(string); e != "" {
+		msg += " fwdErr=" + e
+	}
+	return msg
 }
 
 // synParseReport прогоняет тестовый SYN через те же парсеры gvisor, что и
