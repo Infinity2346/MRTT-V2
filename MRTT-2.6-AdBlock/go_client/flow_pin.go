@@ -313,7 +313,10 @@ func (p *flowPinner) sweep(now int64) {
 		}
 	}
 	for k, f := range p.orderedFlows {
-		if now-f.lastSeen > pinnedFlowIdleMS {
+		// An idle application flow may still have packets waiting in its old
+		// worker queue. Forgetting it now could move the next packet to another
+		// relay and let it overtake those queued packets.
+		if now-f.lastSeen > pinnedFlowIdleMS && (f.worker == nil || len(f.worker.OrderedCh) == 0) {
 			delete(p.orderedFlows, k)
 		}
 	}

@@ -331,6 +331,31 @@ func TestFlowPinnerOrderedOverflowDoesNotMoveFlow(t *testing.T) {
 	}
 }
 
+func TestFlowPinnerRetainsOrderedFlowWithQueuedPackets(t *testing.T) {
+	ws := newTestWorkers(2)
+	var p flowPinner
+	pkt := ipv4Packet(6, ipA, ipB, 50000, 443, 1300)
+	if got := routeSend(&p, ws, pkt, 1); got != udpPinned {
+		t.Fatalf("first TCP packet was not pinned: %v", got)
+	}
+	key, _ := parseFlowKey(pkt)
+	chosen := p.orderedFlows[key].worker
+	if chosen == nil || len(chosen.OrderedCh) == 0 {
+		t.Fatal("test requires a packet waiting in the ordered queue")
+	}
+
+	// The application flow is idle long enough for a sweep, but the old queue
+	// is not empty. The flow must retain its worker rather than overtaking the
+	// queued packet on a different relay.
+	later := int64(pinnedFlowIdleMS + pinnedSweepEveryMS + 1)
+	if got := routeSend(&p, ws, pkt, later); got != udpPinned {
+		t.Fatalf("second TCP packet was not pinned: %v", got)
+	}
+	if p.orderedFlows[key].worker != chosen {
+		t.Fatal("idle sweep moved a flow with packets still queued")
+	}
+}
+
 func TestNewDispatcherPendingTUNInitializesClock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

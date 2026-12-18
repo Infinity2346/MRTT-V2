@@ -143,6 +143,25 @@ func TestRawDownlinkOrderedOverflowDoesNotFailOver(t *testing.T) {
 	}
 }
 
+func TestRawDownlinkOrderedFlowRetainsQueuedPacketsDuringSweep(t *testing.T) {
+	r, _ := testQueuedDownlinkWorkers(2, 8, 8)
+	cs := r.sessions["10.0.0.2"]
+	pkt := testDownlinkIPv4(6, 50001, 443, 1300)
+	key, ok := parseDownlinkFlowKey(pkt)
+	if !ok {
+		t.Fatal("test packet must have a flow key")
+	}
+	first := orderedDownlinkWorker(cs, key, 1)
+	if first == nil || !first.enqueueOrdered(pkt) {
+		t.Fatal("failed to queue the first ordered packet")
+	}
+
+	later := int64(downlinkPinIdleMS + downlinkPinSweepMS + 1)
+	if second := orderedDownlinkWorker(cs, key, later); second != first {
+		t.Fatal("idle sweep moved a flow with packets still queued")
+	}
+}
+
 func TestParseDownlinkFlowKeyRejectsInvalidPackets(t *testing.T) {
 	fragment := testDownlinkIPv4(6, 50001, 443, 60)
 	fragment[6] = 0x20

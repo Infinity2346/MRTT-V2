@@ -48,7 +48,9 @@ func orderedDownlinkWorker(cs *rawClientSessions, key downlinkUDPKey, now int64)
 	if now-cs.orderedLastSweep >= downlinkPinSweepMS {
 		cs.orderedLastSweep = now
 		for k, f := range cs.orderedFlows {
-			if now-f.lastSeen > downlinkPinIdleMS {
+			// Do not forget an idle flow while its old ordered queue still has
+			// packets: the next packet must not overtake them on another relay.
+			if now-f.lastSeen > downlinkPinIdleMS && (f.worker == nil || len(f.worker.orderedCh) == 0) {
 				delete(cs.orderedFlows, k)
 			}
 		}
@@ -59,7 +61,7 @@ func orderedDownlinkWorker(cs *rawClientSessions, key downlinkUDPKey, now int64)
 			// Do not clear active ordered flows: doing so would move their
 			// subsequent packets to different relays.
 			for k, old := range cs.orderedFlows {
-				if now-old.lastSeen > downlinkPinIdleMS {
+				if now-old.lastSeen > downlinkPinIdleMS && (old.worker == nil || len(old.worker.orderedCh) == 0) {
 					delete(cs.orderedFlows, k)
 				}
 			}
