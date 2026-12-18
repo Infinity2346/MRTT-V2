@@ -232,8 +232,11 @@ func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked boo
 				d.dispatchPacket(q)
 				return
 			}
-			if reply := d.resolvePerAppDNS(q, info.dnsArg); len(reply) > 0 && d.ctx.Err() == nil {
-				_, _ = tun.Write(reply)
+			for _, replyPkt := range d.resolvePerAppDNS(q, info.dnsArg) {
+				if d.ctx.Err() != nil {
+					break
+				}
+				_, _ = tun.Write(replyPkt)
 			}
 			return
 		}
@@ -265,13 +268,19 @@ func noteAppDNSFallback(reason string) {
 	log.Printf("[DNS-APP] %s", reason)
 }
 
-func (d *Dispatcher) resolvePerAppDNS(queryPkt []byte, dnsArg string) []byte {
+// resolvePerAppDNS возвращает один или несколько IPv4-пакетов с ответом:
+// обычно один, а при ответе длиннее MTU — серию IP-фрагментов (см.
+// buildDNSReplyPackets).
+func (d *Dispatcher) resolvePerAppDNS(queryPkt []byte, dnsArg string) [][]byte {
 	if len(queryPkt) < 40 {
 		return nil
 	}
 	chain := d.getAppDNSChain(dnsArg)
 	if chain == nil {
-		return buildDNSServFailPacket(queryPkt)
+		if p := buildDNSServFailPacket(queryPkt); p != nil {
+			return [][]byte{p}
+		}
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(d.ctx, appDNSResolveTimeout)
 	defer cancel()
@@ -280,7 +289,10 @@ func (d *Dispatcher) resolvePerAppDNS(queryPkt []byte, dnsArg string) []byte {
 		if d.ctx.Err() != nil {
 			return nil
 		}
-		return buildDNSServFailPacket(queryPkt)
+		if p := buildDNSServFailPacket(queryPkt); p != nil {
+			return [][]byte{p}
+		}
+		return nil
 	}
 	mtu := int(d.tunMTU.Load())
 	if mtu <= 0 {
@@ -292,7 +304,7 @@ func (d *Dispatcher) resolvePerAppDNS(queryPkt []byte, dnsArg string) []byte {
 	} else if maxPayload > 1472 {
 		maxPayload = 1472
 	}
-	return buildDNSReplyPacket(queryPkt, resp, maxPayload)
+	return buildDNSReplyPackets(queryPkt, resp, maxPayload)
 }
 
 func dnsQuestionEnd(p []byte) int {
@@ -342,7 +354,13 @@ func writeIPv4UDPDNSPacket(queryPkt, dnsPayload []byte) []byte {
 	return out
 }
 
-func buildDNSReplyPacket(queryPkt, resp []byte, maxPayload int) []byte {
+// buildDNSReplyPackets собирает пакет(ы) с ответом приложению в TUN.
+// Ответ, не помещающийся в MTU, уходит IP-фрагментами: ядро Android
+// реконфигурирует их на стороне приложения, поэтому приложение остаётся
+// на своём UDP-запросе. Прежний ответ с флагом TC заставлял клиента
+// повторить запрос по TCP:53, а TCP-запросы не проходят по пути
+// индивидуального DNS и уходили в общий DNS туннеля (утечка выбора DNS).
+func buildDNSReplyPackets(queryPkt, resp []byte, maxPayload int) [][]byte {
 	if maxPayload < 512 {
 		maxPayload = 512
 	}
@@ -350,30 +368,64 @@ func buildDNSReplyPacket(queryPkt, resp []byte, maxPayload int) []byte {
 		return nil
 	}
 	if len(resp) <= maxPayload {
-		return writeIPv4UDPDNSPacket(queryPkt, resp)
+		if p := writeIPv4UDPDNSPacket(queryPkt, resp); p != nil {
+			return [][]byte{p}
+		}
+		return nil
 	}
-	// Ответ не помещается в UDP-пакет TUN: отдаём заголовок и вопрос с флагом TC,
-	// чтобы клиент корректно повторил запрос по TCP, не обрывая RR посередине.
-	qEnd := dnsQuestionEnd(queryPkt)
-	qLen := 0
-	if qEnd > 40 && 12+(qEnd-40) <= maxPayload {
-		qLen = qEnd - 40
+	return fragmentIPv4UDPDNSPacket(queryPkt, resp, maxPayload)
+}
+
+// dnsFragmentID — общий идентификатор для фрагментов одного датаграма.
+var dnsFragmentID atomic.Uint32
+
+// fragmentIPv4UDPDNSPacket режет полный UDP-датаграм на IP-фрагменты
+// размером не более maxPayload (кратно 8 байтам). DF не ставится, а
+// UDP-чексумма остаётся нулевой: в IPv4 это легально, а между приложением
+// и фильтром — только локальный TUN, где пересчёту ничего не мешает.
+func fragmentIPv4UDPDNSPacket(queryPkt, resp []byte, maxPayload int) [][]byte {
+	if len(queryPkt) < 28 || len(resp) < 12 {
+		return nil
 	}
-	trunc := make([]byte, 12+qLen)
-	copy(trunc[:12], resp[:12])
-	trunc[2] |= 0x02 // TC
-	if qLen > 0 {
-		trunc[4] = 0
-		trunc[5] = 1
-		copy(trunc[12:], queryPkt[40:qEnd])
-	} else {
-		trunc[4] = 0
-		trunc[5] = 0
+	dgram := make([]byte, 8+len(resp))
+	// Порты меняем местами — так же, как в writeIPv4UDPDNSPacket.
+	copy(dgram[0:2], queryPkt[22:24])
+	copy(dgram[2:4], queryPkt[20:22])
+	binary.BigEndian.PutUint16(dgram[4:6], uint16(8+len(resp)))
+	copy(dgram[8:], resp)
+
+	chunk := maxPayload &^ 7 // размер данных фрагмента кратен 8
+	if chunk < 8 {
+		return nil
 	}
-	for i := 6; i < 12; i++ {
-		trunc[i] = 0
+	total := len(dgram)
+	id := uint16(dnsFragmentID.Add(1))
+	var out [][]byte
+	for off := 0; off < total; off += chunk {
+		end := off + chunk
+		if end > total {
+			end = total
+		}
+		pkt := make([]byte, 20+(end-off))
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		binary.BigEndian.PutUint16(pkt[4:6], id)
+		// MF=1 у всех фрагментов, кроме последнего; смещение — в словах по 8 байт.
+		if end < total {
+			pkt[6] = 0x20
+		}
+		fragOff := off / 8
+		pkt[6] |= byte(fragOff >> 8)
+		pkt[7] = byte(fragOff)
+		pkt[8] = 64 // TTL
+		pkt[9] = 17 // UDP
+		copy(pkt[12:16], queryPkt[16:20]) // src = dst запроса
+		copy(pkt[16:20], queryPkt[12:16]) // dst = src запроса
+		binary.BigEndian.PutUint16(pkt[10:12], ipChecksum(pkt[:20]))
+		copy(pkt[20:], dgram[off:end])
+		out = append(out, pkt)
 	}
-	return writeIPv4UDPDNSPacket(queryPkt, trunc)
+	return out
 }
 
 func buildDNSServFailPacket(queryPkt []byte) []byte {

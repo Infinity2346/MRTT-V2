@@ -319,7 +319,8 @@ class RawTunVpnService : VpnService() {
         val transport = setOf(packageName)
         diag(
             "App filters: allowed=${plan.allowed} bypass=${plan.disallowed} " +
-                "dns=${plan.dnsPolicy} dnsExempt=${plan.dnsExempt} transport=$transport"
+                "dns=${plan.dnsPolicy} dnsExempt=${plan.dnsExempt} directExit=${plan.directExit} " +
+                "transport=$transport"
         )
 
         val allowed = plan.allowed

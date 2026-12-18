@@ -321,6 +321,15 @@ func (d *Dispatcher) readLoop() {
 			}
 		}
 
+		// Прямой выход для приложений «Только AdBlock» (см. direct_exit.go):
+		// их DNS перехвачен выше, а обычный трафик, пока включён туннель,
+		// не должен идти через удалённый узел.
+		if d.tunFile != nil && n > 0 && directExit.route(d, buf[:n]) {
+			d.stats.TotalBytesUp.Add(int64(n))
+			d.tunReadCount.Add(1)
+			continue
+		}
+
 		if d.tunFile == nil {
 			d.clientAddr.Store(&addr)
 		}

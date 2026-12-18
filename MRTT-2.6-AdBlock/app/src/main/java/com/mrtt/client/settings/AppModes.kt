@@ -12,8 +12,13 @@ import org.json.JSONObject
  * |----------------|--------------------------|----------------------|
  * | TUNNEL_ADBLOCK | да                       | да                   |
  * | TUNNEL         | да                       | нет                  |
- * | ADBLOCK        | нет                      | да (локальный фильтр)|
+ * | ADBLOCK        | нет (мимо узла)          | да (всегда)          |
  * | DIRECT         | нет                      | нет                  |
+ *
+ * ADBLOCK-приложения входят в VPN-интерфейс, чтобы их DNS перехватывался
+ * и фильтровался при работающем туннеле, но их данные Go-клиент выводит
+ * напрямую, мимо удалённого узла (direct_exit.go) — обещание режима
+ * «без VPN-туннеля» сохраняется.
  */
 internal object AppModes {
     const val TUNNEL_ADBLOCK = "tunnel_adblock"
@@ -46,9 +51,9 @@ internal object AppModes {
         ),
         Option(
             ADBLOCK, "Только AdBlock (без VPN-туннеля)", "AD",
-            "Трафик идёт напрямую, мимо туннеля. Реклама блокируется локальным DNS-фильтром — он включится " +
-                "автоматически. Пока запущен VPN-туннель, Android не позволяет второй VPN, поэтому для этого " +
-                "приложения фильтр не работает — он включится сам сразу после отключения туннеля.",
+            "Трафик идёт напрямую, мимо удалённого узла. Реклама блокируется всегда: пока туннель выключен — " +
+                "локальным DNS-фильтром, а при работающем туннеле — перехватом DNS внутри VPN: запросы " +
+                "приложения фильтруются, но сами данные выходят в сеть напрямую.",
             usesTunnel = false, usesAdBlock = true,
         ),
         Option(
@@ -272,6 +277,12 @@ internal data class AppRoutingPlan(
     val dnsPolicy: DnsPolicyKind,
     /** Пакеты, чьи DNS-запросы внутри туннеля не фильтруются («Только VPN»). */
     val dnsExempt: Set<String>,
+    /**
+     * Приложения «Только AdBlock»: входят в VPN-интерфейс (чтобы их DNS
+     * перехватывался и фильтровался), но их трафик Go-клиент выводит напрямую,
+     * мимо удалённого узла (FLOW_OWNER → direct_exit.go).
+     */
+    val directExit: Set<String> = emptySet(),
 )
 
 /** Итог разбора режимов приложений для локального DNS-фильтра (без VPN-туннеля). */
@@ -320,16 +331,24 @@ internal object AppRouting {
         installed: (String) -> Boolean,
     ): AppRoutingPlan {
         val known = (selected + modes.keys).filter(installed).toSet()
-        // «Только AdBlock» намеренно обходит туннель — это обещание режима («без VPN»).
-        // Android разрешает только один активный VPN, поэтому при работающем туннеле
-        // фильтр и отдельный DNS для таких приложений невозможны: их запросы идут
-        // прямо в сеть, мимо MRTT. Локальный фильтр включается сам после отключения
-        // туннеля (resumeAfterTunnel). Обходят туннель также приложения «Напрямую».
+        // «Только AdBlock» входит в VPN-интерфейс: Android разрешает только один
+        // активный VPN, и без входа в интерфейс DNS-запросы такого приложения
+        // не перехватывались бы при работающем туннеле (блокировка молча
+        // отключалась). Обещание «без VPN» сохраняет Go-клиент: его трафик
+        // завершается локально и уходит напрямую, мимо удалённого узла
+        // (direct_exit.go). Полностью «Напрямую» обходит VPN, как и раньше.
         val inTunnel = known.filter { pkg ->
-            AppModes.effective(pkg, selected, whitelist, modes)?.let(AppModes::usesTunnel) == true
+            AppModes.effective(pkg, selected, whitelist, modes)?.let {
+                AppModes.usesTunnel(it) || AppModes.usesAdBlock(it)
+            } == true
+        }.toSet()
+        val directExit = known.filter { pkg ->
+            AppModes.effective(pkg, selected, whitelist, modes) == AppModes.ADBLOCK
         }.toSet()
         val bypass = known.filter { pkg ->
-            AppModes.effective(pkg, selected, whitelist, modes)?.let { !AppModes.usesTunnel(it) } == true
+            AppModes.effective(pkg, selected, whitelist, modes)?.let {
+                !AppModes.usesTunnel(it) && !AppModes.usesAdBlock(it)
+            } == true
         }.toSet()
         val exempt = inTunnel.filter { modes[it] == AppModes.TUNNEL }.toSet()
         val filtered = inTunnel - exempt
@@ -349,6 +368,7 @@ internal object AppRouting {
             allowed = if (whitelist) inTunnel else null,
             dnsPolicy = policy,
             dnsExempt = exempt,
+            directExit = directExit,
         )
     }
 

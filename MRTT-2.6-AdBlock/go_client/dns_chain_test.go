@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
@@ -348,5 +349,125 @@ func TestDNSChainLeavesTimeForFallback(t *testing.T) {
 	}
 	if len(chain.failedUntil) != 0 {
 		t.Fatal("budget expiration incorrectly changed upstream health")
+	}
+}
+
+// dnsAnswerA — ответ-«A» с заданным TTL поверх нашего вопроса (без сети).
+func dnsAnswerA(query []byte, ttl uint32, ip [4]byte) []byte {
+	resp := append([]byte(nil), query...)
+	resp[2] |= 0x80 // QR
+	resp[3] = 0x80  // RA, rcode 0
+	qEnd := 12
+	for qEnd < len(resp) && resp[qEnd] != 0 {
+		qEnd += int(resp[qEnd]) + 1
+	}
+	qEnd += 5 // нулевая метка + QTYPE + QCLASS
+	binary.BigEndian.PutUint16(resp[6:8], 1)
+	resp = append(resp, 0xC0, 0x0C, 0, 1, 0, 1)
+	ttlBytes := []byte{byte(ttl >> 24), byte(ttl >> 16), byte(ttl >> 8), byte(ttl)}
+	resp = append(resp, ttlBytes...)
+	resp = append(resp, 0, 4)
+	return append(resp, ip[:]...)
+}
+
+// Второй запрос того же имени должен отдаваться из кэша цепочки: без
+// повторного обмена, но с новым ID запроса — иначе приложение отвергнет
+// ответ как чужой.
+func TestDNSChainCachesAnswers(t *testing.T) {
+	var calls atomic.Int32
+	chain := udpChain([]string{"one"}, nil)
+	chain.exchangeFn = func(_ context.Context, _ dnsUpstream, query []byte) ([]byte, error) {
+		calls.Add(1)
+		return dnsAnswerA(query, 60, [4]byte{9, 9, 9, 9}), nil
+	}
+	first := dnsQueryA(111, "cache.example")
+	got1, err := chain.resolve(context.Background(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := dnsQueryA(222, "cache.example")
+	got2, err := chain.resolve(context.Background(), second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream asked %d times, want 1 (second answer from cache)", calls.Load())
+	}
+	if binary.BigEndian.Uint16(got2[0:2]) != 222 {
+		t.Fatal("cached answer must carry the new query ID")
+	}
+	if !bytes.Equal(got1[12:], got2[12:]) {
+		t.Fatal("cached answer payload mismatch")
+	}
+	if !bytes.Equal(got2[len(got2)-4:], []byte{9, 9, 9, 9}) {
+		t.Fatalf("wrong cached answer: %x", got2[len(got2)-4:])
+	}
+}
+
+// Кэш принадлежит конкретной цепочке (конкретному резолверу): ответ одного
+// индивидуального DNS не должен появляться в запросах другого.
+func TestDNSChainCacheIsolatedPerChain(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	chainA := udpChain([]string{"a"}, nil)
+	chainA.exchangeFn = func(_ context.Context, _ dnsUpstream, query []byte) ([]byte, error) {
+		aCalls.Add(1)
+		return dnsAnswerA(query, 60, [4]byte{1, 1, 1, 1}), nil
+	}
+	chainB := udpChain([]string{"b"}, nil)
+	chainB.exchangeFn = func(_ context.Context, _ dnsUpstream, query []byte) ([]byte, error) {
+		bCalls.Add(1)
+		return dnsAnswerA(query, 60, [4]byte{2, 2, 2, 2}), nil
+	}
+	query := dnsQueryA(7, "same.example")
+	if _, err := chainA.resolve(context.Background(), query); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chainA.resolve(context.Background(), query); err != nil {
+		t.Fatal(err)
+	}
+	gotB, err := chainB.resolve(context.Background(), query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aCalls.Load() != 1 {
+		t.Fatalf("chain A asked %d times, want 1", aCalls.Load())
+	}
+	if bCalls.Load() != 1 {
+		t.Fatalf("chain B asked %d times, want 1 (own cache must be empty)", bCalls.Load())
+	}
+	if !bytes.Equal(gotB[len(gotB)-4:], []byte{2, 2, 2, 2}) {
+		t.Fatalf("chain B must answer from its own upstream, got %x", gotB[len(gotB)-4:])
+	}
+}
+
+func TestDNSChainCacheTTLAndKey(t *testing.T) {
+	query := dnsQueryA(1, "ttl.example")
+	ok := dnsAnswerA(query, 30, [4]byte{5, 5, 5, 5})
+	if got := dnsChainCacheTTL(ok); got != 30*time.Second {
+		t.Fatalf("TTL = %v, want 30s", got)
+	}
+	// NXDOMAIN без записей кэшируется коротко (30 с), но кэшируется.
+	nx := append([]byte(nil), query...)
+	nx[2] |= 0x80
+	nx[3] = 0x83 // QR + rcode 3
+	if got := dnsChainCacheTTL(nx); got != 30*time.Second {
+		t.Fatalf("NXDOMAIN TTL = %v, want 30s", got)
+	}
+	// NODATA без SOA — кэшировать нечего.
+	nodata := append([]byte(nil), query...)
+	nodata[2] |= 0x80
+	nodata[3] = 0x80
+	if got := dnsChainCacheTTL(nodata); got != 0 {
+		t.Fatalf("NODATA TTL = %v, want 0 (не кэшируем)", got)
+	}
+	// Ключ зависит от имени/типа/класса, но не от ID и регистра.
+	if dnsChainCacheKey(dnsQueryA(1, "A.example")) != dnsChainCacheKey(dnsQueryA(2, "a.EXAMPLE")) {
+		t.Fatal("cache key must ignore query ID and letter case")
+	}
+	if dnsChainCacheKey(dnsQueryA(1, "a.example")) == dnsChainCacheKey(dnsQueryA(1, "b.example")) {
+		t.Fatal("cache key must differ for different names")
+	}
+	if dnsChainCacheKey([]byte{1, 2, 3}) != "" {
+		t.Fatal("unparseable query must have no cache key")
 	}
 }

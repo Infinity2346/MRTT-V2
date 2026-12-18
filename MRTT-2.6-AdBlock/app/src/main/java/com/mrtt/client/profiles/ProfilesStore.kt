@@ -427,6 +427,39 @@ class ProfilesStore(context: Context) {
             SubscriptionAutoRefreshResult(ok, fail, skipped)
         }
 
+    /**
+     * Возврат пользователя в приложение: подтягиваем изменения владельца подписок
+     * сразу, не дожидаясь часового интервала — правки вроде провайдера или
+     * балансировщика применяются без ручного обновления и перезапуска. Чтобы
+     * частые переключения не порождали запросы, минимальная возраст подписки —
+     * 5 минут (при «при каждом открытии» — без ограничения). «Никогда»
+     * уважается.
+     */
+    suspend fun refreshSubscriptionsOnResume(): SubscriptionAutoRefreshResult =
+        withContext(Dispatchers.IO) {
+            val hours = settings.subscriptionAutoRefreshHours.first()
+            if (hours == SettingsStore.SUB_AUTO_REFRESH_NEVER) {
+                return@withContext SubscriptionAutoRefreshResult(0, 0, 0)
+            }
+            val all = subscriptions.first().filter { it.url.isNotBlank() }
+            if (all.isEmpty()) return@withContext SubscriptionAutoRefreshResult(0, 0, 0)
+
+            val now = System.currentTimeMillis()
+            val minAgeMs = if (hours == SettingsStore.SUB_AUTO_REFRESH_EVERY_OPEN) {
+                0L
+            } else {
+                5 * 60_000L
+            }
+            val due = all.filter { now - it.lastSyncAt >= minAgeMs }
+            val skipped = all.size - due.size
+            var ok = 0
+            var fail = 0
+            due.forEach { sub ->
+                if (refreshSubscription(sub.id).isSuccess) ok++ else fail++
+            }
+            SubscriptionAutoRefreshResult(ok, fail, skipped)
+        }
+
     suspend fun isSubscriptionGroup(groupId: String): Boolean {
         if (groupId.isBlank()) return false
         return subscriptions.first().any { it.groupId == groupId }

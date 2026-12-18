@@ -55,6 +55,17 @@ func (u dnsUpstream) String() string {
 	return u.addr
 }
 
+// Кэш ответов цепочки: у каждого резолвера (пресет, кастомный DNS) свой
+// экземпляр dnsChain, поэтому кэш изолирован по построению — ответ одного
+// индивидуального DNS никогда не попадает в запросы другого приложения.
+// Кэшируются только успешные ответы (rcode 0/NXDOMAIN) с уважением TTL.
+const dnsChainCacheMax = 256
+
+type dnsChainCacheEntry struct {
+	resp  []byte
+	until time.Time
+}
+
 type dnsChain struct {
 	label       string
 	upstreams   []dnsUpstream
@@ -64,6 +75,10 @@ type dnsChain struct {
 	mu          sync.Mutex
 	failedUntil map[int]time.Time
 	announced   map[int]bool // уже писали в лог, что перешли на этот сервер
+
+	// Кэш ответов защищён тем же mu: записи короткие, критическая секция
+	// не удерживается во время сетевого обмена.
+	cache map[string]dnsChainCacheEntry
 
 	// exchangeFn подменяется в тестах.
 	exchangeFn func(ctx context.Context, u dnsUpstream, query []byte) ([]byte, error)
@@ -75,9 +90,119 @@ func newDNSChain(label string, upstreams []dnsUpstream) *dnsChain {
 		upstreams:   upstreams,
 		failedUntil: map[int]time.Time{},
 		announced:   map[int]bool{},
+		cache:       map[string]dnsChainCacheEntry{},
 	}
 	c.exchangeFn = c.exchange
 	return c
+}
+
+// dnsChainCacheKey — ключ кэша: ровно один вопрос запроса (имя в нижнем
+// регистре, тип, класс). Случайный ID и регистр имени не входят в ключ:
+// ID подставляется в ответ заново при выдаче из кэша.
+func dnsChainCacheKey(query []byte) string {
+	var p dnsmessage.Parser
+	if _, err := p.Start(query); err != nil {
+		return ""
+	}
+	qs, err := p.AllQuestions()
+	if err != nil || len(qs) != 1 {
+		return ""
+	}
+	q := qs[0]
+	return strings.ToLower(q.Name.String()) + "|" + strconv.Itoa(int(q.Type)) + "|" + strconv.Itoa(int(q.Class))
+}
+
+// dnsChainCacheTTL — минимальный TTL из записей ответа (без OPT), зажатый
+// в разумные пределы. 0 — кэшировать нельзя (нет записей и это не NXDOMAIN).
+func dnsChainCacheTTL(resp []byte) time.Duration {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(resp)
+	if err != nil {
+		return 0
+	}
+	if _, err := p.AllQuestions(); err != nil {
+		return 0
+	}
+	var min uint32
+	seen := false
+	consider := func(ttl uint32) {
+		if !seen || ttl < min {
+			min, seen = ttl, true
+		}
+	}
+	if answers, err := p.AllAnswers(); err == nil {
+		for _, r := range answers {
+			if r.Header.Type != dnsmessage.TypeOPT {
+				consider(r.Header.TTL)
+			}
+		}
+	}
+	if authorities, err := p.AllAuthorities(); err == nil {
+		for _, r := range authorities {
+			if r.Header.Type != dnsmessage.TypeOPT {
+				consider(r.Header.TTL)
+			}
+		}
+	}
+	if !seen {
+		if hdr.RCode == dnsmessage.RCodeNameError {
+			return 30 * time.Second
+		}
+		return 0
+	}
+	d := time.Duration(min) * time.Second
+	if d < 5*time.Second {
+		d = 5 * time.Second
+	}
+	if d > time.Hour {
+		d = time.Hour
+	}
+	return d
+}
+
+// cacheGet выдаёт копию ответа с ID, подставленным из свежего запроса.
+func (c *dnsChain) cacheGet(key string, query []byte) []byte {
+	if key == "" || len(query) < 2 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.cache[key]
+	if !ok {
+		return nil
+	}
+	if !time.Now().Before(e.until) {
+		delete(c.cache, key)
+		return nil
+	}
+	out := make([]byte, len(e.resp))
+	copy(out, e.resp)
+	out[0], out[1] = query[0], query[1]
+	return out
+}
+
+func (c *dnsChain) cachePut(key string, resp []byte, ttl time.Duration) {
+	if key == "" || ttl <= 0 || len(resp) < 12 {
+		return
+	}
+	stored := make([]byte, len(resp))
+	copy(stored, resp)
+	until := time.Now().Add(ttl)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.cache) >= dnsChainCacheMax {
+		for k, e := range c.cache {
+			if !time.Now().Before(e.until) {
+				delete(c.cache, k)
+			}
+		}
+		if len(c.cache) >= dnsChainCacheMax {
+			// Переполнение — безопаснее сбросить весь кэш, чем вытеснять
+			// по времени (LRU здесь не критичен).
+			c.cache = map[string]dnsChainCacheEntry{}
+		}
+	}
+	c.cache[key] = dnsChainCacheEntry{resp: stored, until: until}
 }
 
 // order — индексы серверов в порядке попыток: живые по приоритету, затем
@@ -128,6 +253,13 @@ func (c *dnsChain) resolve(ctx context.Context, query []byte) ([]byte, error) {
 	if len(c.upstreams) == 0 {
 		return nil, errors.New("dns: нет серверов")
 	}
+	cacheKey := dnsChainCacheKey(query)
+	if cached := c.cacheGet(cacheKey, query); cached != nil {
+		return cached, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var lastErr error
 	order := c.order(time.Now())
 	for position, i := range order {
@@ -156,6 +288,8 @@ func (c *dnsChain) resolve(ctx context.Context, query []byte) ([]byte, error) {
 			continue
 		}
 		c.markOK(i)
+		// SERVFAIL/REFUSED отсеяны валидацией — здесь только rcode 0/NXDOMAIN.
+		c.cachePut(cacheKey, resp, dnsChainCacheTTL(resp))
 		return resp, nil
 	}
 	return nil, fmt.Errorf("dns: ни один сервер не ответил: %w", lastErr)

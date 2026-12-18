@@ -141,7 +141,7 @@ func main() {
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if !strings.Contains(line, "error:tunnel stopped") && !strings.HasPrefix(line, "HTTP_PING|") &&
-				!strings.HasPrefix(line, "DNS_OWNER_ANSWER|") {
+				!strings.HasPrefix(line, "DNS_OWNER_ANSWER|") && !strings.HasPrefix(line, "FLOW_OWNER_ANSWER|") {
 				log.Printf("[STDIN] %s", line)
 			}
 			switch {
@@ -180,6 +180,14 @@ func main() {
 				handleTurnCredsStdinLine(line)
 			case strings.HasPrefix(line, "DNS_OWNER_ANSWER|"):
 				adblockAnswerOwner(strings.TrimPrefix(line, "DNS_OWNER_ANSWER|"))
+			case line == "DIRECT_EXIT_ON":
+				directExitEnabled.Store(true)
+				log.Printf("[DIRECT] Прямой выход включён: приложения «Только AdBlock» фильтруются без туннеля")
+			case line == "DIRECT_EXIT_OFF":
+				directExitEnabled.Store(false)
+				log.Printf("[DIRECT] Прямой выход выключен")
+			case strings.HasPrefix(line, "FLOW_OWNER_ANSWER|"):
+				directExit.answerOwner(strings.TrimPrefix(line, "FLOW_OWNER_ANSWER|"))
 			}
 		}
 	}()

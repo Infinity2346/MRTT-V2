@@ -105,16 +105,17 @@ func TestIsPrivateOrLocalDNSAddr(t *testing.T) {
 	}
 }
 
-func TestBuildDNSReplyPacketAndTruncation(t *testing.T) {
+func TestBuildDNSReplyPacketsAndFragmentation(t *testing.T) {
 	src := [4]byte{10, 77, 0, 2}
 	dst := [4]byte{1, 1, 1, 1}
 	q := buildTestDNSQuery("gemini.google.com", 0x4242, src, dst, 54321, 0)
 	resp := (&fakeDNS{ip: net.ParseIP("203.0.113.7").To4(), mode: "answer"}).reply(q[28:])
 
-	pkt := buildDNSReplyPacket(q, resp, 1252)
-	if pkt == nil {
-		t.Fatal("expected non-nil DNS reply packet")
+	pkts := buildDNSReplyPackets(q, resp, 1252)
+	if len(pkts) != 1 {
+		t.Fatalf("expected single reply packet, got %d", len(pkts))
 	}
+	pkt := pkts[0]
 	if !bytes.Equal(pkt[12:16], dst[:]) || !bytes.Equal(pkt[16:20], src[:]) {
 		t.Fatalf("expected swapped IPs, got src=%v dst=%v", pkt[12:16], pkt[16:20])
 	}
@@ -129,27 +130,75 @@ func TestBuildDNSReplyPacketAndTruncation(t *testing.T) {
 		t.Fatal("DNS payload mismatch")
 	}
 
-	// Слишком длинный ответ должен урезаться до заголовка + вопроса с флагом TC.
+	// Слишком длинный ответ уходит IP-фрагментами, а не обрезается с TC:
+	// приложение должно получить ответ целиком, оставаясь на UDP.
 	huge := make([]byte, 2000)
 	copy(huge, resp)
-	trunc := buildDNSReplyPacket(q, huge, 512)
-	if trunc == nil || len(trunc) > 28+512 {
-		t.Fatalf("truncated reply invalid length: %v", len(trunc))
+	frags := buildDNSReplyPackets(q, huge, 512)
+	if len(frags) < 2 {
+		t.Fatalf("expected multiple fragments, got %d", len(frags))
 	}
-	if trunc[30]&0x02 == 0 {
-		t.Fatal("expected TC flag set on truncated reply")
+	var reassembled []byte
+	var idSeen uint16
+	expectedOff := 0
+	for i, f := range frags {
+		if len(f) > 20+512 {
+			t.Fatalf("fragment %d too big: %d", i, len(f))
+		}
+		if f[6]&0x40 != 0 {
+			t.Fatal("DF must be clear on fragments")
+		}
+		off := (int(f[6]&0x1f)<<8 | int(f[7])) * 8
+		if off != expectedOff {
+			t.Fatalf("fragment %d offset %d, want %d", i, off, expectedOff)
+		}
+		mf := f[6]&0x20 != 0
+		if i < len(frags)-1 && !mf {
+			t.Fatalf("fragment %d must have MF set", i)
+		}
+		if i == len(frags)-1 && mf {
+			t.Fatal("last fragment must not have MF")
+		}
+		if i == 0 {
+			idSeen = binary.BigEndian.Uint16(f[4:6])
+		} else if binary.BigEndian.Uint16(f[4:6]) != idSeen {
+			t.Fatal("all fragments must share one IP ID")
+		}
+		if f[9] != 17 {
+			t.Fatal("fragments must carry UDP protocol")
+		}
+		if ipChecksum(f[:20]) != 0 {
+			t.Fatalf("fragment %d has invalid header checksum", i)
+		}
+		if !bytes.Equal(f[12:16], dst[:]) || !bytes.Equal(f[16:20], src[:]) {
+			t.Fatalf("fragment %d has wrong IPs", i)
+		}
+		reassembled = append(reassembled, f[20:]...)
+		expectedOff += len(f) - 20
 	}
-	if binary.BigEndian.Uint16(trunc[32:34]) != 1 ||
-		binary.BigEndian.Uint16(trunc[34:36]) != 0 ||
-		binary.BigEndian.Uint16(trunc[36:38]) != 0 ||
-		binary.BigEndian.Uint16(trunc[38:40]) != 0 {
-		t.Fatal("expected QDCOUNT=1 and AN/NS/AR=0 on truncated reply")
+	if len(reassembled) != 8+len(huge) {
+		t.Fatalf("reassembled length %d, want %d", len(reassembled), 8+len(huge))
+	}
+	if binary.BigEndian.Uint16(reassembled[4:6]) != uint16(8+len(huge)) {
+		t.Fatal("UDP length in reassembled datagram is wrong")
+	}
+	if !bytes.Equal(reassembled[8:], huge) {
+		t.Fatal("reassembled DNS payload mismatch")
 	}
 
 	sf := buildDNSServFailPacket(q)
 	if sf == nil || sf[31]&0x0f != 2 || ipChecksum(sf[:20]) != 0 {
 		t.Fatalf("expected valid SERVFAIL reply")
 	}
+}
+
+// mustSingleDNSReply — для ответов, которые гарантированно помещаются в MTU.
+func mustSingleDNSReply(t *testing.T, pkts [][]byte) []byte {
+	t.Helper()
+	if len(pkts) != 1 {
+		t.Fatalf("expected exactly one reply packet, got %d", len(pkts))
+	}
+	return pkts[0]
 }
 
 func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
@@ -199,19 +248,19 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 	q := buildTestDNSQuery("gemini.google.com", 0x1111, [4]byte{10, 77, 0, 2}, [4]byte{1, 1, 1, 1}, 50100, 0)
 
 	// 1. Xbox DNS (публичный) должен идти через туннель (direct=false).
-	reply := d.resolvePerAppDNS(q, "xbox")
+	reply := mustSingleDNSReply(t, d.resolvePerAppDNS(q, "xbox"))
 	if reply == nil || len(reply) < 32 || !bytes.Equal(reply[len(reply)-4:], []byte{203, 0, 113, 42}) {
 		t.Fatalf("expected 203.0.113.42 from xbox override, got %x", reply)
 	}
 
 	// 2. Операторский DNS (-dns-fallback, даже с публичным IP) идёт напрямую (direct=true).
-	opReply := d.resolvePerAppDNS(q, "operator")
+	opReply := mustSingleDNSReply(t, d.resolvePerAppDNS(q, "operator"))
 	if opReply == nil || !bytes.Equal(opReply[len(opReply)-4:], []byte{198, 51, 100, 9}) {
 		t.Fatalf("expected 198.51.100.9 from operator DNS, got %x", opReply)
 	}
 
 	// 3. Локальный LAN DNS (192.168.1.53) идёт напрямую (direct=true).
-	lanReply := d.resolvePerAppDNS(q, "custom:192.168.1.53")
+	lanReply := mustSingleDNSReply(t, d.resolvePerAppDNS(q, "custom:192.168.1.53"))
 	if lanReply == nil || !bytes.Equal(lanReply[len(lanReply)-4:], []byte{192, 168, 1, 99}) {
 		t.Fatalf("expected 192.168.1.99 from LAN DNS, got %x", lanReply)
 	}
@@ -235,7 +284,7 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 
 	// 4. При отказе выбранного DNS возвращается SERVFAIL, без отката на ISP DNS.
 	ispBefore := ispSrv.count.Load()
-	failReply := d.resolvePerAppDNS(q, "custom:198.18.0.1")
+	failReply := mustSingleDNSReply(t, d.resolvePerAppDNS(q, "custom:198.18.0.1"))
 	if failReply == nil || failReply[31]&0x0f != 2 {
 		t.Fatalf("expected SERVFAIL on refused override, got %x", failReply)
 	}
@@ -246,7 +295,7 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 	// 5. Без активного httpProxy публичный override не утекает напрямую.
 	dNoProxy := NewDispatcherPendingTUN(ctx, NewStats())
 	defer dNoProxy.Shutdown()
-	noProxyReply := dNoProxy.resolvePerAppDNS(q, "xbox")
+	noProxyReply := mustSingleDNSReply(t, dNoProxy.resolvePerAppDNS(q, "xbox"))
 	if noProxyReply == nil || noProxyReply[31]&0x0f != 2 {
 		t.Fatalf("expected SERVFAIL when tunnel proxy is absent, got %x", noProxyReply)
 	}

@@ -764,6 +764,7 @@ object TunnelManager {
                 adBlockEnabled = adBlockOn
                 if (!adBlockOn) AdBlockVpnService.stop(appContext)
                 dnsExemptPackages = appPlan?.dnsExempt ?: emptySet()
+                directExitPackages = appPlan?.directExit ?: emptySet()
                 val dnsOverrides = runCatching { AppDns.parse(SettingsStore(context).appDns.first()) }
                     .getOrDefault(emptyMap())
                 appDnsOverrides = dnsOverrides
@@ -816,6 +817,8 @@ object TunnelManager {
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
                 writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
                 writeGoCommand(if (appDnsOverrides.isNotEmpty()) "APP_DNS_ON" else "APP_DNS_OFF")
+                // Прямой выход: пока он выключен, Go не перехватывает ни один поток.
+                writeGoCommand(if (directExitPackages.isNotEmpty()) "DIRECT_EXIT_ON" else "DIRECT_EXIT_OFF")
                 if (appDnsOverrides.isNotEmpty()) {
                     // Стартовая точка диагностики отдельного DNS: строка видна всегда.
                     updateLog(
@@ -984,6 +987,15 @@ object TunnelManager {
                     }
                     if (lineTrim.startsWith("DNS_OWNER|")) {
                         answerDnsOwner(lineTrim, observedProcess)
+                        return@forEachLine
+                    }
+                    if (lineTrim.startsWith("FLOW_OWNER|")) {
+                        // Вспрос о владельце нового потока идёт вне читателя лога:
+                        // волна новых соединений (загрузка страницы) не должна
+                        // блокировать разбор остальных строк.
+                        flowOwnerExecutor.execute {
+                            runCatching { answerFlowOwner(lineTrim, observedProcess) }
+                        }
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("[DNS-APP]")) {
@@ -2194,6 +2206,19 @@ object TunnelManager {
     @Volatile
     private var dnsExemptPackages: Set<String> = emptySet()
 
+    /**
+     * Пакеты режима «Только AdBlock»: входят в VPN-интерфейс (чтобы их DNS
+     * перехватывался и фильтровался), но их трафик Go-клиент выводит напрямую,
+     * мимо удалённого узла. Пусто — прямой выход выключен.
+     */
+    @Volatile
+    private var directExitPackages: Set<String> = emptySet()
+
+    /** Пул ответов на FLOW_OWNER: волна новых соединений не должна ждать читателя лога. */
+    private val flowOwnerExecutor = java.util.concurrent.Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "mrtt-flow-owner").apply { isDaemon = true }
+    }
+
     /** Момент последней диагностики неудачного поиска UID для DNS (не чаще раза в 30 с). */
     @Volatile
     private var dnsOwnerDiagAtMs = 0L
@@ -2284,7 +2309,15 @@ object TunnelManager {
         writeGoCommand(answer, proc)
     }
 
-    private fun resolveUdpOwnerPackages(fields: List<String>): Array<String>? {
+    private fun resolveUdpOwnerPackages(fields: List<String>): Array<String>? =
+        resolveOwnerPackages(fields, android.system.OsConstants.IPPROTO_UDP)
+
+    /**
+     * Владелец сокета по UID (API 29+): fields = [заголовок, id, src, sport, dst, dport, …].
+     * Точный поиск, затем повтор только по локальному порту — ядро Android
+     * (баг aosp/755889) для sendto-сокетов держит локальный адрес 0.0.0.0.
+     */
+    private fun resolveOwnerPackages(fields: List<String>, proto: Int): Array<String>? {
         if (fields.size < 6 || android.os.Build.VERSION.SDK_INT < 29) return null
         return runCatching {
             val ctx = lastContext?.get() ?: return@runCatching null
@@ -2295,7 +2328,7 @@ object TunnelManager {
             val dst = java.net.InetAddress.getByName(fields[4])
             val remote = InetSocketAddress(dst, dport)
             var uid = cm.getConnectionOwnerUid(
-                android.system.OsConstants.IPPROTO_UDP,
+                proto,
                 InetSocketAddress(src, sport),
                 remote,
             )
@@ -2304,7 +2337,7 @@ object TunnelManager {
                 // локальный адрес 0.0.0.0, и точное сравнение не находит владельца.
                 // Повторяем поиск только по локальному порту (wildcard 0.0.0.0).
                 uid = cm.getConnectionOwnerUid(
-                    android.system.OsConstants.IPPROTO_UDP,
+                    proto,
                     InetSocketAddress(java.net.InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), sport),
                     remote,
                 )
@@ -2312,6 +2345,32 @@ object TunnelManager {
             if (uid < 0) return@runCatching null
             ctx.packageManager.getPackagesForUid(uid)
         }.getOrNull()
+    }
+
+    /**
+     * Go-движок спрашивает владельца нового потока: «FLOW_OWNER|id|src|sport|dst|dport|proto».
+     * Прямой выход разрешён, только если ВСЕ пакеты UID-а — «Только AdBlock»:
+     * при смешанном UID (общий uid с приложением в туннеле) поток уходит в
+     * туннель — ошибка всегда в безопасную сторону, утечки прямого выхода нет.
+     */
+    private fun answerFlowOwner(line: String, proc: Process) {
+        val fields = line.split('|')
+        val id = fields.getOrNull(1) ?: return
+        val packages = resolveFlowOwnerPackages(fields)
+        val direct = packages != null &&
+            packages.isNotEmpty() &&
+            directExitPackages.isNotEmpty() &&
+            packages.all { it in directExitPackages }
+        writeGoCommand(if (direct) "FLOW_OWNER_ANSWER|$id|direct" else "FLOW_OWNER_ANSWER|$id|tunnel", proc)
+    }
+
+    private fun resolveFlowOwnerPackages(fields: List<String>): Array<String>? {
+        val proto = fields.getOrNull(6)?.toIntOrNull() ?: return null
+        return when (proto) {
+            android.system.OsConstants.IPPROTO_TCP,
+            android.system.OsConstants.IPPROTO_UDP -> resolveOwnerPackages(fields, proto)
+            else -> null
+        }
     }
 
     /** Одна строка-команда в stdin Go-процесса. false — процесса нет или запись не удалась. */
