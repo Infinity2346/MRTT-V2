@@ -43,7 +43,8 @@ func (f *fakeTunDevice) packets() [][]byte {
 // pseudoChecksum — TCP/UDP контрольная сумма с псевдозаголовком IPv4.
 func pseudoChecksum(ipHdr, segment []byte) uint16 {
 	var sum uint32
-	for i := 0; i < 4; i += 2 {
+	// Псевдозаголовок: src (12..16) И dst (16..20) — оба адреса.
+	for i := 0; i < 8; i += 2 {
 		sum += uint32(binary.BigEndian.Uint16(ipHdr[12+i : 14+i]))
 	}
 	sum += uint32(ipHdr[9])
