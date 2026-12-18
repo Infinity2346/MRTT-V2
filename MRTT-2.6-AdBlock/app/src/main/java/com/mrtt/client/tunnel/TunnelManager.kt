@@ -816,6 +816,15 @@ object TunnelManager {
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
                 writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
                 writeGoCommand(if (appDnsOverrides.isNotEmpty()) "APP_DNS_ON" else "APP_DNS_OFF")
+                if (appDnsOverrides.isNotEmpty()) {
+                    // Стартовая точка диагностики отдельного DNS: строка видна всегда.
+                    updateLog(
+                        "dns_app_started",
+                        "[DNS-APP] Отдельные DNS приложений: ${appDnsOverrides.size} — ${appDnsOverrides.keys.joinToString()}",
+                        2,
+                        false,
+                    )
+                }
 
             } catch (e: kotlinx.coroutines.CancellationException) {
                 if (!isSwitching) {
@@ -975,6 +984,13 @@ object TunnelManager {
                     }
                     if (lineTrim.startsWith("DNS_OWNER|")) {
                         answerDnsOwner(lineTrim, observedProcess)
+                        return@forEachLine
+                    }
+                    if (lineTrim.startsWith("[DNS-APP]")) {
+                        // Ключевые строки отдельного DNS показываются всегда —
+                        // без включения подробных логов (диагностика переопределений).
+                        val dnsAppIssue = lineTrim.contains("timeout", true) || lineTrim.contains("не найден", true)
+                        updateLog("dns_app_${lineTrim.hashCode()}", lineTrim, 2, dnsAppIssue)
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("HTTP_PING_RESULT|")) {
@@ -2204,6 +2220,17 @@ object TunnelManager {
     fun setAppDnsOverrides(overrides: Map<String, String>) {
         appDnsOverrides = overrides
         writeGoCommand(if (overrides.isNotEmpty()) "APP_DNS_ON" else "APP_DNS_OFF")
+        // Тот же ключ «dns_app_started» — строка обновляется на месте в логе.
+        updateLog(
+            "dns_app_started",
+            if (overrides.isNotEmpty()) {
+                "[DNS-APP] Отдельные DNS приложений: ${overrides.size} — ${overrides.keys.joinToString()}"
+            } else {
+                "[DNS-APP] Отдельные DNS приложений выключены"
+            },
+            2,
+            false,
+        )
     }
 
     /**

@@ -48,6 +48,7 @@ var (
 func init() {
 	if os.Getenv("MRTT_APP_DNS") != "" {
 		appDNSEnabled.Store(true)
+		log.Printf("[DNS-APP] Переопределения DNS приложений включены (env MRTT_APP_DNS)")
 	}
 }
 

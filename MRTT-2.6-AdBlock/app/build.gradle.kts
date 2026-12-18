@@ -37,7 +37,7 @@ android {
         applicationId = "app.mrtt"
         minSdk = 28
         targetSdk = 35
-        versionCode = 301
+        versionCode = 302
         versionName = "2.6.1"
         buildConfigField("String", "EXPECTED_SIGNER_SHA256", "\"$expectedSignerSha256\"")
 

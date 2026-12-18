@@ -165,6 +165,7 @@ func main() {
 				adblockSetEnabled(false)
 			case line == "APP_DNS_ON":
 				setAppDNSEnabled(true)
+				log.Printf("[DNS-APP] Команда APP_DNS_ON получена — отдельный DNS приложений включён")
 			case line == "APP_DNS_OFF":
 				setAppDNSEnabled(false)
 			case line == "STOP":
