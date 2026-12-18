@@ -266,12 +266,18 @@ func (r *directExitRouter) gvisorStatsLocked() string {
 	}
 	s := r.stack.s.Stats()
 	return fmt.Sprintf(
-		"gvisor=ip{recv=%d ok=%d mal=%d srcInv=%d dstInv=%d} tcp{ok=%d bad=%d sent=%d rst=%d}",
+		"gvisor=ip{recv=%d ok=%d deliv=%d mal=%d srcInv=%d dstInv=%d iptIn=%d} "+
+			"l4{malformed=%d} tcp{ok=%d bad=%d sent=%d sendErr=%d rst=%d fwdDrop=%d} "+
+			"nicTx=%d drop=%d",
 		s.IP.PacketsReceived.Value(), s.IP.ValidPacketsReceived.Value(),
+		s.IP.PacketsDelivered.Value(),
 		s.IP.MalformedPacketsReceived.Value(), s.IP.InvalidSourceAddressesReceived.Value(),
-		s.IP.InvalidDestinationAddressesReceived.Value(),
+		s.IP.InvalidDestinationAddressesReceived.Value(), s.IP.IPTablesInputDropped.Value(),
+		s.NICs.MalformedL4RcvdPackets.Value(),
 		s.TCP.ValidSegmentsReceived.Value(), s.TCP.InvalidSegmentsReceived.Value(),
-		s.TCP.SegmentsSent.Value(), s.TCP.ResetsSent.Value())
+		s.TCP.SegmentsSent.Value(), s.TCP.SegmentSendErrors.Value(),
+		s.TCP.ResetsSent.Value(), s.TCP.ForwardMaxInFlightDrop.Value(),
+		s.NICs.Tx.Packets.Value(), s.DroppedPackets.Value())
 }
 
 func TestDirectExitFragmentFollowsDirectFlow(t *testing.T) {
