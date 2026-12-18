@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -233,10 +235,43 @@ func TestDirectExitDirectFlowAnswersWithSynAck(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("нет SYN-ACK от стека; записано пакетов: %d", len(tun.packets()))
+			t.Fatalf("нет SYN-ACK от стека; tun=%d; injected=%d; stackErr=%v; flows=%s; %s",
+				len(tun.packets()), r.injectCount.Load(), r.stackErr, r.flowStatesLocked(), r.gvisorStatsLocked())
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+}
+
+// flowStatesLocked — состояния потоков для диагностики падения теста.
+func (r *directExitRouter) flowStatesLocked() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	parts := make([]string, 0, len(r.flows))
+	for k, f := range r.flows {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, f.state))
+	}
+	if len(parts) == 0 {
+		return "flows=none"
+	}
+	return "flows[" + strings.Join(parts, ",") + "]"
+}
+
+// gvisorStatsLocked — счётчики gvisor: по ним видно, на каком этапе пакет
+// приложения умирает (вход / парсинг / доставка / TCP / отправка).
+func (r *directExitRouter) gvisorStatsLocked() string {
+	r.stackMu.Lock()
+	defer r.stackMu.Unlock()
+	if r.stack == nil {
+		return "gvisor=not-created"
+	}
+	s := r.stack.s.Stats()
+	return fmt.Sprintf(
+		"gvisor=ip{recv=%d ok=%d mal=%d srcInv=%d dstInv=%d} tcp{ok=%d bad=%d sent=%d rst=%d}",
+		s.IP.PacketsReceived.Value(), s.IP.ValidPacketsReceived.Value(),
+		s.IP.MalformedPacketsReceived.Value(), s.IP.InvalidSourceAddressesReceived.Value(),
+		s.IP.InvalidDestinationAddressesReceived.Value(),
+		s.TCP.ValidSegmentsReceived.Value(), s.TCP.InvalidSegmentsReceived.Value(),
+		s.TCP.SegmentsSent.Value(), s.TCP.ResetsSent.Value())
 }
 
 func TestDirectExitFragmentFollowsDirectFlow(t *testing.T) {

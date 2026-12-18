@@ -110,6 +110,9 @@ type directExitRouter struct {
 	stackMu  sync.Mutex
 	stack    *gvisorDirectStack
 	stackErr error
+
+	// Сколько пакетов реально ушло в gvisor-стек (диагностика тестов).
+	injectCount atomic.Int64
 }
 
 var directExit = &directExitRouter{
@@ -357,6 +360,7 @@ func (r *directExitRouter) sweepLocked(now time.Time) {
 // injectDirect передаёт пакет в gvisor-стек (лениво поднимая его). Вызывается
 // только из injector-горутины потока.
 func (r *directExitRouter) injectDirect(d *Dispatcher, pkt []byte) {
+	r.injectCount.Add(1)
 	r.stackMu.Lock()
 	st := r.stack
 	r.stackMu.Unlock()
