@@ -10,7 +10,11 @@ func testDownlinkWorkers(ages ...time.Duration) (*rawRouter, []*downlinkWorker) 
 	now := time.Now()
 	workers := make([]*downlinkWorker, len(ages))
 	for i, age := range ages {
-		workers[i] = &downlinkWorker{}
+		workers[i] = &downlinkWorker{
+			sendCh:    make(chan []byte, 16),
+			prioCh:    make(chan []byte, 16),
+			orderedCh: make(chan []byte, 16),
+		}
 		workers[i].noteRx(now.Add(-age))
 	}
 	r := &rawRouter{sessions: map[string]*rawClientSessions{"10.0.0.2": {workers: append([]*downlinkWorker(nil), workers...)}}}

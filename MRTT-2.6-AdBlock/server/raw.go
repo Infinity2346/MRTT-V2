@@ -80,8 +80,7 @@ type downlinkWorker struct {
 	deviceID  string
 	sendCh    chan []byte
 	prioCh    chan []byte
-	orderedCh chan []byte
-	orderedMu sync.Mutex
+	orderedCh chan []byte // initialized before run; never replaced
 	stopCh    chan struct{}
 	done      chan struct{}
 	mu        sync.Mutex
@@ -225,23 +224,19 @@ func (w *downlinkWorker) tryEnqueue(pkt []byte, prio bool) bool {
 // другой worker: это сохраняет порядок TCP/QUIC и не создаёт head-of-line
 // блокировку для остальных клиентов.
 func (w *downlinkWorker) enqueueOrdered(pkt []byte) bool {
-	if w == nil || w.failed.Load() {
+	if w == nil {
 		return false
 	}
+	// Keep mu locked through the nonblocking send. stop() uses the same mutex
+	// to mark the worker closed and to stop its writer; otherwise it could win
+	// the race after the closed check and leave this packet without a reader.
 	w.mu.Lock()
-	closed := w.closed
-	w.mu.Unlock()
-	if closed {
+	defer w.mu.Unlock()
+	if w.closed || w.failed.Load() || w.orderedCh == nil {
 		return false
 	}
-	w.orderedMu.Lock()
-	if w.orderedCh == nil {
-		w.orderedCh = make(chan []byte, downlinkOrderedBuf)
-	}
-	ch := w.orderedCh
-	w.orderedMu.Unlock()
 	select {
-	case ch <- pkt:
+	case w.orderedCh <- pkt:
 		return true
 	default:
 		return false

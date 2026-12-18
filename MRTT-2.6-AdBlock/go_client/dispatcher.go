@@ -87,25 +87,18 @@ type WorkerSlot struct {
 	ID        int
 	SendCh    chan []byte
 	PrioCh    chan []byte
-	OrderedCh chan []byte
-	orderedMu sync.Mutex
+	OrderedCh chan []byte // инициализируется до старта writer и не меняется
 }
 
 // enqueueOrdered кладёт пакет в FIFO ordered-потока без блокирования
 // dispatcher. Если очередь полна, пакет отбрасывается: перенос на другой
 // worker создал бы reorder, а ожидание заблокировало бы все остальные потоки.
 func (w *WorkerSlot) enqueueOrdered(pkt []byte) bool {
-	if w == nil {
+	if w == nil || w.OrderedCh == nil {
 		return false
 	}
-	w.orderedMu.Lock()
-	if w.OrderedCh == nil {
-		w.OrderedCh = make(chan []byte, orderedQueueBuf)
-	}
-	ch := w.OrderedCh
-	w.orderedMu.Unlock()
 	select {
-	case ch <- pkt:
+	case w.OrderedCh <- pkt:
 		return true
 	default:
 		return false
@@ -238,11 +231,12 @@ func (d *Dispatcher) Shutdown() {
 }
 
 func (d *Dispatcher) Register(w *WorkerSlot) {
-	w.orderedMu.Lock()
+	// Register publishes the slot to dispatchPacket. Initialize the channel
+	// before that publication; the writer and all readers then see one stable
+	// channel without a lazy-initialization race.
 	if w.OrderedCh == nil {
 		w.OrderedCh = make(chan []byte, orderedQueueBuf)
 	}
-	w.orderedMu.Unlock()
 	d.mu.Lock()
 	d.workers = append(d.workers, w)
 	count := len(d.workers)
@@ -435,16 +429,20 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		var orderedWorker *WorkerSlot
 		dispatch, orderedWorker = d.pinner.route(d.workers, pkt, now)
 		if dispatch == udpOrdered {
-			d.mu.Unlock()
+			// enqueueOrdered is nonblocking. Keep d.mu until the send completes:
+			// Unregister must not remove the worker between route selection and
+			// enqueue, otherwise the packet can be accepted by a stopped writer.
 			if orderedWorker == nil || !orderedWorker.enqueueOrdered(pkt) {
 				putPktBuf(pkt)
 				c := d.tunDroppedCount.Add(1)
 				if c == 1 || c%50 == 0 {
 					rawDiagf("readLoop: ordered packet ДРОПНУТ — очередь worker переполнена (дропнуто всего=%d)", c)
 				}
+				d.mu.Unlock()
 				return
 			}
 			d.tunSentCount.Add(1)
+			d.mu.Unlock()
 			return
 		}
 		if dispatch == udpPinned {

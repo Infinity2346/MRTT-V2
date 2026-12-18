@@ -42,7 +42,7 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 	// on the operating system network, so a direct fetch can't reach it.
 	dispatcher := NewDispatcherPendingTUN(ctx, NewStats())
 	defer dispatcher.Shutdown()
-	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 32), PrioCh: make(chan []byte, 32)}
+	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 32), PrioCh: make(chan []byte, 32), OrderedCh: make(chan []byte, 32)}
 	dispatcher.Register(worker)
 	socket := filepath.Join(t.TempDir(), "http.sock")
 	if err := startTunnelFetch(ctx, dispatcher, "10.77.0.2", "", "1300", socket); err != nil {
@@ -116,7 +116,7 @@ func TestDispatcherCountsPacketReadFromTUN(t *testing.T) {
 	defer peer.Close()
 	dispatcher := NewDispatcherPendingTUN(ctx, NewStats())
 	defer dispatcher.Shutdown()
-	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 1), PrioCh: make(chan []byte, 1)}
+	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 1), PrioCh: make(chan []byte, 1), OrderedCh: make(chan []byte, 1)}
 	dispatcher.Register(worker)
 	dispatcher.AttachTUN(tun)
 
