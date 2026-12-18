@@ -8,6 +8,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/header/parse"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // fakeTunDevice — подменный TUN: пишет всё, что стек отправляет приложению.
@@ -265,10 +270,11 @@ func (r *directExitRouter) gvisorStatsLocked() string {
 		return "gvisor=not-created"
 	}
 	s := r.stack.s.Stats()
+	fwdErr, _ := r.stack.tcpFwdErr.Load().(string)
 	return fmt.Sprintf(
 		"gvisor=ip{recv=%d ok=%d deliv=%d mal=%d srcInv=%d dstInv=%d iptIn=%d} "+
 			"l4{malformed=%d} tcp{ok=%d bad=%d sent=%d sendErr=%d rst=%d fwdDrop=%d} "+
-			"nicTx=%d drop=%d",
+			"nicTx=%d drop=%d fwd{hits=%d err=%q} %s",
 		s.IP.PacketsReceived.Value(), s.IP.ValidPacketsReceived.Value(),
 		s.IP.PacketsDelivered.Value(),
 		s.IP.MalformedPacketsReceived.Value(), s.IP.InvalidSourceAddressesReceived.Value(),
@@ -277,7 +283,36 @@ func (r *directExitRouter) gvisorStatsLocked() string {
 		s.TCP.ValidSegmentsReceived.Value(), s.TCP.InvalidSegmentsReceived.Value(),
 		s.TCP.SegmentsSent.Value(), s.TCP.SegmentSendErrors.Value(),
 		s.TCP.ResetsSent.Value(), s.TCP.ForwardMaxInFlightDrop.Value(),
-		s.NICs.Tx.Packets.Value(), s.DroppedPackets.Value())
+		s.NICs.Tx.Packets.Value(), s.DroppedPackets.Value(),
+		r.stack.tcpFwdHits.Load(), fwdErr, synParseReport())
+}
+
+// synParseReport прогоняет тестовый SYN через те же парсеры gvisor, что и
+// боевой путь (parse.IPv4 → parse.TCP → header.TCPValid): если пакет
+// неприемлем для стека, причина видна прямо в падении теста.
+func synParseReport() string {
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(directExitTestSYN()),
+	})
+	defer pkt.DecRef()
+	if !parse.IPv4(pkt) {
+		return "synParse=ipv4-fail"
+	}
+	ih := header.IPv4(pkt.NetworkHeader().Slice())
+	tcpOK := parse.TCP(pkt)
+	th := header.TCP(pkt.TransportHeader().Slice())
+	dataLen := pkt.Data().Size()
+	if !tcpOK || len(th) < header.TCPMinimumSize {
+		return fmt.Sprintf("synParse{ihl=%d total=%d proto=%d more=%v fragOff=%d tcpOK=%v hdrLen=%d dataLen=%d}",
+			ih.HeaderLength(), ih.TotalLength(), ih.TransportProtocol(), ih.More(), ih.FragmentOffset(),
+			tcpOK, len(pkt.TransportHeader().Slice()), dataLen)
+	}
+	off := int(th.DataOffset())
+	csum, csumOK, ok := header.TCPValid(th, func() uint16 { return pkt.Data().Checksum() },
+		uint16(dataLen), ih.SourceAddress(), ih.DestinationAddress(), pkt.RXChecksumValidated)
+	return fmt.Sprintf("synParse{ihl=%d total=%d proto=%d more=%v fragOff=%d tcpOK=%v hdrLen=%d dataLen=%d off=%d csum=%#x csumOK=%v ok=%v rx=%v}",
+		ih.HeaderLength(), ih.TotalLength(), ih.TransportProtocol(), ih.More(), ih.FragmentOffset(),
+		tcpOK, len(pkt.TransportHeader().Slice()), dataLen, off, csum, csumOK, ok, pkt.RXChecksumValidated)
 }
 
 func TestDirectExitFragmentFollowsDirectFlow(t *testing.T) {

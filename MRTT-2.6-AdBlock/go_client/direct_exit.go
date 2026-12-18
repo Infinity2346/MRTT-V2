@@ -417,6 +417,11 @@ type gvisorDirectStack struct {
 	ep           *channel.Endpoint
 	notifyHandle *channel.NotificationHandle
 	egress       func([]byte)
+
+	// Диагностика: срабатывания TCP-форвардера и последняя ошибка
+	// CreateEndpoint (видно в падении теста).
+	tcpFwdHits atomic.Int64
+	tcpFwdErr  atomic.Value // string
 }
 
 func newGvisorDirectStack(local netip.Addr, mtu int, egress func([]byte)) (*gvisorDirectStack, error) {
@@ -457,10 +462,12 @@ func newGvisorDirectStack(local netip.Addr, mtu int, egress func([]byte)) (*gvis
 
 	// TCP приложения → прямой kernel-сокет процесса MRTT (мимо VPN).
 	tcpFwd := tcp.NewForwarder(s, 0, 1024, func(r *tcp.ForwarderRequest) {
+		ds.tcpFwdHits.Add(1)
 		var wq waiter.Queue
 		id := r.ID()
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
+			ds.tcpFwdErr.Store(fmt.Sprintf("%v", err))
 			r.Complete(true) // RST приложению
 			return
 		}
