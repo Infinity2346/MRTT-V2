@@ -1,5 +1,6 @@
 package com.mrtt.client.ui
 
+import android.content.Context
 import com.mrtt.client.BINDING_PORT
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
@@ -78,7 +79,9 @@ import com.mrtt.client.LegacyMrttLink
 import com.mrtt.client.PeerAddress
 import com.mrtt.client.ManagedServer
 import com.mrtt.client.MRTTColors
+import com.mrtt.client.ProfilesStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.material3.DropdownMenuItem
@@ -178,10 +181,19 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             }
                     }
                     exitState = runCatching { loadExits(context, server, list) }.getOrDefault(exitState)
-                    workerLimits = runCatching { loadWorkerLimits(context, server, list) }.getOrDefault(workerLimits)
+                    val loadedLimits = runCatching { loadWorkerLimits(context, server, list) }.getOrNull()
+                    workerLimits = loadedLimits ?: workerLimits
                     if (bindings.values.any { it.isNotEmpty() } || ServerAccountLabels.forServer(server.id).isEmpty()) {
                         runCatching { loadServerAccountLabels(context, server) }
                             .onFailure { err -> if (err is kotlinx.coroutines.CancellationException) throw err }
+                    }
+                    if (loadedLimits != null) {
+                        // Смена аккаунтов/сервиса конфига сразу применяется к локально
+                        // импортированным конфигам этого сервера: без повторного импорта
+                        // свежей ссылки приложение иначе показывает старые данные.
+                        runCatching {
+                            syncLocalProfilesFromAdmin(context, server, bindings, loadedLimits.defaults)
+                        }
                     }
                 }
                 is AdminApiClient.Result.Failure -> {
@@ -1112,6 +1124,36 @@ internal fun serverAccessJson(
     if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
     if (server.dnsDomain.isNotBlank() && server.dnsKey.isNotBlank()) access.put("dns", server.dnsDomain).put("dk", server.dnsKey)
     return access.toString()
+}
+
+/**
+ * Обновляет serverAccess локально импортированных конфигов этого сервера по
+ * свежим привязкам из админ-панели: смена VK/MAX и сервиса по умолчанию сразу
+ * видна в приложении владельца (индикатор, чип «Транспорт», подключение) —
+ * без повторного импорта свежей ссылки. Конфиги без известной привязки и
+ * конфиги других серверов не трогаются.
+ */
+internal suspend fun syncLocalProfilesFromAdmin(
+    context: Context,
+    server: ManagedServer,
+    bindings: Map<String, Map<String, String>>,
+    defaults: Map<String, String>,
+) {
+    if (bindings.isEmpty()) return
+    val profiles = ProfilesStore(context)
+    val list = runCatching { profiles.profiles.first() }.getOrNull() ?: return
+    if (list.isEmpty()) return
+    val serverHost = PeerAddress.host(server.ip).lowercase(Locale.ROOT).removeSurrounding("[", "]")
+    for (profile in list) {
+        if (profile.password.isBlank()) continue
+        val bound = bindings[profile.password] ?: continue
+        val host = PeerAddress.host(profile.peer).lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        if (host != serverHost) continue
+        val access = runCatching { serverAccessJson(server, defaults[profile.password].orEmpty(), bound.keys) }
+            .getOrDefault("")
+        if (access.isBlank() || access == profile.serverAccess) continue
+        runCatching { profiles.saveProfile(profile.copy(serverAccess = access), fromSubscriptionSync = true) }
+    }
 }
 
 @Composable

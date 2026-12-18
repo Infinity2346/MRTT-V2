@@ -475,25 +475,45 @@ class ProfilesStore(context: Context) {
         }
     }
 
-    suspend fun saveProfile(profile: ConnectionProfile, fromSubscriptionSync: Boolean = false) = withContext(Dispatchers.IO) {
+    /** Возвращает id, под которым профиль реально сохранился (при слиянии — id существующего). */
+    suspend fun saveProfile(profile: ConnectionProfile, fromSubscriptionSync: Boolean = false): String = withContext(Dispatchers.IO) {
         if (!fromSubscriptionSync && profile.groupId.isNotBlank() && isSubscriptionGroup(profile.groupId)) {
             val existing = getProfileOnce(profile.id)
             if (existing == null || existing.groupId != profile.groupId) {
                 throw IllegalArgumentException("В папку подписки нельзя добавлять профили вручную")
             }
         }
+        var target = profile
         dataStore.edit { prefs ->
-            val previous = readProfile(prefs, profile.id)
-            val updated = if (previous != null && previous.peer != profile.peer && profile.importedBinding == null) {
-                profile.copy(
-                    serverAccess = profile.serverAccess.takeUnless { it == previous.serverAccess }.orEmpty(),
-                    diagKey = profile.diagKey.takeUnless { it == previous.diagKey }.orEmpty(),
+            // Свежая ссылка на уже импортированный конфиг (тот же адрес и пароль)
+            // обновляет существующий профиль на месте: без дубликатов, и выбранный
+            // конфиг подхватывает новые данные (сервис, привязку) сразу.
+            if (!fromSubscriptionSync && readProfile(prefs, profile.id) == null) {
+                val existing = (prefs[idsKey()] ?: "").split(',').map(String::trim).filter(String::isNotEmpty)
+                    .firstNotNullOfOrNull { id ->
+                        readProfile(prefs, id)?.takeIf { it.peer == profile.peer && it.password == profile.password }
+                    }
+                if (existing != null) {
+                    target = existing.copy(
+                        serverAccess = profile.serverAccess.ifBlank { existing.serverAccess },
+                        diagKey = profile.diagKey.ifBlank { existing.diagKey },
+                        importedBinding = profile.importedBinding,
+                        groupId = if (profile.groupId.isNotBlank()) profile.groupId else existing.groupId,
+                    )
+                }
+            }
+            val previous = readProfile(prefs, target.id)
+            val updated = if (previous != null && previous.peer != target.peer && target.importedBinding == null) {
+                target.copy(
+                    serverAccess = target.serverAccess.takeUnless { it == previous.serverAccess }.orEmpty(),
+                    diagKey = target.diagKey.takeUnless { it == previous.diagKey }.orEmpty(),
                 )
-            } else profile
+            } else target
             writeProfile(prefs, updated)
         }
         // Ссылка с MDTT: сразу сервис по умолчанию и серверная привязка, без ручной настройки.
-        if (profile.serverAccess.isNotBlank()) runCatching { TurnBindings(appContext).adoptServerAccess(profile.id) }
+        if (target.serverAccess.isNotBlank()) runCatching { TurnBindings(appContext).adoptServerAccess(target.id) }
+        target.id
     }
 
     private fun writeProfile(prefs: MutablePreferences, profile: ConnectionProfile) {

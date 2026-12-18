@@ -165,11 +165,11 @@ internal fun MrttProfiles(
                 snack.showSnackbar("Подписка добавлена: ${subscription.name}")
                 return
             }
-            imported.profiles.forEach { store.saveProfile(it) }
+            val savedIds = imported.profiles.map { store.saveProfile(it) }
             input = ""
             adding = false
             if (!running && !connecting && imported.profiles.size == 1) {
-                store.applyProfile(context, imported.profiles.first().id)
+                store.applyProfile(context, savedIds.first())
             }
             snack.showSnackbar("Добавлено профилей: ${imported.profiles.size}")
         } catch (e: CancellationException) {

@@ -722,6 +722,7 @@ class SettingsStore(context: Context) {
         val oldActive = snapshot[stringPreferencesKey("active_connection_profile")]
         val profiles = ProfilesStore(appContext)
         val existing = profiles.profiles.first().map { it.id }.toMutableSet()
+        val remap = mutableMapOf<String, String>()
         for (index in 0 until array.length()) {
             val item = array.optJSONObject(index) ?: continue
             val link = item.optString("link")
@@ -732,11 +733,14 @@ class SettingsStore(context: Context) {
             val group = item.optString("group").takeIf(String::isNotBlank)?.let {
                 profiles.resolveGroupIdForImport(it)
             }.orEmpty()
-            profiles.saveProfile(imported.copy(id = id, name = item.optString("name").ifBlank { imported.name }, groupId = group))
+            val savedId = profiles.saveProfile(imported.copy(id = id, name = item.optString("name").ifBlank { imported.name }, groupId = group))
+            // Слияние с уже существующим конфигом сохраняет профиль под другим id.
+            if (savedId != id) remap[id] = savedId
             existing.add(id)
         }
-        if (oldActive != null && oldActive in existing && currentProfileId.first().isBlank()) {
-            profiles.applyProfile(appContext, oldActive)
+        if (oldActive != null && currentProfileId.first().isBlank()) {
+            val applyId = remap[oldActive] ?: oldActive
+            if (applyId in existing) profiles.applyProfile(appContext, applyId)
         }
         dataStore.edit { it[migratedKey] = true }
     }

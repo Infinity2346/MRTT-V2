@@ -65,6 +65,10 @@ internal fun rememberTransportDetails(profileId: String, endpoint: String): Tran
         details.vkId = vkId
         profiles.transportBindingChanges(profileId).collectLatest {
             val (bindings, access, hasMdtt) = withContext(Dispatchers.IO) {
+                // Если запись привязки отсутствует, а данные доступа в ссылке есть —
+                // создаём её сразу при открытии экрана, чтобы не показывать
+                // «Войдите в MAX» при привязанном на сервере аккаунте.
+                runCatching { TurnBindings(context).healStoredBinding(profileId, endpoint) }
                 val options = runCatching { TurnBindings(context).storedOptions(profileId, endpoint) }
                 val rawAccess = profiles.getProfileOnce(profileId)?.serverAccess.orEmpty()
                 val available = runCatching {

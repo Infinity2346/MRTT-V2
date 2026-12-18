@@ -237,7 +237,24 @@ internal class TurnBindings(context: Context) {
     suspend fun providerForProfile(profileId: String, peer: String): String =
         settings.transportProvider(profileId).first() ?: storedOptions(profileId, peer)?.selected ?: "vk"
 
+    /**
+     * Лечит отсутствующую запись серверной привязки: ссылка конфига уже содержит
+     * данные доступа, но запись не была создана при импорте (или была удалена) —
+     * без неё подключение падает в «свой аккаунт» и просит вход в VK/MAX вручную,
+     * хотя аккаунт привязан на сервере. Вызывается при подключении и при открытии
+     * экрана «Транспорт»; осознанный выбор «Свой аккаунт» (запись есть,
+     * serverSelected = false) не трогается.
+     */
+    suspend fun healStoredBinding(profileId: String, peer: String) {
+        if (profileId.isBlank() || peer.isBlank()) return
+        if (runCatching { storedOptions(profileId, peer) }.getOrNull() != null) return
+        val profile = runCatching { profiles.getProfileOnce(profileId) }.getOrNull() ?: return
+        if (profile.peer != peer || profile.serverAccess.isBlank()) return
+        runCatching { adoptServerAccess(profileId) }
+    }
+
     suspend fun forProfile(profileId: String, peer: String): TurnBindingConfig? {
+        healStoredBinding(profileId, peer)
         val saved = storedOptions(profileId, peer)
         val provider = settings.transportProvider(profileId).first() ?: saved?.selected ?: "vk"
         if (saved?.serverSelected == true) {

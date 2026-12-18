@@ -850,9 +850,11 @@ fun ProfilesTab(
                 Button(
                     onClick = {
                         scope.launch {
-                            profilesStore.saveProfile(profile)
+                            // При слиянии с существующим конфигом saveProfile
+                            // возвращает его id — применять нужно его.
+                            val savedId = profilesStore.saveProfile(profile)
                             if (profile.importedBinding != null || profile.serverAccess.isNotBlank()) {
-                                profilesStore.applyProfile(context, profile.id)
+                                profilesStore.applyProfile(context, savedId)
                                 onProfileApplied()
                             }
                             Toast.makeText(context, "Профиль «${profile.name}» сохранен!", Toast.LENGTH_SHORT).show()

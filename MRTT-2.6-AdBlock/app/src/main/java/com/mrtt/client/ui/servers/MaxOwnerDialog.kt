@@ -209,6 +209,15 @@ internal fun MaxOwnerDialog(
                     Text(if (saved) status else loadError ?: if (pageReady) status else "Загружаем MAX…",
                         Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
                         color = if (!saved && (failure || loadError != null)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                    // «Готово» сразу под статусом, а не под WebView: внизу кнопка
+                    // уходила за край экрана (настройки навигации/клавиатура) и её
+                    // нельзя было нажать на некоторых устройствах.
+                    if (saved) {
+                        Button(
+                            onClick = onClose,
+                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
+                        ) { Text("Готово") }
+                    }
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         key(sessionNonce) {
                         AndroidView(factory = { ctx ->
@@ -290,12 +299,7 @@ internal fun MaxOwnerDialog(
                         }
                         if (!saved && ((!pageReady && loadError == null && !failure) || busy)) CircularProgressIndicator()
                     }
-                    if (saved) {
-                        Button(
-                            onClick = onClose,
-                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-                        ) { Text("Готово") }
-                    } else if (failure || loadError != null) TextButton(onClick = {
+                    if (!saved && (failure || loadError != null)) TextButton(onClick = {
                         if (loadError != null) {
                             pageReady = false
                             loadError = null
