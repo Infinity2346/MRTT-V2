@@ -231,8 +231,8 @@ func TestDirectExitDirectFlowAnswersWithSynAck(t *testing.T) {
 			if flags&0x12 == 0x12 && // SYN+ACK
 				string(p[12:16]) == string(wantSrc) &&
 				string(p[16:20]) == string(wantDst) &&
-				binary.BigEndian.Uint16(p[ihl+2:ihl+4]) == 443 &&
-				binary.BigEndian.Uint16(p[ihl:ihl+2]) == 41000 {
+				binary.BigEndian.Uint16(p[ihl:ihl+2]) == 443 && // sport — сервер
+				binary.BigEndian.Uint16(p[ihl+2:ihl+4]) == 41000 { // dport — приложение
 				found = true
 				break
 			}
@@ -241,8 +241,8 @@ func TestDirectExitDirectFlowAnswersWithSynAck(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("tun=%d inj=%d stackErr=%v %s",
-				len(tun.packets()), r.injectCount.Load(), r.stackErr, r.failureReport())
+			t.Fatalf("tun=%d inj=%d stackErr=%v first=% x %s",
+				len(tun.packets()), r.injectCount.Load(), r.stackErr, firstTCPPacketHex(tun.packets()), r.failureReport())
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -260,6 +260,20 @@ func (r *directExitRouter) flowStatesLocked() string {
 		return "flows=none"
 	}
 	return "flows[" + strings.Join(parts, ",") + "]"
+}
+
+// firstTCPPacketHex — hex первого TCP-пакета из TUN для диагностики фильтра.
+func firstTCPPacketHex(packets [][]byte) string {
+	for _, p := range packets {
+		if len(p) >= 40 && p[0]>>4 == 4 && p[9] == 6 {
+			n := len(p)
+			if n > 60 {
+				n = 60
+			}
+			return fmt.Sprintf("% x", p[:n])
+		}
+	}
+	return "none"
 }
 
 // failureReport — компактный отчёт о месте гибели SYN: счётчик L4-отказов,
