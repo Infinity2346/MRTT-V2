@@ -59,8 +59,9 @@ func testQueuedDownlinkWorkers(n, sendCap, prioCap int) (*rawRouter, []*downlink
 	workers := make([]*downlinkWorker, n)
 	for i := range workers {
 		workers[i] = &downlinkWorker{
-			sendCh: make(chan []byte, sendCap),
-			prioCh: make(chan []byte, prioCap),
+			sendCh:    make(chan []byte, sendCap),
+			prioCh:    make(chan []byte, prioCap),
+			orderedCh: make(chan []byte, sendCap),
 		}
 		workers[i].noteRx(now)
 	}
@@ -83,7 +84,7 @@ func testDownlinkIPv4(proto byte, sport, dport uint16, size int) []byte {
 
 func TestRawDownlinkOverflowFailsOverToFreeWorker(t *testing.T) {
 	r, workers := testQueuedDownlinkWorkers(2, 2, 2)
-	big := testDownlinkIPv4(6, 443, 50000, 1300)
+	big := testDownlinkIPv4(17, 50000, 8443, 1300)
 	if !r.enqueueDownlink("10.0.0.2", big) || !r.enqueueDownlink("10.0.0.2", big) {
 		t.Fatal("failed to fill first worker")
 	}
@@ -95,24 +96,60 @@ func TestRawDownlinkOverflowFailsOverToFreeWorker(t *testing.T) {
 	}
 }
 
-func TestRawDownlinkSmallPktsUsePrioWithoutBreakingChunk(t *testing.T) {
+func TestRawDownlinkTCPUsesOneOrderedQueue(t *testing.T) {
 	r, workers := testQueuedDownlinkWorkers(2, 16, 16)
-	big := testDownlinkIPv4(6, 443, 50001, 1300)
-	ack := testDownlinkIPv4(6, 443, 50001, 52)
+	big := testDownlinkIPv4(6, 50001, 443, 1300)
+	ack := testDownlinkIPv4(6, 50001, 443, 52)
 	if !r.enqueueDownlink("10.0.0.2", big) {
-		t.Fatal("first bulk packet dropped")
+		t.Fatal("first data packet dropped")
 	}
 	if !r.enqueueDownlink("10.0.0.2", ack) {
-		t.Fatal("ack packet dropped")
+		t.Fatal("small ACK dropped")
 	}
 	if !r.enqueueDownlink("10.0.0.2", big) {
-		t.Fatal("second bulk packet dropped")
+		t.Fatal("second data packet dropped")
 	}
-	if len(workers[0].sendCh) != 2 || len(workers[1].sendCh) != 0 {
-		t.Fatalf("small ACK broke active bulk chunk: w0=%d w1=%d", len(workers[0].sendCh), len(workers[1].sendCh))
+	if len(workers[0].orderedCh) != 3 || len(workers[1].orderedCh) != 0 {
+		t.Fatalf("one TCP flow must stay on one ordered queue: w0=%d w1=%d", len(workers[0].orderedCh), len(workers[1].orderedCh))
 	}
-	if len(workers[0].prioCh)+len(workers[1].prioCh) != 1 {
-		t.Fatalf("small ACK should be queued in prioCh, got %d", len(workers[0].prioCh)+len(workers[1].prioCh))
+	if len(workers[0].sendCh)+len(workers[1].sendCh)+len(workers[0].prioCh)+len(workers[1].prioCh) != 0 {
+		t.Fatal("TCP data and ACK must not bypass the flow's OrderedCh")
+	}
+	for i, size := range []int{1300, 52, 1300} {
+		if got := len(<-workers[0].orderedCh); got != size {
+			t.Fatalf("packet %d reordered or resized: got size %d, want %d", i, got, size)
+		}
+	}
+}
+
+func TestRawDownlinkOrderedOverflowDoesNotFailOver(t *testing.T) {
+	r, workers := testQueuedDownlinkWorkers(2, 1, 1)
+	pkt := testDownlinkIPv4(6, 50001, 443, 1300)
+	if !r.enqueueDownlink("10.0.0.2", pkt) {
+		t.Fatal("first TCP packet was dropped")
+	}
+	if r.enqueueDownlink("10.0.0.2", pkt) {
+		t.Fatal("packet should be dropped when the ordered queue is full")
+	}
+	if len(workers[0].orderedCh) != 1 || len(workers[1].orderedCh) != 0 {
+		t.Fatalf("overflow moved TCP to another worker: %d, %d", len(workers[0].orderedCh), len(workers[1].orderedCh))
+	}
+	if len(workers[0].sendCh)+len(workers[1].sendCh) != 0 {
+		t.Fatal("ordered TCP packet entered the chunk SendCh")
+	}
+}
+
+func TestParseDownlinkFlowKeyRejectsInvalidPackets(t *testing.T) {
+	fragment := testDownlinkIPv4(6, 50001, 443, 60)
+	fragment[6] = 0x20
+	if _, ok := parseDownlinkFlowKey(fragment); ok {
+		t.Fatal("fragmented TCP packet must not be pinned")
+	}
+	if _, ok := parseDownlinkFlowKey(testDownlinkIPv4(6, 50001, 443, 30)); ok {
+		t.Fatal("truncated TCP packet must not be pinned")
+	}
+	if _, ok := parseDownlinkFlowKey([]byte{0x45}); ok {
+		t.Fatal("short packet must not be pinned")
 	}
 }
 
@@ -128,13 +165,16 @@ func TestRawDownlinkPinsQUICToOneWorkerOutsidePrio(t *testing.T) {
 			if len(w.prioCh) != 0 {
 				t.Fatalf("large QUIC packet must not enter prioCh")
 			}
-			if len(w.sendCh) > 0 {
+			if len(w.orderedCh) > 0 {
 				if chosen == nil {
 					chosen = w
 				} else if chosen != w {
 					t.Fatal("QUIC downlink flow was striped across multiple workers")
 				}
-				<-w.sendCh
+				<-w.orderedCh
+			}
+			if len(w.sendCh) != 0 {
+				t.Fatal("large QUIC packet must not enter SendCh")
 			}
 		}
 	}

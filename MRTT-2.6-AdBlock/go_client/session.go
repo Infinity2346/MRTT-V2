@@ -547,9 +547,10 @@ func RunSession(
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{
-		ID:     sessionID,
-		SendCh: make(chan []byte, workerSendBuf),
-		PrioCh: make(chan []byte, prioBuf),
+		ID:        sessionID,
+		SendCh:    make(chan []byte, workerSendBuf),
+		PrioCh:    make(chan []byte, prioBuf),
+		OrderedCh: make(chan []byte, orderedQueueBuf),
 	}
 	d.Register(slot)
 	defer d.Unregister(slot)
@@ -564,8 +565,8 @@ func RunSession(
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,
 	// конкурирующая за conn с основным Writer'ом ниже) — кладётся в
-	// slot.PrioCh неблокирующе, тем же путём, что и мелкие ACK-пакеты, и
-	// уходит через единственную writer-горутину.
+	// slot.PrioCh неблокирующе и уходит через единственную writer-горутину.
+	// Ordered TCP/QUIC-пакеты идут отдельным FIFO OrderedCh.
 	liveness := newSessionLiveness(time.Now())
 	go func() {
 		defer proxyWg.Done()
@@ -611,8 +612,9 @@ func RunSession(
 	}()
 
 	// Writer: dispatcher → activeConn. PrioCh (мелкие пакеты/ACK) всегда
-	// проверяется первым, минуя SendCh с обычными данными — иначе ACK может
-	// простоять в очереди за большим chunk'ом данных.
+	// проверяется первым, минуя SendCh и OrderedCh с данными — иначе ACK может
+	// простоять в очереди за большим chunk'ом данных. OrderedCh сохраняет FIFO
+	// каждого закреплённого TCP/QUIC-потока.
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
@@ -620,6 +622,8 @@ func RunSession(
 			for {
 				select {
 				case p := <-slot.PrioCh:
+					putPktBuf(p)
+				case p := <-slot.OrderedCh:
 					putPktBuf(p)
 				default:
 					goto drainSend
@@ -629,6 +633,8 @@ func RunSession(
 			for {
 				select {
 				case p := <-slot.SendCh:
+					putPktBuf(p)
+				case p := <-slot.OrderedCh:
 					putPktBuf(p)
 				default:
 					return
@@ -646,6 +652,7 @@ func RunSession(
 				case <-sessCtx.Done():
 					return
 				case pkt, ok = <-slot.PrioCh:
+				case pkt, ok = <-slot.OrderedCh:
 				case pkt, ok = <-slot.SendCh:
 				}
 			}

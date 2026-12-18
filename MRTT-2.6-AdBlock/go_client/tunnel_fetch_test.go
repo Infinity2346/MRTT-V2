@@ -54,6 +54,7 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 			select {
 			case packet = <-worker.SendCh:
 			case packet = <-worker.PrioCh:
+			case packet = <-worker.OrderedCh:
 			case <-ctx.Done():
 				return
 			}
@@ -131,6 +132,8 @@ func TestDispatcherCountsPacketReadFromTUN(t *testing.T) {
 	case sent := <-worker.SendCh:
 		putPktBuf(sent)
 	case sent := <-worker.PrioCh:
+		putPktBuf(sent)
+	case sent := <-worker.OrderedCh:
 		putPktBuf(sent)
 	case <-ctx.Done():
 		t.Fatal("TUN packet was not dispatched")

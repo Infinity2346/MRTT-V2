@@ -35,8 +35,9 @@ const (
 	// returnChBuf — глубина канала пакетов, готовых к записи в TUN. С запасом
 	// под всплески downlink (Chrome/Telegram) через несколько TURN-воркеров,
 	// чтобы Reader не дропал пакеты при кратких паузах записи в TUN.
-	returnChBuf = 4096
-	prioBuf     = 256
+	returnChBuf     = 4096
+	prioBuf         = 256
+	orderedQueueBuf = workerSendBuf * 4
 
 	// maxDwellMS — сколько максимум миллисекунд подряд пакеты идут через один
 	// и тот же worker, даже если chunk по счётчику ещё не закончился. Не режем
@@ -45,10 +46,10 @@ const (
 	// сразу по переполнению SendCh.
 	maxDwellMS = 100
 
-	// prioThreshold — пакеты размером до этого числа байт (в первую очередь
-	// TCP ACK) идут через отдельный приоритетный канал (PrioCh) каждого
-	// worker'а, минуя обычную chunk-очередь. Иначе ACK может застрять за
-	// большим chunk'ом данных на медленном relay, и рост TCP-окна тормозится.
+	// prioThreshold — маленькие пакеты без flow affinity (и служебные пакеты)
+	// идут через отдельный приоритетный канал (PrioCh) каждого worker'а,
+	// минуя обычную chunk-очередь. TCP/QUIC с определённым 5-tuple вместо
+	// этого используют OrderedCh, чтобы не разрывать порядок своего потока.
 	prioThreshold = 128
 )
 
@@ -83,9 +84,32 @@ func chunkSizeFor(pktSize int) int {
 }
 
 type WorkerSlot struct {
-	ID     int
-	SendCh chan []byte
-	PrioCh chan []byte
+	ID        int
+	SendCh    chan []byte
+	PrioCh    chan []byte
+	OrderedCh chan []byte
+	orderedMu sync.Mutex
+}
+
+// enqueueOrdered кладёт пакет в FIFO ordered-потока без блокирования
+// dispatcher. Если очередь полна, пакет отбрасывается: перенос на другой
+// worker создал бы reorder, а ожидание заблокировало бы все остальные потоки.
+func (w *WorkerSlot) enqueueOrdered(pkt []byte) bool {
+	if w == nil {
+		return false
+	}
+	w.orderedMu.Lock()
+	if w.OrderedCh == nil {
+		w.OrderedCh = make(chan []byte, orderedQueueBuf)
+	}
+	ch := w.OrderedCh
+	w.orderedMu.Unlock()
+	select {
+	case ch <- pkt:
+		return true
+	default:
+		return false
+	}
 }
 
 type packetDevice interface {
@@ -103,7 +127,7 @@ type Dispatcher struct {
 	firstWorkerReady chan struct{}
 	firstWorkerAt    time.Time
 	clientAddr       atomic.Pointer[net.Addr]
-	pinner           flowPinner // мелкие UDP-потоки → один воркер (только rawtun), см. flow_pin.go
+	pinner           flowPinner // TCP/QUIC и мелкие UDP-потоки → постоянный worker (только rawtun)
 	mu               sync.Mutex
 	workers          []*WorkerSlot
 	rrIndex          int
@@ -126,7 +150,7 @@ type Dispatcher struct {
 	appDNSDial       func(ctx context.Context, network, addr string, direct bool) (net.Conn, error)
 
 	// Диагностика TUN-пути (rawtun): сколько пакетов реально прочитано из TUN,
-	// сколько ушло в воркеры (SendCh/PrioCh) и сколько молча дропнуто из-за
+	// сколько ушло в воркеры (SendCh/PrioCh/OrderedCh) и сколько молча дропнуто из-за
 	// перегрузки всех воркеров (строка ~358, putPktBuf без лога). Нужны, чтобы
 	// отличить "трафик из TUN не читается вообще" от "читается, но дропается
 	// из-за перегруженных воркеров" — оба выглядят одинаково снаружи (сервер
@@ -214,6 +238,11 @@ func (d *Dispatcher) Shutdown() {
 }
 
 func (d *Dispatcher) Register(w *WorkerSlot) {
+	w.orderedMu.Lock()
+	if w.OrderedCh == nil {
+		w.OrderedCh = make(chan []byte, orderedQueueBuf)
+	}
+	w.orderedMu.Unlock()
 	d.mu.Lock()
 	d.workers = append(d.workers, w)
 	count := len(d.workers)
@@ -362,10 +391,10 @@ func (d *Dispatcher) nextLeastLoaded(start int) int {
 	}
 	base := start % nw
 	bestIdx := base
-	bestLoad := len(d.workers[base].SendCh) + len(d.workers[base].PrioCh)
+	bestLoad := len(d.workers[base].SendCh) + len(d.workers[base].PrioCh) + len(d.workers[base].OrderedCh)
 	for i := 1; i < nw && bestLoad > 0; i++ {
 		idx := (base + i) % nw
-		if load := len(d.workers[idx].SendCh) + len(d.workers[idx].PrioCh); load < bestLoad {
+		if load := len(d.workers[idx].SendCh) + len(d.workers[idx].PrioCh) + len(d.workers[idx].OrderedCh); load < bestLoad {
 			bestIdx = idx
 			bestLoad = load
 		}
@@ -398,11 +427,26 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		d.chunkStartTs = now
 	}
 
-	// rawtun: мелкий UDP (игры, голос, DNS) держим на одном воркере,
-	// чтобы пакеты одного потока не перемешивались между relay.
+	// rawtun: TCP/QUIC закрепляем за одним worker и отправляем все их пакеты
+	// в один OrderedCh. Это важнее round-robin: reorder между relay обрывает
+	// TCP congestion window и снижает скорость загрузок и видео.
 	dispatch := udpUndecided
 	if d.tunFile != nil {
-		dispatch = d.pinner.send(d.workers, pkt, now)
+		var orderedWorker *WorkerSlot
+		dispatch, orderedWorker = d.pinner.route(d.workers, pkt, now)
+		if dispatch == udpOrdered {
+			d.mu.Unlock()
+			if orderedWorker == nil || !orderedWorker.enqueueOrdered(pkt) {
+				putPktBuf(pkt)
+				c := d.tunDroppedCount.Add(1)
+				if c == 1 || c%50 == 0 {
+					rawDiagf("readLoop: ordered packet ДРОПНУТ — очередь worker переполнена (дропнуто всего=%d)", c)
+				}
+				return
+			}
+			d.tunSentCount.Add(1)
+			return
+		}
 		if dispatch == udpPinned {
 			d.tunSentCount.Add(1)
 			d.mu.Unlock()
