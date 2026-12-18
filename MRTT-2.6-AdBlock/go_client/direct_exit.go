@@ -418,10 +418,15 @@ type gvisorDirectStack struct {
 func newGvisorDirectStack(local netip.Addr, mtu int, egress func([]byte)) (*gvisorDirectStack, error) {
 	ds := &gvisorDirectStack{egress: egress}
 	ep := channel.New(1024, uint32(mtu), "")
+	// HandleLocal обязан быть false: при true gvisor трактует входящий пакет
+	// с source = своему адресу как марсианский и молча его отбрасывает (а SYN
+	// приложения всегда приходит из TUN с src = адресу интерфейса), из-за чего
+	// стек никогда не отвечает SYN-ACK и прямой выход молча не работает.
+	// Пакеты, назначенные стеку, при этом должны покидать его через NIC —
+	// ровно так настроен и tun2socks (HandleLocal не выставляется).
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
-		HandleLocal:        true,
 	})
 	sack := tcpip.TCPSACKEnabled(true)
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); err != nil {
