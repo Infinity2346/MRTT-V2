@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -183,6 +184,21 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 		"active_devices":   activeCount,
 		"is_current_bound": isCurrentBound,
 		"expires_at":       effectiveExpiryLocked(entry),
+	}
+	if turnBindingsPath != "" {
+		if registry, err := readBindingRegistry(turnBindingsPath); err == nil {
+			passID := wrapKeyID(password)
+			bound := boundProvidersForPasswordID(registry, passID, time.Now().Unix())
+			workerLimitsPath := filepath.Join(filepath.Dir(turnBindingsPath), "worker-limits.json")
+			defProv := effectiveDefaultProvider(workerLimitsPath, passID, bound, "")
+			resp["bound_providers"] = bound
+			if defProv != "" {
+				resp["provider"] = defProv
+			}
+		}
+	}
+	if domain := currentMDTTDomain(); domain != "" {
+		resp["dns_domain"] = domain
 	}
 
 	w.Header().Set("Content-Type", "application/json")

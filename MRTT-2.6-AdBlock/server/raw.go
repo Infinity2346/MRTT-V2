@@ -40,8 +40,8 @@ import (
 const (
 	downlinkMaxDwellMS     = 100
 	downlinkPrioThreshold  = 128
-	downlinkPrioBuf        = 256
-	downlinkWorkerBuf      = 1024
+	downlinkPrioBuf        = 512
+	downlinkWorkerBuf      = 2048
 	downlinkOrderedBuf     = downlinkWorkerBuf * 2
 	downlinkPinUDPMax      = 600
 	downlinkPinIdleMS      = 30_000
@@ -49,6 +49,11 @@ const (
 	downlinkPinSweepMS     = 5_000
 	downlinkPinBurstBytes  = 32 * 1024
 	downlinkPinRefillPerMS = 128
+	// Macro-chunk rotation threshold for single-flow bulk video/downloads so a
+	// single TCP/QUIC flow does not stay bottlenecked on one slow TURN relay
+	// while other live workers sit idle. Large enough (~512 KB, ~400 packets)
+	// to avoid fine-grained per-RTT reordering.
+	downlinkOrderedRotateBytes = 512 * 1024
 )
 
 // downlinkChunkSizeFor зеркалит chunkSizeFor из go_client/dispatcher.go —
@@ -96,7 +101,7 @@ type downlinkWorker struct {
 // долю downlink до idleTimeout (90 с): после пробуждения клиент поднимал
 // новые потоки, а половина входящего трафика ещё полторы минуты уходила в
 // мёртвые relay.
-const downlinkStaleAfter = 30 * time.Second
+const downlinkStaleAfter = 15 * time.Second
 
 func (w *downlinkWorker) noteRx(now time.Time) { w.lastRx.Store(now.UnixMilli()) }
 
@@ -651,7 +656,7 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 	}
 	now := time.Now().UnixMilli()
 	if ordered {
-		worker := orderedDownlinkWorker(cs, key, now)
+		worker := orderedDownlinkWorker(cs, key, now, len(pkt))
 		r.mu.Unlock()
 		return worker != nil && worker.enqueueOrdered(pkt)
 	}

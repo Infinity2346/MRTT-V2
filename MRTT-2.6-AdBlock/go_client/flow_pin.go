@@ -29,8 +29,9 @@ const (
 	pinnedFlowMax = 4096
 	// pinnedSweepEveryMS — как часто чистить устаревшие потоки.
 	pinnedSweepEveryMS = 5_000
-	pinnedBurstBytes   = 32 * 1024
-	pinnedRefillPerMS  = 128
+	pinnedBurstBytes         = 32 * 1024
+	pinnedRefillPerMS        = 128
+	orderedRotateBytes       = 512 * 1024
 )
 
 type flowKey struct {
@@ -174,15 +175,17 @@ func (p *flowPinner) route(workers []*WorkerSlot, pkt []byte, now int64) (udpDis
 	// независимо от размера пакета: SYN/ACK и данные должны использовать один
 	// упорядоченный канал одного worker.
 	if key.proto == 6 || key.proto == 17 && key.dport == 443 {
-		return udpOrdered, p.orderedWorker(workers, key, now)
+		return udpOrdered, p.orderedWorker(workers, key, now, len(pkt))
 	}
 	return p.sendUDP(workers, pkt, key, now), nil
 }
 
 // orderedWorker возвращает постоянный worker для TCP/QUIC-потока. Если worker
 // исчез, поток переезжает на самый свободный живой worker; переполнение очереди
-// не является причиной переезда, потому что это создало бы reorder.
-func (p *flowPinner) orderedWorker(workers []*WorkerSlot, key flowKey, now int64) *WorkerSlot {
+// не является причиной переезда, потому что это создало бы reorder. При длительном
+// потоке (>512 КБ) на границе пустой очереди поток может перейти на менее загруженный
+// worker, чтобы аплинк не упирался в лимит одного TURN-релея.
+func (p *flowPinner) orderedWorker(workers []*WorkerSlot, key flowKey, now int64, pktLen int) *WorkerSlot {
 	if p.orderedFlows == nil {
 		p.orderedFlows = make(map[flowKey]*pinnedFlow)
 	}
@@ -199,8 +202,17 @@ func (p *flowPinner) orderedWorker(workers []*WorkerSlot, key flowKey, now int64
 		f = &pinnedFlow{}
 		p.orderedFlows[key] = f
 	}
-	if !containsWorker(workers, f.worker) {
+	needPick := !containsWorker(workers, f.worker)
+	if !needPick && len(workers) > 1 {
+		f.backlog += int64(pktLen)
+		if f.backlog >= orderedRotateBytes && len(f.worker.OrderedCh) == 0 {
+			f.backlog = 0
+			needPick = true
+		}
+	}
+	if needPick {
 		f.worker = p.leastLoaded(workers)
+		f.backlog = 0
 	}
 	f.lastSeen = now
 	return f.worker

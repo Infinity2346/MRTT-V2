@@ -41,15 +41,18 @@ type bindingRegistry struct {
 }
 
 type bindingLease struct {
-	Username      string   `json:"username"`
-	Password      string   `json:"password"`
-	URLs          []string `json:"urls"`
-	ExpiresAt     int64    `json:"expires_at"`
-	Workers       int      `json:"workers,omitempty"` // the most raw sessions the config may open
-	FairWorkers   int      `json:"fair_workers,omitempty"`
-	VKCallSlots   int      `json:"vk_call_slots,omitempty"`
-	MAXLeaseSlots int      `json:"max_lease_slots,omitempty"`
-	DNSDomain     string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
+	Username        string   `json:"username"`
+	Password        string   `json:"password"`
+	URLs            []string `json:"urls"`
+	ExpiresAt       int64    `json:"expires_at"`
+	Workers         int      `json:"workers,omitempty"` // the most raw sessions the config may open
+	FairWorkers     int      `json:"fair_workers,omitempty"`
+	VKCallSlots     int      `json:"vk_call_slots,omitempty"`
+	MAXLeaseSlots   int      `json:"max_lease_slots,omitempty"`
+	DNSDomain       string   `json:"dns_domain,omitempty"`       // current MDTT domain: clients follow a change
+	Provider        string   `json:"provider,omitempty"`         // actual provider used for this lease
+	DefaultProvider string   `json:"default_provider,omitempty"` // server-selected provider for config sync
+	BoundProviders  []string `json:"bound_providers,omitempty"`  // active bound providers for this config
 }
 
 // mdttDomainFile holds the MDTT domain deploy.sh configured; a client that
@@ -89,12 +92,67 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 	return registry, nil
 }
 
+// boundProvidersForPasswordID returns active bound providers ("vk", "max") for a config.
+func boundProvidersForPasswordID(registry bindingRegistry, passwordID string, now int64) []string {
+	if passwordID == "" {
+		return nil
+	}
+	var hasVK, hasMAX bool
+	for _, g := range registry.Grants {
+		if g.PasswordID != passwordID || g.Account == "" || g.Peer == "" || g.ExpiresAt <= now {
+			continue
+		}
+		switch g.Provider {
+		case "vk":
+			hasVK = true
+		case "max":
+			hasMAX = true
+		}
+	}
+	var out []string
+	if hasVK {
+		out = append(out, "vk")
+	}
+	if hasMAX {
+		out = append(out, "max")
+	}
+	return out
+}
+
+func effectiveDefaultProvider(workerLimitsPath, passwordID string, bound []string, fallback string) string {
+	if def := readDefaultProvider(workerLimitsPath, passwordID); def != "" {
+		for _, p := range bound {
+			if p == def {
+				return def
+			}
+		}
+		if len(bound) == 0 {
+			return def
+		}
+	}
+	if len(bound) == 1 {
+		return bound[0]
+	}
+	if fallback != "" {
+		for _, p := range bound {
+			if p == fallback {
+				return fallback
+			}
+		}
+	}
+	if len(bound) > 0 {
+		return bound[0]
+	}
+	return fallback
+}
+
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
 	requestAdmission := make(chan struct{}, 64)
 	requestSlots := make(chan struct{}, 16)
 	var accountMu sync.Mutex
 	inFlight := make(map[string]int)
 	var budgets bindingWorkerBudgets
+	workerLimitsPath := filepath.Join(filepath.Dir(path), "worker-limits.json")
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -120,17 +178,12 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		digest := sha256.Sum256(secret)
-		grant, exists := registry.Grants[hex.EncodeToString(digest[:])]
-		now := time.Now().Unix()
-		if !exists || grant.Account == "" || grant.Peer == "" || grant.ExpiresAt <= now || !grant.passwordActive() {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Second))
 		var request struct {
 			Provider    string `json:"provider"`
 			Peer        string `json:"peer"`
+			AltProvider string `json:"alt_provider,omitempty"`
+			AltGrant    string `json:"alt_grant,omitempty"`
 			CallSlot    int    `json:"call_slot,omitempty"`
 			CallSession string `json:"call_session,omitempty"`
 			bindingWorkerReport
@@ -139,9 +192,52 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if grant.Provider != request.Provider || grant.Peer != request.Peer {
+		now := time.Now().Unix()
+		lookupGrant := func(rawSecret []byte, expectedProvider string) (bindingGrant, string, bool) {
+			if len(rawSecret) != 32 {
+				return bindingGrant{}, "", false
+			}
+			d := sha256.Sum256(rawSecret)
+			key := hex.EncodeToString(d[:])
+			g, exists := registry.Grants[key]
+			if !exists || g.Account == "" || g.Peer == "" || g.ExpiresAt <= now || !g.passwordActive() {
+				return bindingGrant{}, "", false
+			}
+			if g.Provider != expectedProvider || g.Peer != request.Peer {
+				return bindingGrant{}, "", false
+			}
+			return g, key, true
+		}
+
+		primaryGrant, primaryKey, primaryOK := lookupGrant(secret, request.Provider)
+		var altGrant bindingGrant
+		var altKey string
+		var altOK bool
+		if request.AltGrant != "" && (request.AltProvider == "vk" || request.AltProvider == "max") && request.AltProvider != request.Provider {
+			if altSecret, decErr := base64.RawURLEncoding.Strict().DecodeString(request.AltGrant); decErr == nil {
+				altGrant, altKey, altOK = lookupGrant(altSecret, request.AltProvider)
+			}
+		}
+		// Security: if both grants are valid, require they belong to the same config password.
+		if primaryOK && altOK && primaryGrant.PasswordID != "" && altGrant.PasswordID != "" &&
+			primaryGrant.PasswordID != altGrant.PasswordID {
+			altOK = false
+		}
+		if !primaryOK && !altOK {
 			w.WriteHeader(http.StatusForbidden)
 			return
+		}
+		grant, profile := primaryGrant, primaryKey
+		if !primaryOK {
+			grant, profile = altGrant, altKey
+		}
+		boundProviders := boundProvidersForPasswordID(registry, grant.PasswordID, now)
+		defaultProvider := effectiveDefaultProvider(workerLimitsPath, grant.PasswordID, boundProviders, grant.Provider)
+		// If the admin switched the config's default provider on the server and
+		// the client supplied a valid alternate grant for that provider, follow
+		// the server automatically so existing links keep working seamlessly.
+		if primaryOK && altOK && defaultProvider == altGrant.Provider {
+			grant, profile = altGrant, altKey
 		}
 		socket := registry.Sockets[grant.Provider]
 		if request.CallSlot < 0 || request.CallSlot >= vkCallSlots ||
@@ -151,13 +247,16 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 		if request.CallSession != "" {
 			decoded, err := base64.RawURLEncoding.Strict().DecodeString(request.CallSession)
-			if grant.Provider != "vk" || err != nil || len(decoded) != 16 {
+			if grant.Provider == "vk" && (err != nil || len(decoded) != 16) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			if grant.Provider != "vk" {
+				// Ignore VK call_session after auto-switching to MAX.
+				request.CallSession = ""
+			}
 		}
 		account := grant.Provider + ":" + grant.Account
-		profile := hex.EncodeToString(digest[:])
 		report := request.bindingWorkerReport
 		hasReport := report.Device != "" && len(report.Device) <= 96 && report.Demand > 0 &&
 			report.Demand <= maxBindingWorkers && report.Active >= 0 && report.Active <= report.Demand
@@ -170,9 +269,13 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			if grant.Provider == "max" {
 				share = budgets.update(account, profile, report, maxBindingWorkers, time.Now())
 			}
-			writeAdminJSON(w, http.StatusOK, map[string]int{
-				"workers":      maxBindingWorkers,
-				"fair_workers": share,
+			writeAdminJSON(w, http.StatusOK, map[string]any{
+				"workers":          maxBindingWorkers,
+				"fair_workers":     share,
+				"provider":         grant.Provider,
+				"default_provider": defaultProvider,
+				"bound_providers":  boundProviders,
+				"dns_domain":       currentMDTTDomain(),
 			})
 			return
 		}
@@ -263,7 +366,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		current, err := readBindingRegistry(path)
-		fresh := current.Grants[hex.EncodeToString(digest[:])]
+		fresh := current.Grants[profile]
 		// The same binding with a new term (the admin extended or shortened the
 		// config meanwhile) keeps its lease under the current term; a replaced
 		// account, peer or config, a revoked grant or a moved socket does not.
@@ -285,6 +388,9 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			}
 		}
 		lease.DNSDomain = currentMDTTDomain()
+		lease.Provider = grant.Provider
+		lease.BoundProviders = boundProvidersForPasswordID(current, fresh.PasswordID, time.Now().Unix())
+		lease.DefaultProvider = effectiveDefaultProvider(workerLimitsPath, fresh.PasswordID, lease.BoundProviders, grant.Provider)
 		if socket == "" {
 			if grant.Provider == "max" {
 				lease.MAXLeaseSlots = vkCallSlots

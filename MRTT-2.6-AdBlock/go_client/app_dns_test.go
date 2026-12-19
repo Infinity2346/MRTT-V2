@@ -389,3 +389,28 @@ func TestQueryDNSOwnerAcceptsDelayedAnswer(t *testing.T) {
 		t.Fatalf("delayed owner answer mismatch: ok=%v info=%+v", res.ok, res.info)
 	}
 }
+
+func TestZeroDNSResponseTTLs(t *testing.T) {
+	// Build a minimal DNS response with 1 A record (TTL=300) and 1 OPT record (TTL=0x00008000).
+	msg := []byte{
+		0x12, 0x34, 0x81, 0x80, // ID, Flags (QR=1, RD=1, RA=1)
+		0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // QD=1, AN=1, NS=0, AR=1
+		// Question: a.b IN A
+		1, 'a', 1, 'b', 0, 0x00, 0x01, 0x00, 0x01,
+		// Answer: ptr 0xc00c, Type A, Class IN, TTL=300 (0x0000012c), RDLEN=4, 1.2.3.4
+		0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x04, 1, 2, 3, 4,
+		// Additional: root 0x00, Type OPT (41), UDP size 1232, ExtRCODE/Flags=0x00008000, RDLEN=0
+		0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+	}
+	if !zeroDNSResponseTTLs(msg) {
+		t.Fatal("expected A record TTL to be zeroed")
+	}
+	// A record TTL offset: 12 + 9 (question) + 6 = 27..31
+	if msg[27] != 0 || msg[28] != 0 || msg[29] != 0 || msg[30] != 0 {
+		t.Fatalf("A record TTL was not zeroed: %x", msg[27:31])
+	}
+	// OPT record flags at offset: 37 + 5 = 42..46 must be preserved
+	if msg[44] != 0x80 {
+		t.Fatalf("OPT record flags were corrupted: %x", msg[42:46])
+	}
+}

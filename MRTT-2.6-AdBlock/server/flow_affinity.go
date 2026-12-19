@@ -35,10 +35,12 @@ func parseDownlinkFlowKey(pkt []byte) (downlinkUDPKey, bool) {
 }
 
 // orderedDownlinkWorker returns the stable worker for a TCP or QUIC flow.
-// The caller enqueues without holding rawRouter.mu. A full ordered queue must
-// not make an active flow move to another relay: that would reorder its packets
-// and trigger the congestion-control collapse this affinity prevents.
-func orderedDownlinkWorker(cs *rawClientSessions, key downlinkUDPKey, now int64) *downlinkWorker {
+// The caller enqueues without holding rawRouter.mu. Short and moderate flows
+// stay pinned to one worker to prevent per-RTT reordering; stale empty workers
+// are evicted immediately, and sustained bulk flows (>512 KB) rotate across
+// live least-loaded workers at macro-chunk boundaries so video/downloads
+// aggregate bandwidth across multiple TURN relays instead of capping at one.
+func orderedDownlinkWorker(cs *rawClientSessions, key downlinkUDPKey, now int64, pktLen ...int) *downlinkWorker {
 	if len(cs.workers) == 0 {
 		return nil
 	}
@@ -69,16 +71,28 @@ func orderedDownlinkWorker(cs *rawClientSessions, key downlinkUDPKey, now int64)
 		f = &downlinkPinnedFlow{}
 		cs.orderedFlows[key] = f
 	}
-	if downlinkWorkerIndex(cs.workers, f.worker) < 0 || f.worker.failed.Load() {
+	needPick := downlinkWorkerIndex(cs.workers, f.worker) < 0 || f.worker.failed.Load()
+	if !needPick && f.worker.stale(now) && len(f.worker.orderedCh) == 0 {
+		// Current worker stopped responding and has no queued packets to overtake:
+		// move immediately to a live worker instead of blackholing the flow.
+		needPick = true
+	}
+	if !needPick && len(pktLen) > 0 && len(cs.workers) > 1 {
+		f.backlog += int64(pktLen[0])
+		if f.backlog >= downlinkOrderedRotateBytes && len(f.worker.orderedCh) == 0 {
+			f.backlog = 0
+			needPick = true
+		}
+	}
+	if needPick {
 		idx := nextLiveLeastLoaded(cs.workers, cs.udpRR, now)
 		if idx < 0 {
 			return nil
 		}
 		f.worker = cs.workers[idx]
 		cs.udpRR = (idx + 1) % len(cs.workers)
+		f.backlog = 0
 	}
-	// A stale worker is still a valid ordered destination. Moving because of
-	// idle time could overtake packets already queued on that worker.
 	f.lastSeen = now
 	return f.worker
 }

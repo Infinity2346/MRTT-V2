@@ -23,10 +23,10 @@ import (
 )
 
 const (
-	workerSendBuf      = 512
+	workerSendBuf      = 1024
 	sessionReadTimeout = 30 * time.Minute // Increased from 60s to 30min
 	readBufSize        = 8192
-	socketBufSize      = 8 * 1024 * 1024
+	socketBufSize      = 16 * 1024 * 1024
 	keepaliveByte      = 0xFF // keepalive marker (DTLS-level или прямой obfs-кадр)
 	// keepaliveInterval и режим экрана — в liveness.go.
 	// keepaliveMinSize/keepaliveMaxSize: keepalive-пакет теперь не

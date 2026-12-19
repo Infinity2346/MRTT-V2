@@ -788,7 +788,10 @@ object TunnelManager {
                 }
                 env["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
                 if (binding != null) {
-                    binding.applyTo(env, context.applicationInfo.nativeLibraryDir)
+                    val altBinding = runCatching {
+                        TurnBindings(appContext).alternateForProfile(params.profileId, params.peer, binding)
+                    }.getOrNull()
+                    binding.applyTo(env, context.applicationInfo.nativeLibraryDir, altBinding)
                     if (binding.hasDnsTunnel) SettingsStore(context).mdttResolvers().takeIf(String::isNotBlank)
                         ?.let { env["MRTT_DNS_TUNNEL_RESOLVERS"] = it }
                 }
@@ -1145,6 +1148,27 @@ object TunnelManager {
                             }
                             else -> {
                                 writeCaptchaResult("error:invalid CAPTCHA_SOLVE format")
+                            }
+                        }
+                        return@forEachLine
+                    }
+
+                    // Сервер переключил транспорт VK/MAX или обновил список привязок: синхронизируем профиль.
+                    if (lineTrim.startsWith("MRTT_BINDING_SYNC|")) {
+                        val parts = lineTrim.substringAfter("MRTT_BINDING_SYNC|").split('|', limit = 2)
+                        val ctx = lastContext?.get()
+                        if (ctx != null && profileId.isNotBlank() && parts.isNotEmpty()) {
+                            val syncedProvider = parts[0].trim()
+                            val syncedBound = parts.getOrNull(1).orEmpty().split(',').map(String::trim).filter(String::isNotEmpty)
+                            val prior = bindingUpdateJob
+                            bindingUpdateJob = launch(Dispatchers.IO) {
+                                prior?.join()
+                                runCatching {
+                                    TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
+                                }.onFailure { err ->
+                                    if (err is kotlinx.coroutines.CancellationException) throw err
+                                    updateLog("binding_sync_save", "Не удалось сохранить синхронизацию транспорта", 50, true)
+                                }
                             }
                         }
                         return@forEachLine

@@ -205,3 +205,33 @@ func TestRawDownlinkPinsQUICToOneWorkerOutsidePrio(t *testing.T) {
 		t.Fatal("QUIC packets were never enqueued")
 	}
 }
+
+func TestRawDownlinkOrderedEvictsStaleEmptyWorkerAndRotatesBulk(t *testing.T) {
+	r, workers := testDownlinkWorkers(2*time.Minute, time.Second)
+	cs := r.sessions["10.0.0.2"]
+	pkt := testDownlinkIPv4(6, 443, 55000, 1300)
+	key, ok := parseDownlinkFlowKey(pkt)
+	if !ok {
+		t.Fatal("invalid test packet")
+	}
+	now := time.Now().UnixMilli()
+	// Pin flow to stale worker[0] with empty queue.
+	cs.orderedFlows = map[downlinkUDPKey]*downlinkPinnedFlow{
+		key: {worker: workers[0], lastSeen: now},
+	}
+	picked := orderedDownlinkWorker(cs, key, now, len(pkt))
+	if picked != workers[1] {
+		t.Fatal("expected stale empty worker to be evicted in favor of live worker")
+	}
+
+	// Both workers live: sustained bulk (>512 KB) rotates when queue is empty.
+	workers[0].noteRx(time.Now())
+	seen := map[*downlinkWorker]int{}
+	for i := 0; i < 600; i++ {
+		w := orderedDownlinkWorker(cs, key, now, 1300)
+		seen[w]++
+	}
+	if seen[workers[0]] == 0 || seen[workers[1]] == 0 {
+		t.Fatalf("expected sustained bulk flow to rotate across live workers, got %v", seen)
+	}
+}

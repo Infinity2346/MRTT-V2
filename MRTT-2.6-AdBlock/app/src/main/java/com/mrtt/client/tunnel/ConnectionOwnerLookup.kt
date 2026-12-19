@@ -15,6 +15,19 @@ import java.net.InetSocketAddress
  * с socket, созданный через sendto.
  */
 internal object ConnectionOwnerLookup {
+    private val ipv4Any: InetAddress = InetAddress.getByAddress(ByteArray(4))
+    private val ipv6Any: InetAddress = InetAddress.getByAddress(ByteArray(16))
+
+    private fun toIpv4MappedIpv6(addr: InetAddress): InetAddress? {
+        val raw = addr.address
+        if (raw.size != 4) return null
+        val mapped = ByteArray(16)
+        mapped[10] = 0xff.toByte()
+        mapped[11] = 0xff.toByte()
+        System.arraycopy(raw, 0, mapped, 12, 4)
+        return InetAddress.getByAddress(mapped)
+    }
+
     fun resolve(
         cm: ConnectivityManager,
         proto: Int,
@@ -26,13 +39,36 @@ internal object ConnectionOwnerLookup {
         val local = InetSocketAddress(src, sport)
         val remote = InetSocketAddress(dst, dport)
         val uid = cm.getConnectionOwnerUid(proto, local, remote)
-        if (uid >= 0 || proto != OsConstants.IPPROTO_UDP) return uid
+        if (uid >= 0) return uid
 
-        // AOSP уже пробует partial match по исходному address+port внутри
-        // первого вызова. Здесь нужен только случай socket, привязанного к
-        // 0.0.0.0: wildcard и по local, и по remote (unconnected sendto).
-        val wildcardRemote = InetSocketAddress(0)
-        val wildcardLocal = InetSocketAddress(InetAddress.getByAddress(ByteArray(4)), sport)
-        return cm.getConnectionOwnerUid(proto, wildcardLocal, wildcardRemote)
+        if (proto != OsConstants.IPPROTO_UDP) {
+            // Dual-stack AF_INET6 TCP sockets sending IPv4 traffic appear in inet6_diag
+            // with IPv4-mapped IPv6 addresses on Android 10+.
+            val src6 = toIpv4MappedIpv6(src)
+            val dst6 = toIpv4MappedIpv6(dst)
+            if (src6 != null && dst6 != null) {
+                val uid6 = cm.getConnectionOwnerUid(proto, InetSocketAddress(src6, sport), InetSocketAddress(dst6, dport))
+                if (uid6 >= 0) return uid6
+            }
+            return uid
+        }
+
+        // Unconnected UDP sendto sockets bound to 0.0.0.0 (IPv4 wildcard).
+        val wildcardRemote4 = InetSocketAddress(ipv4Any, 0)
+        val wildcardLocal4 = InetSocketAddress(ipv4Any, sport)
+        val uid4 = cm.getConnectionOwnerUid(proto, wildcardLocal4, wildcardRemote4)
+        if (uid4 >= 0) return uid4
+
+        // Dual-stack AF_INET6 UDP sockets (used by netd, Cronet, OkHttp/Java on Android 10–16)
+        // store their local/remote addresses in inet6_diag as :: or ::ffff:a.b.c.d.
+        val src6 = toIpv4MappedIpv6(src)
+        val dst6 = toIpv4MappedIpv6(dst)
+        if (src6 != null && dst6 != null) {
+            val uidMapped = cm.getConnectionOwnerUid(proto, InetSocketAddress(src6, sport), InetSocketAddress(dst6, dport))
+            if (uidMapped >= 0) return uidMapped
+        }
+        val wildcardRemote6 = InetSocketAddress(ipv6Any, 0)
+        val wildcardLocal6 = InetSocketAddress(ipv6Any, sport)
+        return cm.getConnectionOwnerUid(proto, wildcardLocal6, wildcardRemote6)
     }
 }

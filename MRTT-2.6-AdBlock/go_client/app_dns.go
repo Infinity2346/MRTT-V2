@@ -37,7 +37,7 @@ var (
 	appDNSEnabled atomic.Bool
 	// Отдельный семафор, чтобы медленные ответы DNS (DoH до 4 с) не забивали
 	// быстрый пул запросов UID (adOwnerSem).
-	appDNSSem = make(chan struct{}, 64)
+	appDNSSem = make(chan struct{}, 256)
 
 	appDNSNetworkMu sync.RWMutex
 	appDNSNetwork   []string
@@ -221,16 +221,21 @@ func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked boo
 			return
 		}
 		if ok && info.dnsArg != "" && appDNSEnabled.Load() {
+			semTimer := time.NewTimer(1500 * time.Millisecond)
 			select {
 			case appDNSSem <- struct{}{}:
+				semTimer.Stop()
 				defer func() { <-appDNSSem }()
-			default:
-				// При перегрузке отдаём запрос обычному DNS туннеля, чтобы приложение
-				// не теряло связь (раньше пакет молча отбрасывался).
-				noteAppDNSFallback("очередь отдельного DNS переполнена — запрос ушёл в DNS туннеля")
-				d.stats.TotalBytesUp.Add(int64(len(q)))
-				d.tunReadCount.Add(1)
-				d.dispatchPacket(q)
+			case <-d.ctx.Done():
+				semTimer.Stop()
+				return
+			case <-semTimer.C:
+				// Не сливаем запрос в глобальный DNS туннеля: возвращаем SERVFAIL,
+				// чтобы приложение повторило запрос строго через свой DNS.
+				noteAppDNSFallback("очередь отдельного DNS переполнена — возвращён SERVFAIL без утечки в общий DNS")
+				if p := buildDNSServFailPacket(q); p != nil && d.ctx.Err() == nil {
+					_, _ = tun.Write(p)
+				}
 				return
 			}
 			for _, replyPkt := range d.resolvePerAppDNS(q, info.dnsArg) {
@@ -305,7 +310,102 @@ func (d *Dispatcher) resolvePerAppDNS(queryPkt []byte, dnsArg string) [][]byte {
 	} else if maxPayload > 1472 {
 		maxPayload = 1472
 	}
-	return buildDNSReplyPackets(queryPkt, resp, maxPayload)
+	// Zero TTLs before returning to Android TUN so system netd does not share
+	// this app's DNS answer across other apps via its netId-wide cache.
+	// Per-resolver caching remains active inside each isolated dnsChain.
+	outResp := append([]byte(nil), resp...)
+	zeroDNSResponseTTLs(outResp)
+	return buildDNSReplyPackets(queryPkt, outResp, maxPayload)
+}
+
+// skipDNSName advances offset past a wire-format DNS name (including compression pointers).
+func skipDNSName(msg []byte, off int) (int, bool) {
+	n := len(msg)
+	for jumps := 0; jumps < 128; jumps++ {
+		if off >= n {
+			return 0, false
+		}
+		b := msg[off]
+		if b == 0 {
+			return off + 1, true
+		}
+		if b&0xC0 == 0xC0 {
+			if off+1 >= n {
+				return 0, false
+			}
+			return off + 2, true
+		}
+		if b&0xC0 != 0 {
+			return 0, false
+		}
+		off += 1 + int(b)
+	}
+	return 0, false
+}
+
+// zeroDNSResponseTTLs sets TTL=0 on all resource records (except OPT/EDNS0)
+// in-place so Android netd does not cache responses across different apps.
+func zeroDNSResponseTTLs(msg []byte) bool {
+	if len(msg) < 12 || msg[2]&0x80 == 0 {
+		return false
+	}
+	qd := int(binary.BigEndian.Uint16(msg[4:6]))
+	an := int(binary.BigEndian.Uint16(msg[6:8]))
+	ns := int(binary.BigEndian.Uint16(msg[8:10]))
+	ar := int(binary.BigEndian.Uint16(msg[10:12]))
+	off := 12
+	var ok bool
+	for i := 0; i < qd; i++ {
+		off, ok = skipDNSName(msg, off)
+		if !ok || off+4 > len(msg) {
+			return false
+		}
+		off += 4
+	}
+	modified := false
+	totalRR := an + ns + ar
+	for i := 0; i < totalRR; i++ {
+		off, ok = skipDNSName(msg, off)
+		if !ok || off+10 > len(msg) {
+			return modified
+		}
+		rrType := binary.BigEndian.Uint16(msg[off : off+2])
+		rdLen := int(binary.BigEndian.Uint16(msg[off+8 : off+10]))
+		if off+10+rdLen > len(msg) {
+			return modified
+		}
+		if rrType != 41 { // preserve OPT (EDNS0) extended RCODE/flags
+			if msg[off+4] != 0 || msg[off+5] != 0 || msg[off+6] != 0 || msg[off+7] != 0 {
+				msg[off+4], msg[off+5], msg[off+6], msg[off+7] = 0, 0, 0, 0
+				modified = true
+			}
+		}
+		off += 10 + rdLen
+	}
+	return modified
+}
+
+// zeroDNSResponseTTLsInIPv4UDPPacket zeroes DNS RR TTLs in an incoming IPv4/UDP:53
+// response packet before writing it to Android TUN when per-app DNS is active.
+func zeroDNSResponseTTLsInIPv4UDPPacket(pkt []byte) {
+	if len(pkt) < 40 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return
+	}
+	if binary.BigEndian.Uint16(pkt[6:8])&0x1fff != 0 {
+		return
+	}
+	ihl := int(pkt[0]&0x0f) * 4
+	if ihl < 20 || len(pkt) < ihl+8+12 {
+		return
+	}
+	if binary.BigEndian.Uint16(pkt[ihl:ihl+2]) != 53 {
+		return
+	}
+	if zeroDNSResponseTTLs(pkt[ihl+8:]) {
+		// IPv4 UDP checksum 0 means checksum disabled (valid per RFC 768 on local TUN).
+		pkt[ihl+6] = 0
+		pkt[ihl+7] = 0
+	}
 }
 
 func dnsQuestionEnd(p []byte) int {

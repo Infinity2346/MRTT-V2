@@ -35,8 +35,8 @@ const (
 	// returnChBuf — глубина канала пакетов, готовых к записи в TUN. С запасом
 	// под всплески downlink (Chrome/Telegram) через несколько TURN-воркеров,
 	// чтобы Reader не дропал пакеты при кратких паузах записи в TUN.
-	returnChBuf     = 4096
-	prioBuf         = 256
+	returnChBuf     = 8192
+	prioBuf         = 512
 	orderedQueueBuf = workerSendBuf * 4
 
 	// maxDwellMS — сколько максимум миллисекунд подряд пакеты идут через один
@@ -611,6 +611,9 @@ func (d *Dispatcher) writeLoop() {
 			if d.tunFile != nil {
 				if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
 					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
+				}
+				if appDNSEnabled.Load() {
+					zeroDNSResponseTTLsInIPv4UDPPacket(pkt)
 				}
 				if _, err := d.tunFile.Write(pkt); err != nil {
 					d.downWriteErrors.Add(1)

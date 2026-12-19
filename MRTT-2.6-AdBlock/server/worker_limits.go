@@ -76,3 +76,25 @@ func manageWorkerLimits(path string, input io.Reader) (any, error) {
 	}
 	return map[string]string{"status": "ok"}, nil
 }
+
+// readDefaultProvider returns the server-configured default transport provider
+// ("vk" or "max") for passwordID from worker-limits.json, or "" if unset/missing.
+func readDefaultProvider(path, passwordID string) string {
+	if path == "" || passwordID == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) > 1<<20 {
+		return ""
+	}
+	var settings struct {
+		Defaults map[string]string `json:"defaults"`
+	}
+	if json.Unmarshal(raw, &settings) != nil {
+		return ""
+	}
+	if p := settings.Defaults[passwordID]; p == "vk" || p == "max" {
+		return p
+	}
+	return ""
+}

@@ -14,6 +14,8 @@ import (
 type bindingWorkerRequest struct {
 	Provider    string `json:"provider"`
 	Peer        string `json:"peer"`
+	AltProvider string `json:"alt_provider,omitempty"`
+	AltGrant    string `json:"alt_grant,omitempty"`
 	Device      string `json:"worker_device,omitempty"`
 	Demand      int    `json:"worker_demand,omitempty"`
 	Active      int    `json:"worker_active,omitempty"`
@@ -109,27 +111,40 @@ func (b *turnBinding) watchWorkerBudget(ctx context.Context, stats *Stats) {
 	b.workers.stats.Store(stats)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	syncTicks := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		if !b.workers.negotiated() {
+		syncTicks++
+		// Poll every 5s when MAX worker budget is negotiated; otherwise poll every 15s
+		// so VK <-> MAX config switches on the server still sync promptly across devices.
+		if !b.workers.negotiated() && syncTicks%3 != 0 {
 			continue
 		}
 		request := b.workers.report(true)
-		request.CallSession = b.callSession
+		request.CallSession = b.currentCallSession()
 		heartbeat, cancel := context.WithTimeout(ctx, 10*time.Second)
 		response, err := b.request(heartbeat, request)
 		if err == nil {
 			var result struct {
-				FairWorkers int `json:"fair_workers"`
+				FairWorkers     int      `json:"fair_workers"`
+				Provider        string   `json:"provider"`
+				DefaultProvider string   `json:"default_provider"`
+				BoundProviders  []string `json:"bound_providers"`
+				DNSDomain       string   `json:"dns_domain"`
 			}
-			if response.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(response.Body, 512)).Decode(&result) == nil &&
-				result.FairWorkers > 0 {
-				b.workers.apply(min(result.FairWorkers, b.workers.demand))
-				request.Quota = false
+			if response.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(response.Body, 2048)).Decode(&result) == nil {
+				if result.FairWorkers > 0 && b.workers.negotiated() {
+					b.workers.apply(min(result.FairWorkers, b.workers.demand))
+					request.Quota = false
+				}
+				if b.dns != nil && result.DNSDomain != "" {
+					b.dns.follow(result.DNSDomain)
+				}
+				b.applyServerSync(result.Provider, result.DefaultProvider, result.BoundProviders)
 			}
 			response.Body.Close()
 		}

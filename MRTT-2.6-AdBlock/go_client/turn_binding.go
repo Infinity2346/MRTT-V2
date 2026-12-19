@@ -22,11 +22,15 @@ import (
 )
 
 type turnBinding struct {
+	mu          sync.Mutex
 	provider    string
 	endpoint    string
 	grant       string
+	altProvider string
+	altGrant    string
 	peer        string
 	callSession string
+	lastSyncKey string
 	client      *http.Client
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
@@ -123,8 +127,86 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		}
 		callSession = base64.RawURLEncoding.EncodeToString(id[:])
 	}
-	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, callSession: callSession, client: client, dns: dns,
-		requestSlot: make(chan struct{}, 1)}, nil
+	altProvider := os.Getenv("MRTT_BINDING_ALT_PROVIDER")
+	altGrant := os.Getenv("MRTT_BINDING_ALT_GRANT")
+	os.Unsetenv("MRTT_BINDING_ALT_GRANT")
+	if altProvider != "" && altGrant != "" && (altProvider == "vk" || altProvider == "max") && altProvider != provider {
+		if altSecret, decErr := base64.RawURLEncoding.Strict().DecodeString(altGrant); decErr != nil || len(altSecret) != 32 {
+			altProvider, altGrant = "", ""
+		}
+	} else {
+		altProvider, altGrant = "", ""
+	}
+	return &turnBinding{
+		provider: provider, endpoint: endpoint, grant: grant,
+		altProvider: altProvider, altGrant: altGrant,
+		peer: peer, callSession: callSession, client: client, dns: dns,
+		requestSlot: make(chan struct{}, 1),
+	}, nil
+}
+
+func (b *turnBinding) currentProvider() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.provider
+}
+
+func (b *turnBinding) currentCallSession() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.callSession
+}
+
+func (b *turnBinding) applyServerSync(actualProvider, defaultProvider string, boundProviders []string) {
+	target := defaultProvider
+	if target != "vk" && target != "max" {
+		target = actualProvider
+	}
+	var switched bool
+	var emitLine string
+
+	b.mu.Lock()
+	if (target == "vk" || target == "max") && target == b.altProvider && b.altGrant != "" {
+		b.provider, b.altProvider = b.altProvider, b.provider
+		b.grant, b.altGrant = b.altGrant, b.grant
+		if b.provider == "vk" && b.callSession == "" {
+			var id [16]byte
+			if _, err := rand.Read(id[:]); err == nil {
+				b.callSession = base64.RawURLEncoding.EncodeToString(id[:])
+			}
+		} else if b.provider == "max" {
+			b.callSession = ""
+		}
+		switched = true
+	}
+	if target == "vk" || target == "max" {
+		var cleanBound []string
+		for _, p := range boundProviders {
+			if p == "vk" || p == "max" {
+				cleanBound = append(cleanBound, p)
+			}
+		}
+		boundCSV := strings.Join(cleanBound, ",")
+		syncKey := target + "|" + boundCSV
+		if syncKey != b.lastSyncKey {
+			b.lastSyncKey = syncKey
+			emitLine = "MRTT_BINDING_SYNC|" + syncKey
+		}
+	}
+	b.mu.Unlock()
+
+	if switched {
+		for i := range b.leases {
+			b.leases[i].mu.Lock()
+			b.leases[i].reuseUntil = time.Time{}
+			b.leases[i].refreshUntil = time.Time{}
+			b.leases[i].mu.Unlock()
+		}
+		fmt.Printf("[СИНК] Сервер переключил транспорт на %s (ссылка остаётся прежней)\n", strings.ToUpper(target))
+	}
+	if emitLine != "" {
+		fmt.Println(emitLine)
+	}
 }
 
 // warmUp raises the DNS tunnel ahead of time, so its setup is not counted as
@@ -206,7 +288,7 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	}()
 	report := b.workers.report(false)
 	report.CallSlot = slot
-	report.CallSession = b.callSession
+	report.CallSession = b.currentCallSession()
 	resp, err := b.request(ctx, report)
 	if err != nil {
 		var startErr *mdttStartError
@@ -266,14 +348,17 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		return "", "", nil, fmt.Errorf("сервер привязки не выдал TURN-доступ (HTTP %d)", resp.StatusCode)
 	}
 	var result struct {
-		Username      string   `json:"username"`
-		Password      string   `json:"password"`
-		URLs          []string `json:"urls"`
-		ExpiresAt     int64    `json:"expires_at"`
-		FairWorkers   int      `json:"fair_workers"`
-		VKCallSlots   int32    `json:"vk_call_slots"`
-		MAXLeaseSlots int32    `json:"max_lease_slots"`
-		DNSDomain     string   `json:"dns_domain"`
+		Username        string   `json:"username"`
+		Password        string   `json:"password"`
+		URLs            []string `json:"urls"`
+		ExpiresAt       int64    `json:"expires_at"`
+		FairWorkers     int      `json:"fair_workers"`
+		VKCallSlots     int32    `json:"vk_call_slots"`
+		MAXLeaseSlots   int32    `json:"max_lease_slots"`
+		DNSDomain       string   `json:"dns_domain"`
+		Provider        string   `json:"provider"`
+		DefaultProvider string   `json:"default_provider"`
+		BoundProviders  []string `json:"bound_providers"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
 	if err != nil || len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
@@ -286,10 +371,12 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		result.ExpiresAt <= now+10 || result.ExpiresAt > now+600 {
 		return "", "", nil, errors.New("сервер выдал неполный или просроченный TURN-доступ")
 	}
-	if b.provider == "vk" {
+	b.applyServerSync(result.Provider, result.DefaultProvider, result.BoundProviders)
+	activeProv := b.currentProvider()
+	if activeProv == "vk" {
 		b.callSlots.Store(max(1, result.VKCallSlots))
 	}
-	if b.provider == "max" {
+	if activeProv == "max" {
 		b.callSlots.Store(max(1, result.MAXLeaseSlots))
 		b.workers.apply(result.FairWorkers)
 	}
@@ -332,13 +419,17 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 		}
 		endpoint = viaDNS
 	}
+	b.mu.Lock()
 	payload.Provider, payload.Peer = b.provider, b.peer
+	grant := b.grant
+	payload.AltProvider, payload.AltGrant = b.altProvider, b.altGrant
+	b.mu.Unlock()
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+b.grant)
+	req.Header.Set("Authorization", "Bearer "+grant)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if b.dns != nil && ctx.Err() == nil {

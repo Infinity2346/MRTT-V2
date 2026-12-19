@@ -130,7 +130,16 @@ internal fun ProfileLinkPreview(title: String, link: String?, loading: Boolean =
 
 internal fun generateQrCode(text: String, size: Int): Bitmap? {
     return try {
-        val hints = mapOf(EncodeHintType.MARGIN to 1)
+        val hints = mutableMapOf<EncodeHintType, Any>(
+            EncodeHintType.MARGIN to 2,
+            EncodeHintType.CHARACTER_SET to "UTF-8",
+            // Для длинных mrtt:// ссылок уровень L уменьшает плотность матрицы и делает модули крупнее.
+            EncodeHintType.ERROR_CORRECTION to if (text.length > 150) {
+                com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.L
+            } else {
+                com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.M
+            },
+        )
         val bitMatrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
         val width = bitMatrix.width
         val height = bitMatrix.height

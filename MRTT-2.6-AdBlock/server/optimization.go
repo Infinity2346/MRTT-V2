@@ -11,6 +11,11 @@ func enableBBR() {
 		{"sysctl", "-w", "net.ipv4.tcp_congestion_control=bbr"},
 		{"sysctl", "-w", "net.core.rmem_max=25165824"},
 		{"sysctl", "-w", "net.core.wmem_max=25165824"},
+		{"sysctl", "-w", "net.core.rmem_default=4194304"},
+		{"sysctl", "-w", "net.core.wmem_default=4194304"},
+		{"sysctl", "-w", "net.core.netdev_max_backlog=16384"},
+		{"sysctl", "-w", "net.ipv4.udp_rmem_min=16384"},
+		{"sysctl", "-w", "net.ipv4.udp_wmem_min=16384"},
 		{"sysctl", "-w", "net.ipv4.tcp_rmem=4096 87380 25165824"},
 		{"sysctl", "-w", "net.ipv4.tcp_wmem=4096 65536 25165824"},
 	}
