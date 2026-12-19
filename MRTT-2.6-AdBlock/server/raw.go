@@ -440,17 +440,22 @@ func (r *rawRouter) hasSession(dst string) bool {
 }
 
 func (r *rawRouter) downlinkLoop() {
-	buf := make([]byte, 2048)
 	var lastDst [4]byte
 	var lastDstStr string
 	for {
+		// Each read owns a pooled buffer. On successful enqueue ownership moves
+		// to the downlink worker; every early exit returns it to the pool. This
+		// avoids copying every UDP datagram before the asynchronous write.
+		buf := getBuf2048()
 		n, err := r.file.Read(buf)
 		if err != nil {
+			putBuf2048(buf)
 			log.Printf("[RAW] downlink остановлен: %v", err)
 			return
 		}
 		pkt := buf[:n]
 		if len(pkt) < 20 || pkt[0]>>4 != 4 {
+			putBuf2048(pkt)
 			continue // короткий пакет или не IPv4 — raw-режим IPv6 не поддерживает, как и WG-путь
 		}
 		var dstIP [4]byte
@@ -464,6 +469,7 @@ func (r *rawRouter) downlinkLoop() {
 			if atomic.CompareAndSwapUint32(&r.noSessionLogged, 0, 1) {
 				log.Printf("[RAW] downlink: нет сессии для %s (пакет от интернета, но клиент не зарегистрирован)", dst)
 			}
+			putBuf2048(pkt)
 			continue
 		}
 		// Ответ DNS для домена из правил, адреса которого не попали в nft
@@ -471,20 +477,15 @@ func (r *rawRouter) downlinkLoop() {
 		// иначе первые соединения ушли бы мимо маршрута правила. Резолвер
 		// клиента повторит запрос.
 		if !nodeRoutes.observeDNS(pkt, true) {
+			putBuf2048(pkt)
 			continue
 		}
-		pktLen := len(pkt)
-		// Копируем в pooled-буфер: pkt живёт в общем buf, который readLoop
-		// тут же перезапишет следующим Read — writer-горутина воркера должна
-		// получить свою независимую копию, раз запись теперь асинхронная.
-		out := getBuf2048()[:pktLen]
-		copy(out, pkt)
-		if r.enqueueDownlink(dst, out) {
+		if r.enqueueDownlink(dst, pkt) {
 			if atomic.CompareAndSwapUint32(&r.firstDownlink, 0, 1) {
-				log.Printf("[RAW] Первый downlink-пакет доставлен клиенту %s (%d байт)", dst, pktLen)
+				log.Printf("[RAW] Первый downlink-пакет доставлен клиенту %s (%d байт)", dst, len(pkt))
 			}
 		} else {
-			putBuf2048(out)
+			putBuf2048(pkt)
 		}
 	}
 }

@@ -693,7 +693,6 @@ func RunSession(
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
-		b := make([]byte, 2000)
 		var lastReadDeadline time.Time
 		for {
 			if sessCtx.Err() != nil {
@@ -706,8 +705,14 @@ func RunSession(
 					return
 				}
 			}
+
+			// Read уже записывает datagram в предоставленный буфер. Передаём
+			// этот буфер дальше без второй копии: ReturnCh ownership переносит
+			// его в writeLoop, а putPktBuf возвращает его в пул после записи TUN.
+			b := getPktBuf(2000)
 			n, readErr := activeConn.Read(b)
 			if readErr != nil {
+				putPktBuf(b)
 				if sessCtx.Err() != nil {
 					return
 				}
@@ -721,13 +726,20 @@ func RunSession(
 				}
 				return
 			}
+			if sessCtx.Err() != nil {
+				putPktBuf(b)
+				return
+			}
+			pkt := b[:n]
 
 			// Ответ сервера на keepalive — пульс для проверки живости.
-			if n == 1 && b[0] == keepaliveByte {
+			if n == 1 && pkt[0] == keepaliveByte {
+				putPktBuf(pkt)
 				liveness.notePong(time.Now())
 				continue
 			}
-			if tp.RawMode && (n < 20 || b[0]>>4 != 4) {
+			if tp.RawMode && (n < 20 || pkt[0]>>4 != 4) {
+				putPktBuf(pkt)
 				continue
 			}
 			liveness.noteRx(time.Now())
@@ -736,8 +748,6 @@ func RunSession(
 				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Получен ПЕРВЫЙ пакет из соединения (%d байт)", sessionID, n)
 			}
 
-			pkt := getPktBuf(n)
-			copy(pkt, b[:n])
 			select {
 			case d.ReturnCh <- pkt:
 			case <-sessCtx.Done():
