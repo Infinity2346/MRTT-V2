@@ -829,7 +829,7 @@ object TunnelManager {
                     isConnecting.value = false
                     markRunning(true)
                     stats.value = "Ожидание данных..."
-                    startLogReader(params.profileId, binding, providerLabel)
+                    startLogReader(params.profileId, binding, providerLabel, params.goDnsArg)
                     startWatchdog(appContext, params)
                     true
                 }
@@ -965,7 +965,7 @@ object TunnelManager {
     }
 
     @SuppressLint("StaticFieldLeak")
-    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String) {
+    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String, goDnsArg: String) {
         val observedProcess = process ?: return
         val observedRawSocket = rawTunSockName
         readerJob = scope.launch {
@@ -1529,7 +1529,7 @@ object TunnelManager {
                             }
                             val ip = fields["IP"].orEmpty()
                             val serverDnsCsv = fields["DNS"].orEmpty()
-                            val dnsCsv = resolveClientTunnelDnsCsv(params.goDnsArg, serverDnsCsv)
+                            val dnsCsv = resolveClientTunnelDnsCsv(goDnsArg, serverDnsCsv)
                             val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
