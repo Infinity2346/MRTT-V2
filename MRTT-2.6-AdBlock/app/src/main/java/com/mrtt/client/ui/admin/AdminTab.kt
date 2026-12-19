@@ -66,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -751,6 +752,10 @@ private fun AdminPasswordCard(
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (entry.activeDevices > 0) {
+                        Spacer(Modifier.width(8.dp))
+                        LiveUserPulseBadge(activeCount = entry.activeDevices)
+                    }
                 }
             }
             Switch(checked = !entry.isDeactivated, onCheckedChange = { onToggleActive() }, enabled = !isBusy,
@@ -784,6 +789,69 @@ private fun AdminPasswordCard(
             InfoStat(label = "Трафик", value = formatBytes(entry.upBytes + entry.downBytes), modifier = Modifier.weight(1f))
         }
 
+    }
+}
+
+/**
+ * Живой пульсирующий зелёный индикатор (radar-pulse): показывает без лишнего текста,
+ * что пользователь прямо сейчас подключён к этому конфигу.
+ */
+@Composable
+private fun LiveUserPulseBadge(activeCount: Int) {
+    val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "live_pulse")
+    val pulseScale by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 2.15f,
+        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+            animation = androidx.compose.animation.core.tween(1300),
+            repeatMode = androidx.compose.animation.core.RepeatMode.Restart,
+        ),
+        label = "pulse_scale",
+    )
+    val pulseAlpha by transition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 0f,
+        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+            animation = androidx.compose.animation.core.tween(1300),
+            repeatMode = androidx.compose.animation.core.RepeatMode.Restart,
+        ),
+        label = "pulse_alpha",
+    )
+    val liveColor = MRTTColors.connected
+    Surface(
+        color = liveColor.copy(alpha = 0.14f),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(50),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                modifier = Modifier.size(14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                    val coreR = size.minDimension * 0.27f
+                    drawCircle(
+                        color = liveColor.copy(alpha = pulseAlpha),
+                        radius = coreR * pulseScale,
+                    )
+                    drawCircle(
+                        color = liveColor,
+                        radius = coreR,
+                    )
+                }
+            }
+            if (activeCount > 1) {
+                Text(
+                    "$activeCount",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = liveColor,
+                )
+            }
+        }
     }
 }
 

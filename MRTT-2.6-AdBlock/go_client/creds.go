@@ -800,6 +800,8 @@ func GetCreds(ctx context.Context, link string, streamID int) (string, string, [
 
 func goDNSServersForPreset(preset string) []string {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "auto":
+		return []string{"1.1.1.1:53", "77.88.8.8:53"}
 	case "yandex-safe":
 		return []string{"77.88.8.88:53", "77.88.8.2:53"}
 	case "yandex-family":

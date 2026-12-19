@@ -787,9 +787,11 @@ object TunnelManager {
                 val knownAppDomains = mapOf(
                     "com.google.android.apps.bard" to listOf(
                         "gemini.google.com", "generativelanguage.googleapis.com",
-                        "alkalimakersuite-pa.clients6.google.com", "aistudio.google.com",
-                        "bard.google.com", "proactivebackend-pa.googleapis.com",
-                        "assistant-s3-pa.googleapis.com",
+                        "content-generativelanguage.googleapis.com",
+                        "alkalimakersuite-pa.clients6.google.com", "waa-pa.clients6.google.com",
+                        "aistudio.google.com", "bard.google.com",
+                        "proactivebackend-pa.googleapis.com", "assistant-s3-pa.googleapis.com",
+                        "play.googleapis.com",
                     ),
                     "com.openai.chatgpt" to listOf("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"),
                     "com.spotify.music" to listOf("spotify.com", "scdn.co"),
@@ -810,6 +812,10 @@ object TunnelManager {
                 val domainDnsEnv = domainEntries.joinToString(";")
                 if (domainDnsEnv.isNotEmpty()) {
                     env["MRTT_DOMAIN_DNS"] = domainDnsEnv
+                    env["MRTT_APP_DNS"] = "1"
+                }
+                if (dns.equals("auto", ignoreCase = true)) {
+                    env["MRTT_AUTO_DNS"] = "1"
                     env["MRTT_APP_DNS"] = "1"
                 }
                 if (dnsOverrides.isNotEmpty()) env["MRTT_APP_DNS"] = "1"

@@ -467,42 +467,120 @@ private fun DomainDnsChoice(store: SettingsStore, enabled: Boolean) {
     val scope = rememberCoroutineScope()
     val raw by store.domainDnsRules.collectAsStateWithLifecycle(initialValue = "")
     var editing by remember { mutableStateOf(false) }
-    val count = remember(raw) {
-        raw.lines().count { l -> val t = l.trim(); t.isNotEmpty() && !t.startsWith("#") && '=' in t }
+
+    fun parseRules(text: String): List<Pair<String, String>> =
+        text.lines().mapNotNull { line ->
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#") || '=' !in t) null
+            else {
+                val idx = t.indexOf('=')
+                val d = t.substring(0, idx).trim()
+                val v = t.substring(idx + 1).trim()
+                if (d.isNotEmpty() && v.isNotEmpty()) d to v else null
+            }
+        }
+
+    fun formatDnsLabel(dnsArg: String): String {
+        val preset = SettingsStore.dnsPresetById(dnsArg.trim().lowercase())
+        if (preset != null) return preset.label
+        return dnsArg.removePrefix("custom:").removePrefix("doh:")
     }
+
+    val savedRules = remember(raw) { parseRules(raw) }
+    val domainDnsOptions = remember {
+        SettingsStore.DNS_PRESETS.map { it.id to it.label } + ("custom" to "Свой DNS (IP / DoH)")
+    }
+
     OutlinedButton(
         onClick = { editing = true },
         enabled = enabled,
         shape = CircleShape,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Text(if (count > 0) "DNS для доменов ($count)" else "DNS для доменов (Chrome и др.)")
+        Text(if (savedRules.isNotEmpty()) "DNS для доменов (${savedRules.size})" else "DNS для доменов (Chrome и др.)")
     }
     if (editing) {
-        var text by remember(raw) { mutableStateOf(raw) }
+        var rules by remember(raw) { mutableStateOf(parseRules(raw)) }
+        var domainInput by remember { mutableStateOf("") }
+        var selectedDns by remember { mutableStateOf("xbox") }
+        var customDnsInput by remember { mutableStateOf("") }
+
         MrttDialog(
             onDismissRequest = { editing = false },
             title = { Text("DNS для отдельных доменов") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                ) {
                     Text(
-                        "Укажите по одному правилу на строку в формате домен=DNS (работает и для поддоменов, в Chrome и любых приложениях). Например:\nxbox.com=176.99.11.77\ngemini.google.com=153.80.200.170",
+                        "Выберите DNS из списка (работает для домена и всех поддоменов в Chrome и любых приложениях).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedTextField(
-                        value = text,
-                        onValueChange = { text = it },
-                        label = { Text("домен=DNS (IP или google/yandex/cloudflare)") },
-                        minLines = 4,
-                        maxLines = 8,
+                        value = domainInput,
+                        onValueChange = { domainInput = it },
+                        label = { Text("Домен (например gemini.google.com)") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    MrttChoice("DNS", selectedDns, domainDnsOptions, enabled = true) { selectedDns = it }
+                    if (selectedDns == "custom") {
+                        OutlinedTextField(
+                            value = customDnsInput,
+                            onValueChange = { customDnsInput = it },
+                            label = { Text("IP или DoH URL (например 111.88.96.54)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val cleanDom = domainInput.trim().lowercase()
+                                .removePrefix("https://").removePrefix("http://")
+                                .substringBefore('/').removePrefix("*.").trim('.')
+                            val dnsVal = if (selectedDns == "custom") customDnsInput.trim() else selectedDns
+                            if (cleanDom.isNotEmpty() && dnsVal.isNotEmpty()) {
+                                rules = rules.filterNot { it.first.equals(cleanDom, ignoreCase = true) } + (cleanDom to dnsVal)
+                                domainInput = ""
+                                customDnsInput = ""
+                            }
+                        },
+                        enabled = domainInput.trim().isNotEmpty() &&
+                            (selectedDns != "custom" || customDnsInput.trim().isNotEmpty()),
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Добавить правило") }
+
+                    if (rules.isNotEmpty()) {
+                        HorizontalDivider()
+                        rules.forEach { (dom, dnsArg) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(dom, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        formatDnsLabel(dnsArg),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                TextButton(onClick = { rules = rules.filterNot { it.first == dom } }) {
+                                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    scope.launch { store.saveDomainDnsRules(text) }
+                    val serialized = rules.joinToString("\n") { (d, v) -> "$d=$v" }
+                    scope.launch { store.saveDomainDnsRules(serialized) }
                     editing = false
                 }) { Text("Сохранить") }
             },

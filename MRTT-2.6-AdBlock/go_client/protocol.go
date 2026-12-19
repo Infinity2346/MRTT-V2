@@ -142,7 +142,7 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 	b := make([]byte, 4096)
 	defer conn.SetReadDeadline(time.Time{})
 	var n int
-	for _, wait := range []time.Duration{1500 * time.Millisecond, 3 * time.Second, 10 * time.Second} {
+	for _, wait := range []time.Duration{1000 * time.Millisecond, 1500 * time.Millisecond, 2500 * time.Millisecond} {
 		if _, err = conn.Write([]byte(payload)); err != nil {
 			return "", "", 0, "", fmt.Errorf("отправка GETCONF_RAW: %w", err)
 		}

@@ -278,6 +278,8 @@ class SettingsStore(context: Context) {
 
         /** Встроенные DNS-пресеты (синхронизированы с go_client/creds.go и go_client/doh.go). */
         val DNS_PRESETS: List<DnsPreset> = listOf(
+            // Умный Авто DNS (.ru/.su -> Яндекс, остальные -> Cloudflare, мгновенный fallback)
+            DnsPreset("auto", "Авто DNS (умный)", listOf("1.1.1.1", "77.88.8.8"), displayTitle = "Авто DNS (умный)"),
             // UDP DNS (РФ и глобальные)
             DnsPreset("yandex", "Яндекс", listOf("77.88.8.8", "77.88.8.1"), displayTitle = "Яндекс DNS"),
             DnsPreset("yandex-safe", "Яндекс (безопасный)", listOf("77.88.8.88", "77.88.8.2"), displayTitle = "Яндекс DNS (безопасный)"),

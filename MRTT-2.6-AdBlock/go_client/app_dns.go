@@ -280,7 +280,53 @@ func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked boo
 			return
 		}
 		if appDNSEnabled.Load() && ok && info.dnsArg == "" {
+			if autoDNSEnabled.Load() {
+				semTimer := time.NewTimer(1500 * time.Millisecond)
+				select {
+				case appDNSSem <- struct{}{}:
+					semTimer.Stop()
+					defer func() { <-appDNSSem }()
+				case <-d.ctx.Done():
+					semTimer.Stop()
+					return
+				case <-semTimer.C:
+					if p := buildDNSServFailPacket(q); p != nil && d.ctx.Err() == nil {
+						_, _ = tun.Write(p)
+					}
+					return
+				}
+				for _, replyPkt := range d.resolveAutoDNS(q) {
+					if d.ctx.Err() != nil {
+						break
+					}
+					_, _ = tun.Write(replyPkt)
+				}
+				return
+			}
 			noteAppDNSFallback("у этого пакета нет своего DNS — запрос ушёл в DNS туннеля")
+		}
+		if autoDNSEnabled.Load() {
+			semTimer := time.NewTimer(1500 * time.Millisecond)
+			select {
+			case appDNSSem <- struct{}{}:
+				semTimer.Stop()
+				defer func() { <-appDNSSem }()
+			case <-d.ctx.Done():
+				semTimer.Stop()
+				return
+			case <-semTimer.C:
+				if p := buildDNSServFailPacket(q); p != nil && d.ctx.Err() == nil {
+					_, _ = tun.Write(p)
+				}
+				return
+			}
+			for _, replyPkt := range d.resolveAutoDNS(q) {
+				if d.ctx.Err() != nil {
+					break
+				}
+				_, _ = tun.Write(replyPkt)
+			}
+			return
 		}
 		d.stats.TotalBytesUp.Add(int64(len(q)))
 		d.tunReadCount.Add(1)
@@ -328,6 +374,7 @@ func (d *Dispatcher) resolvePerAppDNS(queryPkt []byte, dnsArg string) [][]byte {
 		if d.ctx.Err() != nil {
 			return nil
 		}
+		noteAppDNSFallback("ошибка отдельного DNS (" + dnsArg + "): " + err.Error())
 		if p := buildDNSServFailPacket(queryPkt); p != nil {
 			return [][]byte{p}
 		}

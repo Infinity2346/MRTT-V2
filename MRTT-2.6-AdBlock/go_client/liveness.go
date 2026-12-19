@@ -37,15 +37,14 @@ const (
 	keepaliveIntervalSleep = 20 * time.Second
 	livenessTimeoutSleep   = 60 * time.Second
 
-	// livenessWakeWindow — сколько ждать ответа после пробуждения. Было 5 с
-	// и один keepalive: после сна радио поднимается секунды, один потерянный
-	// UDP-пакет снимал живой поток, а массовое переподключение всех потоков
-	// упиралось в квоту TURN (486) — старые allocation ещё висят у VK.
-	livenessWakeWindow = 10 * time.Second
+	// livenessWakeWindow — сколько ждать ответа после пробуждения: 6 с (с
+	// пробами раз в 1 с) переживает потерю первых UDP-проб при подъёме радио,
+	// но быстро снимает мёртвые после долгого фона воркеры.
+	livenessWakeWindow = 6 * time.Second
 
 	// livenessWakeProbe — keepalive в окне пробуждения: часто, чтобы один
 	// потерянный пакет не решал судьбу потока.
-	livenessWakeProbe = 2 * time.Second
+	livenessWakeProbe = time.Second
 
 	// livenessFreezeGap — если между двумя тиками прошло больше, процесс
 	// был заморожен (сон телефона, Doze, заморозка фоновых приложений).

@@ -68,7 +68,7 @@ func setupRawMSSClamping() {
 			exec.Command("iptables", "-t", "mangle", "-I", "FORWARD", dir, rawServerCIDR,
 				"-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN",
 				"-m", "comment", "--comment", "MRTT_RAW_MANAGED",
-				"-j", "TCPMSS", "--set-mss", "1240").Run()
+				"-j", "TCPMSS", "--set-mss", "1200").Run()
 		}
 		return
 	}

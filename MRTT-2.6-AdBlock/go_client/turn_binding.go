@@ -382,8 +382,11 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		BoundProviders  []string `json:"bound_providers"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
-	if err != nil || len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
-		return "", "", nil, errors.New("неверный ответ сервера привязки TURN")
+	if err != nil || len(raw) == 0 {
+		return "", "", nil, fmt.Errorf("%w (пустой ответ сервера привязки)", errBindingBusy)
+	}
+	if len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
+		return "", "", nil, fmt.Errorf("%w (повреждённый ответ сервера привязки)", errBindingBusy)
 	}
 	now := time.Now().Unix()
 	urls := normalizeTurnURLs(result.URLs)

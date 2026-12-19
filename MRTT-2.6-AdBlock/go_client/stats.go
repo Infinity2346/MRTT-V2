@@ -81,7 +81,7 @@ func formatThroughputRate(bytesPerSecond int64) string {
 }
 
 func (s *Stats) RunLoop(shutdown <-chan struct{}) {
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	lastSample := time.Now()
 	var lastUp, lastDown int64

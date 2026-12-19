@@ -660,49 +660,6 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 		return false
 	}
 	now := time.Now().UnixMilli()
-	// Multi-worker TCP/QUIC striping for R1-capable clients: frame with 5-byte
-	// reorder header (0xF1 || seq) and stripe across a tight hot pool of up to 8
-	// live least-loaded TURN workers in 4-packet mini-bursts. Keeping the pool
-	// tight avoids slow/lossy tail relays (preventing jitter > 75ms and false TCP
-	// losses) while still aggregating 8x single-TURN bandwidth (40-80+ Mbps).
-	if ordered && cs.supportsReorder && len(cs.workers) > 1 && len(pkt) <= 1340 {
-		seq := cs.dlSeq
-		cs.dlSeq++
-		framed := getBuf2048()[:5+len(pkt)]
-		framed[0] = 0xF1
-		framed[1] = byte(seq >> 24)
-		framed[2] = byte(seq >> 16)
-		framed[3] = byte(seq >> 8)
-		framed[4] = byte(seq)
-		copy(framed[5:], pkt)
-
-		const hotPoolCap = 8
-		poolSize := min(hotPoolCap, len(cs.workers))
-		startIdx := cs.stripeRR % poolSize
-		idx := nextLiveLeastLoaded(cs.workers[:poolSize], startIdx, now)
-		if idx >= 0 && cs.workers[idx].tryEnqueue(framed, false) {
-			cs.stripeBurst++
-			if cs.stripeBurst >= 4 {
-				cs.stripeRR = (idx + 1) % poolSize
-				cs.stripeBurst = 0
-			}
-			// On success the caller will not release the original packet.
-			putBuf2048(pkt)
-			r.mu.Unlock()
-			return true
-		}
-		if alt := tryEnqueueAny(cs.workers, cs.stripeRR+1, now, framed, false); alt >= 0 {
-			cs.stripeRR = (alt + 1) % poolSize
-			cs.stripeBurst = 0
-			putBuf2048(pkt)
-			r.mu.Unlock()
-			return true
-		}
-		// On failure downlinkLoop still owns pkt and releases it exactly once.
-		putBuf2048(framed)
-		r.mu.Unlock()
-		return false
-	}
 	if ordered {
 		worker := orderedDownlinkWorker(cs, key, now, len(pkt))
 		if worker != nil && worker.enqueueOrdered(pkt) {

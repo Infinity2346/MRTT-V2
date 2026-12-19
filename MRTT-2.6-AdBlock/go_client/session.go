@@ -285,9 +285,9 @@ func RunSession(
 			defer sessionWg.Done()
 			nextInterval := func() time.Duration {
 				if lowPowerMode.Load() {
-					return 40 * time.Second
+					return 20 * time.Second
 				}
-				return 25 * time.Second
+				return 15 * time.Second
 			}
 			t := time.NewTimer(nextInterval())
 			defer t.Stop()
