@@ -10,8 +10,8 @@ const (
 	dlReorderHdrLen   = 5
 	dlReorderSize     = 512
 	dlReorderMask     = dlReorderSize - 1
-	dlReorderMaxAhead = 96
-	dlReorderMaxWait  = 40 * time.Millisecond
+	dlReorderMaxAhead = 128
+	dlReorderMaxWait  = 75 * time.Millisecond
 )
 
 type dlReorderSlot struct {
@@ -105,6 +105,7 @@ func (rb *dlReorderBuffer) push(pkt []byte, now time.Time, emit func(payload []b
 }
 
 func (rb *dlReorderBuffer) drainReady(emit func(payload []byte, rawBuf []byte)) {
+	drained := false
 	for rb.pending > 0 {
 		idx := rb.nextSeq & dlReorderMask
 		s := &rb.slots[idx]
@@ -116,19 +117,14 @@ func (rb *dlReorderBuffer) drainReady(emit func(payload []byte, rawBuf []byte)) 
 		s.present = false
 		rb.pending--
 		rb.nextSeq++
+		drained = true
 		emit(buf[dlReorderHdrLen:], buf)
 	}
 	if rb.pending == 0 {
 		rb.waitFrom = time.Time{}
-	} else {
-		// Refresh waitFrom to the earliest queued packet so timers stay accurate.
-		var earliest time.Time
-		for i := 0; i < dlReorderSize; i++ {
-			if rb.slots[i].present && (earliest.IsZero() || rb.slots[i].queuedAt.Before(earliest)) {
-				earliest = rb.slots[i].queuedAt
-			}
-		}
-		rb.waitFrom = earliest
+	} else if drained {
+		// O(1) timer refresh instead of scanning all 512 slots on every packet.
+		rb.waitFrom = time.Now()
 	}
 }
 

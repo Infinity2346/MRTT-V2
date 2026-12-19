@@ -459,6 +459,58 @@ private fun TransportNetworkOptions(store: SettingsStore, enabled: Boolean) {
     DnsChoice("DNS", if (dns == "doh-custom") "custom" else dns, if (dns == "doh-custom") legacyDoh else custom, enabled) { selected, value ->
         scope.launch { store.saveGoDns(selected, custom = value) }
     }
+    DomainDnsChoice(store, enabled)
+}
+
+@Composable
+private fun DomainDnsChoice(store: SettingsStore, enabled: Boolean) {
+    val scope = rememberCoroutineScope()
+    val raw by store.domainDnsRules.collectAsStateWithLifecycle(initialValue = "")
+    var editing by remember { mutableStateOf(false) }
+    val count = remember(raw) {
+        raw.lines().count { l -> val t = l.trim(); t.isNotEmpty() && !t.startsWith("#") && '=' in t }
+    }
+    OutlinedButton(
+        onClick = { editing = true },
+        enabled = enabled,
+        shape = CircleShape,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(if (count > 0) "DNS для доменов ($count)" else "DNS для доменов (Chrome и др.)")
+    }
+    if (editing) {
+        var text by remember(raw) { mutableStateOf(raw) }
+        MrttDialog(
+            onDismissRequest = { editing = false },
+            title = { Text("DNS для отдельных доменов") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Укажите по одному правилу на строку в формате домен=DNS (работает и для поддоменов, в Chrome и любых приложениях). Например:\nxbox.com=176.99.11.77\ngemini.google.com=153.80.200.170",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        label = { Text("домен=DNS (IP или google/yandex/cloudflare)") },
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    scope.launch { store.saveDomainDnsRules(text) }
+                    editing = false
+                }) { Text("Сохранить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editing = false }) { Text("Отмена") }
+            },
+        )
+    }
 }
 
 @Composable

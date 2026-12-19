@@ -995,6 +995,12 @@ class SettingsStore(context: Context) {
 
     private fun transportWorkersKey(profileId: String, provider: String) = intPreferencesKey("transport_workers_${provider}_$profileId")
 
+    val domainDnsRules: Flow<String> = dataStore.data.map { it[stringPreferencesKey("domain_dns_rules")] ?: "" }
+
+    suspend fun saveDomainDnsRules(raw: String) {
+        dataStore.edit { it[stringPreferencesKey("domain_dns_rules")] = raw.trim() }
+    }
+
     internal fun transportWorkers(profileId: String, provider: String): Flow<Int?> = dataStore.data.map { prefs ->
         val other = if (provider == "max") "vk" else "max"
         prefs[transportWorkersKey(profileId, provider)]

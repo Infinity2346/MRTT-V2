@@ -778,6 +778,16 @@ object TunnelManager {
                 val dnsOverrides = runCatching { AppDns.parse(SettingsStore(context).appDns.first()) }
                     .getOrDefault(emptyMap())
                 appDnsOverrides = dnsOverrides
+                val domainDnsRaw = runCatching { SettingsStore(context).domainDnsRules.first() }
+                    .getOrDefault("")
+                val domainDnsEnv = domainDnsRaw.lines()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.startsWith("#") && '=' in it }
+                    .joinToString(";")
+                if (domainDnsEnv.isNotEmpty()) {
+                    env["MRTT_DOMAIN_DNS"] = domainDnsEnv
+                    env["MRTT_APP_DNS"] = "1"
+                }
                 if (dnsOverrides.isNotEmpty()) env["MRTT_APP_DNS"] = "1"
                 when (appPlan?.dnsPolicy ?: DnsPolicyKind.ALL) {
                     DnsPolicyKind.NONE -> Unit
@@ -1518,7 +1528,8 @@ object TunnelManager {
                                 k to v
                             }
                             val ip = fields["IP"].orEmpty()
-                            val dnsCsv = fields["DNS"].orEmpty()
+                            val serverDnsCsv = fields["DNS"].orEmpty()
+                            val dnsCsv = resolveClientTunnelDnsCsv(params.goDnsArg, serverDnsCsv)
                             val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
@@ -2720,6 +2731,37 @@ object TunnelManager {
             }
         }
         armPipelineStepTimeout(next)
+    }
+
+    /**
+     * Resolves the IPv4 DNS list to pass into RawTunVpnService.Builder.addDnsServer().
+     * Honors the user's selected DNS preset/custom IP in the app instead of always
+     * overriding it with the server's default Cloudflare (1.1.1.1,1.0.0.1) from RAWCONF.
+     */
+    private fun resolveClientTunnelDnsCsv(goDnsArg: String, serverFallbackCsv: String): String {
+        val trimmed = goDnsArg.trim()
+        if (trimmed.isEmpty() || trimmed.equals("operator", ignoreCase = true)) {
+            return serverFallbackCsv
+        }
+        val display = SettingsStore.goDnsDisplayFromArg(trimmed)
+        val ipv4FromDisplay = display.servers.mapNotNull { raw ->
+            val clean = raw.trim().removePrefix("udp://").removePrefix("tcp://")
+                .substringBefore(':').trim()
+            if (clean.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))) clean else null
+        }.distinct()
+        if (ipv4FromDisplay.isNotEmpty()) {
+            return ipv4FromDisplay.joinToString(",")
+        }
+        // Fallback IPv4 mapping when the user picked a DoH preset (Builder.addDnsServer takes IPv4).
+        val preset = display.preset.lowercase()
+        return when {
+            preset.contains("google") -> "8.8.8.8,8.8.4.4"
+            preset.contains("cloudflare") -> "1.1.1.1,1.0.0.1"
+            preset.contains("quad9") -> "9.9.9.9,149.112.112.112"
+            preset.contains("adguard") -> "94.140.14.14,94.140.15.15"
+            preset.contains("yandex") -> "77.88.8.8,77.88.8.1"
+            else -> serverFallbackCsv
+        }
     }
 
     private fun failConnectionPipeline(step: ConnectionStep) {

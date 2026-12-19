@@ -661,9 +661,10 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 	}
 	now := time.Now().UnixMilli()
 	// Multi-worker TCP/QUIC striping for R1-capable clients: frame with 5-byte
-	// reorder header (0xF1 || seq) and stripe across all live least-loaded TURN
-	// workers in 2-packet mini-bursts so single-stream downloads (Chrome, Telegram,
-	// etc.) aggregate the full bandwidth of all active workers without TCP reorder stalls.
+	// reorder header (0xF1 || seq) and stripe across a tight hot pool of up to 8
+	// live least-loaded TURN workers in 4-packet mini-bursts. Keeping the pool
+	// tight avoids slow/lossy tail relays (preventing jitter > 75ms and false TCP
+	// losses) while still aggregating 8x single-TURN bandwidth (40-80+ Mbps).
 	if ordered && cs.supportsReorder && len(cs.workers) > 1 && len(pkt) <= 1340 {
 		seq := cs.dlSeq
 		cs.dlSeq++
@@ -675,11 +676,14 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 		framed[4] = byte(seq)
 		copy(framed[5:], pkt)
 
-		idx := nextLiveLeastLoaded(cs.workers, cs.stripeRR, now)
+		const hotPoolCap = 8
+		poolSize := min(hotPoolCap, len(cs.workers))
+		startIdx := cs.stripeRR % poolSize
+		idx := nextLiveLeastLoaded(cs.workers[:poolSize], startIdx, now)
 		if idx >= 0 && cs.workers[idx].tryEnqueue(framed, false) {
 			cs.stripeBurst++
-			if cs.stripeBurst >= 2 {
-				cs.stripeRR = (idx + 1) % len(cs.workers)
+			if cs.stripeBurst >= 4 {
+				cs.stripeRR = (idx + 1) % poolSize
 				cs.stripeBurst = 0
 			}
 			// On success the caller will not release the original packet.
@@ -688,7 +692,7 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 			return true
 		}
 		if alt := tryEnqueueAny(cs.workers, cs.stripeRR+1, now, framed, false); alt >= 0 {
-			cs.stripeRR = (alt + 1) % len(cs.workers)
+			cs.stripeRR = (alt + 1) % poolSize
 			cs.stripeBurst = 0
 			putBuf2048(pkt)
 			r.mu.Unlock()

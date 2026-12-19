@@ -599,8 +599,32 @@ func (d *Dispatcher) writeLoop() {
 	}
 
 	reorder := newDLReorderBuffer()
-	flushTicker := time.NewTicker(10 * time.Millisecond)
-	defer flushTicker.Stop()
+	var flushTimer *time.Timer
+	var flushCh <-chan time.Time
+	armFlush := func() {
+		if reorder.pending > 0 {
+			if flushTimer == nil {
+				flushTimer = time.NewTimer(25 * time.Millisecond)
+				flushCh = flushTimer.C
+			} else if flushCh == nil {
+				flushTimer.Reset(25 * time.Millisecond)
+				flushCh = flushTimer.C
+			}
+		} else if flushTimer != nil && flushCh != nil {
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			flushCh = nil
+		}
+	}
+	defer func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+		}
+	}()
 
 	deliver := func(pkt []byte, rawBuf []byte) {
 		if proxy := d.httpProxy.Load(); proxy != nil && proxy.receive(pkt) {
@@ -654,13 +678,16 @@ func (d *Dispatcher) writeLoop() {
 		select {
 		case <-d.ctx.Done():
 			return
-		case now := <-flushTicker.C:
+		case now := <-flushCh:
+			flushCh = nil
 			if reorder.pending > 0 {
 				reorder.flushExpired(now, deliver)
+				armFlush()
 			}
 		case pkt := <-d.ReturnCh:
 			if len(pkt) >= dlReorderHdrLen+20 && pkt[0] == dlReorderMagic {
 				reorder.push(pkt, time.Now(), deliver)
+				armFlush()
 			} else {
 				deliver(pkt, pkt)
 			}

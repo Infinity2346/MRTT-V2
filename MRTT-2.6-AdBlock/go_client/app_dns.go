@@ -206,6 +206,35 @@ func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked boo
 			}
 			return
 		}
+		// Priority 1: per-domain DNS override (works for Chrome and any app
+		// independently of Android UID lookup).
+		if domDnsArg, _, domOK := lookupDomainDNS(q); domOK {
+			<-adOwnerSem
+			if d.ctx.Err() != nil {
+				return
+			}
+			semTimer := time.NewTimer(1500 * time.Millisecond)
+			select {
+			case appDNSSem <- struct{}{}:
+				semTimer.Stop()
+				defer func() { <-appDNSSem }()
+			case <-d.ctx.Done():
+				semTimer.Stop()
+				return
+			case <-semTimer.C:
+				if p := buildDNSServFailPacket(q); p != nil && d.ctx.Err() == nil {
+					_, _ = tun.Write(p)
+				}
+				return
+			}
+			for _, replyPkt := range d.resolvePerAppDNS(q, domDnsArg) {
+				if d.ctx.Err() != nil {
+					break
+				}
+				_, _ = tun.Write(replyPkt)
+			}
+			return
+		}
 		info, ok := queryDNSOwner(d.ctx, q)
 		<-adOwnerSem
 		if d.ctx.Err() != nil {
