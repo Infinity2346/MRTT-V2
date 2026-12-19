@@ -995,12 +995,22 @@ class SettingsStore(context: Context) {
 
     private fun transportWorkersKey(profileId: String, provider: String) = intPreferencesKey("transport_workers_${provider}_$profileId")
 
-    internal fun transportWorkers(profileId: String, provider: String): Flow<Int?> = dataStore.data.map {
-        it[transportWorkersKey(profileId, provider)]
+    internal fun transportWorkers(profileId: String, provider: String): Flow<Int?> = dataStore.data.map { prefs ->
+        val other = if (provider == "max") "vk" else "max"
+        prefs[transportWorkersKey(profileId, provider)]
+            ?: prefs[transportWorkersKey(profileId, other)]
     }
 
     internal suspend fun saveTransportWorkers(profileId: String, provider: String, workers: Int) {
-        dataStore.edit { it[transportWorkersKey(profileId, provider)] = workers.coerceIn(1, 100) }
+        val clamped = workers.coerceIn(1, 100)
+        dataStore.edit { prefs ->
+            prefs[transportWorkersKey(profileId, provider)] = clamped
+            // Preserve the user's chosen worker count across VK <-> MAX switches
+            // so switching providers never resets workers back to 9.
+            prefs[transportWorkersKey(profileId, "vk")] = clamped
+            prefs[transportWorkersKey(profileId, "max")] = clamped
+            prefs[WORKERS_PER_HASH] = clamped
+        }
     }
 
     suspend fun saveDirectMode(enabled: Boolean) {

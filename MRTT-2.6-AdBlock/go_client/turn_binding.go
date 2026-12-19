@@ -162,7 +162,7 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		beaconURL: beaconURL, beaconKey: beaconKey, grant: grant,
 		altProvider: altProvider, altGrant: altGrant,
 		peer: peer, callSession: callSession, client: client, relayClient: relayClient, dns: dns,
-		requestSlot: make(chan struct{}, 1),
+		requestSlot: make(chan struct{}, 4),
 	}, nil
 }
 
@@ -246,7 +246,7 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 
 func (b *turnBinding) allocateGate(ctx context.Context) <-chan time.Time {
 	b.allocateOnce.Do(func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
+		ticker := time.NewTicker(20 * time.Millisecond)
 		b.allocateTick = ticker.C
 		go func() {
 			<-ctx.Done()

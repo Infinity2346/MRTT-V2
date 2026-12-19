@@ -41,10 +41,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// Official Yandex Disk Polygon public OAuth client_id: lets any Yandex user grant
-// Disk access in one tap without registering a custom developer app or binding a card.
-private const val YANDEX_DISK_OAUTH_URL =
-    "https://oauth.yandex.ru/authorize?response_type=token&client_id=c473ca268cd749d3a8371351a8f2bcbd&force_confirm=yes"
+// Official Yandex Disk Polygon page: always uses Yandex's own active OAuth
+// client_id with full Disk read/write permissions, no custom app registration needed.
+private const val YANDEX_DISK_POLYGON_URL = "https://yandex.ru/dev/disk/poligon/"
 
 private suspend fun ManagedServer.beaconApi(path: String, body: JSONObject? = null): AdminApiClient.Result<JSONObject> {
     AdminApiClient.configureServer(ip, apiPort, adminCertPin)
@@ -262,13 +261,13 @@ private fun YandexOAuthWebViewDialog(
 
     fun tryExtractToken(rawUrl: String?): Boolean {
         if (delivered || rawUrl.isNullOrBlank()) return false
-        val frag = Uri.parse(rawUrl).fragment ?: return false
-        val token = frag.split("&")
-            .firstOrNull { it.startsWith("access_token=") }
+        val uri = Uri.parse(rawUrl)
+        val fromFrag = uri.fragment?.split("&")
+            ?.firstOrNull { it.startsWith("access_token=") }
             ?.substringAfter("access_token=")
             ?.let { Uri.decode(it) }
-            ?.takeIf { it.length >= 10 }
-            ?: return false
+        val fromQuery = uri.getQueryParameter("access_token")
+        val token = (fromFrag ?: fromQuery)?.trim()?.takeIf { it.length >= 10 } ?: return false
         delivered = true
         onToken(token)
         return true
@@ -286,6 +285,11 @@ private fun YandexOAuthWebViewDialog(
                 Text("Вход в Яндекс Диск", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = onDismiss) { Text("Закрыть") }
             }
+            Text(
+                "Нажмите «Получить OAuth-токен» → войдите в Яндекс и нажмите «Разрешить». Приложение само подхватит токен.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             AndroidView(
                 modifier = Modifier.fillMaxWidth().height(540.dp),
                 factory = { ctx ->
@@ -294,6 +298,32 @@ private fun YandexOAuthWebViewDialog(
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        settings.javaScriptCanOpenWindowsAutomatically = true
+                        settings.setSupportMultipleWindows(true)
+                        webChromeClient = object : android.webkit.WebChromeClient() {
+                            override fun onCreateWindow(
+                                view: WebView?,
+                                isDialog: Boolean,
+                                isUserGesture: Boolean,
+                                resultMsg: android.os.Message?,
+                            ): Boolean {
+                                // Keep Yandex OAuth popup inside the same WebView so we capture #access_token.
+                                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                val temp = WebView(ctx).apply {
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                                            val targetUrl = req?.url?.toString()
+                                            if (tryExtractToken(targetUrl)) return true
+                                            if (!targetUrl.isNullOrBlank()) view?.loadUrl(targetUrl)
+                                            return true
+                                        }
+                                    }
+                                }
+                                transport.webView = temp
+                                resultMsg.sendToTarget()
+                                return true
+                            }
+                        }
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                 return tryExtractToken(request?.url?.toString())
@@ -306,10 +336,20 @@ private fun YandexOAuthWebViewDialog(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                tryExtractToken(url)
+                                if (tryExtractToken(url)) return
+                                // Also read token if Polygon already populated its OAuth input box.
+                                view?.evaluateJavascript(
+                                    "(function(){var el=document.querySelector('input[placeholder*=\"OAuth\"],input[name*=\"token\"],input[value^=\"y0_\"]');return el?el.value:'';})()",
+                                ) { raw ->
+                                    val v = raw?.trim()?.trim('"')?.takeIf { it.startsWith("y0_") && it.length >= 20 }
+                                    if (v != null && !delivered) {
+                                        delivered = true
+                                        onToken(v)
+                                    }
+                                }
                             }
                         }
-                        loadUrl(YANDEX_DISK_OAUTH_URL)
+                        loadUrl(YANDEX_DISK_POLYGON_URL)
                     }
                 },
             )

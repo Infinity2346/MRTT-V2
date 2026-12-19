@@ -370,21 +370,47 @@ func (m *yandexBeaconManager) connect(ctx context.Context, rawToken string) erro
 		return err
 	}
 	beaconKey := base64.RawURLEncoding.EncodeToString(keyBytes)
-	remoteDir := "/mrtt_b_" + dirHex
+	remoteDir := "disk:/mrtt_b_" + dirHex
 	remotePath := remoteDir + "/b_" + fileHex + ".bin"
 
 	// 1. Create hidden random directory on Yandex Disk.
-	mkURL := fmt.Sprintf("%s/resources?path=%s", m.apiBase, url.QueryEscape(remoteDir))
-	mkResp, err := m.diskReq(ctx, http.MethodPut, token, mkURL, nil)
+	// Try disk:/ first; if token only has cloud_api:disk.app_folder (HTTP 403),
+	// automatically fall back to app:/mrtt_b_... which works for app-scoped tokens.
+	createDir := func(dir string) (int, string, error) {
+		mkURL := fmt.Sprintf("%s/resources?path=%s", m.apiBase, url.QueryEscape(dir))
+		mkResp, err := m.diskReq(ctx, http.MethodPut, token, mkURL, nil)
+		if err != nil {
+			return 0, "", fmt.Errorf("не удалось подключиться к Яндекс Диску: %w", err)
+		}
+		defer mkResp.Body.Close()
+		rawBody, _ := io.ReadAll(io.LimitReader(mkResp.Body, 512))
+		return mkResp.StatusCode, strings.TrimSpace(string(rawBody)), nil
+	}
+
+	status, bodyTxt, err := createDir(remoteDir)
 	if err != nil {
-		return fmt.Errorf("не удалось подключиться к Яндекс Диску: %w", err)
+		return err
 	}
-	mkResp.Body.Close()
-	if mkResp.StatusCode == http.StatusUnauthorized || mkResp.StatusCode == http.StatusForbidden {
-		return errors.New("Яндекс отклонил токен (401/403) — войдите в Яндекс заново")
+	if status == http.StatusForbidden {
+		// Retry inside app:/ (works when OAuth token only has app_folder scope).
+		appDir := "app:/mrtt_b_" + dirHex
+		appStatus, appBody, appErr := createDir(appDir)
+		if appErr == nil && (appStatus == http.StatusCreated || appStatus == http.StatusConflict) {
+			remoteDir = appDir
+			remotePath = remoteDir + "/b_" + fileHex + ".bin"
+			status, bodyTxt = appStatus, appBody
+		} else if appErr == nil {
+			status, bodyTxt = appStatus, appBody
+		}
 	}
-	if mkResp.StatusCode != http.StatusCreated && mkResp.StatusCode != http.StatusConflict {
-		return fmt.Errorf("ошибка создания папки на Яндекс Диске (HTTP %d)", mkResp.StatusCode)
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		if bodyTxt != "" {
+			return fmt.Errorf("Яндекс отклонил токен (HTTP %d: %s) — войдите в Яндекс заново", status, bodyTxt)
+		}
+		return fmt.Errorf("Яндекс отклонил токен (HTTP %d) — войдите в Яндекс заново", status)
+	}
+	if status != http.StatusCreated && status != http.StatusConflict {
+		return fmt.Errorf("ошибка создания папки на Яндекс Диске (HTTP %d: %s)", status, bodyTxt)
 	}
 
 	// 2. Build and upload initial encrypted beacon blob (pool of up to 6 starter TURN creds).

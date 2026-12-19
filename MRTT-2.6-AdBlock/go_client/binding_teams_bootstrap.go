@@ -43,7 +43,7 @@ func exchangeBindingOverConn(ctx context.Context, activeConn net.Conn, grant str
 	if _, err := activeConn.Write(append([]byte("BINDING:"), wireReq...)); err != nil {
 		return nil, fmt.Errorf("%s write: %w", via, err)
 	}
-	respBuf := make([]byte, 2048)
+	respBuf := make([]byte, 8192)
 	n, err := activeConn.Read(respBuf)
 	if err != nil {
 		return nil, fmt.Errorf("%s read: %w", via, err)
