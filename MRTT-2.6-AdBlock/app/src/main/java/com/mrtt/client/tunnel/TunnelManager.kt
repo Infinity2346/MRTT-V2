@@ -814,7 +814,7 @@ object TunnelManager {
                     env["MRTT_DOMAIN_DNS"] = domainDnsEnv
                     env["MRTT_APP_DNS"] = "1"
                 }
-                if (dns.equals("auto", ignoreCase = true)) {
+                if (params.goDnsArg.equals("auto", ignoreCase = true)) {
                     env["MRTT_AUTO_DNS"] = "1"
                     env["MRTT_APP_DNS"] = "1"
                 }
