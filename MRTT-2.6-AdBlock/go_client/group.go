@@ -568,13 +568,15 @@ func WorkerGroup(
 						strings.Contains(errStrLower, "allocation mismatch") ||
 						strings.Contains(errStrLower, "error 508"))
 
-					if hint := workerErrorHint(sessErr); hint != "" {
-						errStr += " | " + hint
-					} else if strings.Contains(errStrLower, "rate limit") ||
-						strings.Contains(errStrLower, "flood control") ||
-						strings.Contains(errStrLower, "ip mismatch") ||
-						strings.Contains(errStrLower, "error 29") {
-						errStr += " (ошибка со стороны ВК)"
+					if stats == nil || stats.ActiveConnections.Load() == 0 {
+						if hint := workerErrorHint(sessErr); hint != "" {
+							errStr += " | " + hint
+						} else if strings.Contains(errStrLower, "rate limit") ||
+							strings.Contains(errStrLower, "flood control") ||
+							strings.Contains(errStrLower, "ip mismatch") ||
+							strings.Contains(errStrLower, "error 29") {
+							errStr += " (ошибка со стороны ВК)"
+						}
 					}
 
 					if strings.Contains(errStr, "хеш мёртв") ||

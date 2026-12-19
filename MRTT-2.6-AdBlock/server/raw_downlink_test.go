@@ -46,7 +46,7 @@ func TestRawDownlinkAllSilentKeepsRoundRobin(t *testing.T) {
 }
 
 func TestRawDownlinkSpreadsOverLiveWorkers(t *testing.T) {
-	r, workers := testDownlinkWorkers(time.Second, 3*time.Second, 10*time.Second)
+	r, workers := testDownlinkWorkers(time.Second, 3*time.Second, 5*time.Second)
 	seen := map[*downlinkWorker]int{}
 	for i := 0; i < 300; i++ {
 		seen[r.pickDownlinkConn("10.0.0.2", 60)]++

@@ -27,9 +27,10 @@ import (
 const (
 	livenessTick = time.Second
 
-	// Экран включён: keepalive раз в 5 с, смерть — 15 с тишины.
+	// Экран включён: keepalive раз в 5 с, смерть — 9 с тишины (быстрый failover
+	// при отвале одного TURN-воркера, чтобы видео не зависало на 15 с).
 	keepaliveInterval = 5 * time.Second
-	livenessTimeout   = 15 * time.Second
+	livenessTimeout   = 9 * time.Second
 
 	// Экран выключен: keepalive раз в 20 с, смерть — 60 с тишины. NAT
 	// операторов и TURN-разрешения (300 с) это переживают; сервер

@@ -72,9 +72,10 @@ func orderedDownlinkWorker(cs *rawClientSessions, key downlinkUDPKey, now int64,
 		cs.orderedFlows[key] = f
 	}
 	needPick := downlinkWorkerIndex(cs.workers, f.worker) < 0 || f.worker.failed.Load()
-	if !needPick && f.worker.stale(now) && len(f.worker.orderedCh) == 0 {
-		// Current worker stopped responding and has no queued packets to overtake:
-		// move immediately to a live worker instead of blackholing the flow.
+	if !needPick && f.worker.stale(now) {
+		// Current worker stopped responding: move immediately to a live worker
+		// even if packets remain stuck in the dead worker's orderedCh, instead
+		// of blackholing video/downloads for 15+ seconds.
 		needPick = true
 	}
 	if !needPick && len(pktLen) > 0 && len(cs.workers) > 1 {

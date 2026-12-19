@@ -1141,7 +1141,7 @@ object TunnelManager {
                     // 0a. WRAP auth timeout — не фатально для отдельного воркера.
                     // Критичным считаем только ситуацию, когда за стартовое окно не поднялся ни один поток.
                     if (lineTrim.contains("WRAP_AUTH_TIMEOUT", true)) {
-                        if (activeWorkers.value > 0) {
+                        if (activeWorkers.value > 0 || sessionEverActive) {
                             wrapAuthTimeoutCount = 0
                             updateLog(
                                 "wrap_timeout_recovered",

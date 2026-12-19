@@ -102,7 +102,7 @@ type downlinkWorker struct {
 // долю downlink до idleTimeout (90 с): после пробуждения клиент поднимал
 // новые потоки, а половина входящего трафика ещё полторы минуты уходила в
 // мёртвые relay.
-const downlinkStaleAfter = 15 * time.Second
+const downlinkStaleAfter = 6 * time.Second
 
 func (w *downlinkWorker) noteRx(now time.Time) { w.lastRx.Store(now.UnixMilli()) }
 
