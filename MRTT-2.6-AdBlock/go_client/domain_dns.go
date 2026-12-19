@@ -38,11 +38,13 @@ func normalizeDomainDNSArg(raw string) string {
 		return "doh:" + v
 	}
 	if strings.HasPrefix(low, "custom:") || strings.HasPrefix(low, "doh:") ||
-		low == "google" || low == "cloudflare" || low == "yandex" || low == "quad9" || low == "adguard" || low == "operator" {
+		low == "google" || low == "cloudflare" || low == "yandex" || low == "quad9" ||
+		low == "adguard" || low == "xbox" || low == "doh-xbox" || low == "operator" {
 		return v
 	}
-	// Bare IPv4/IPv6 (optionally with :port) -> wrap as custom:<addr>
-	host := strings.Trim(v, "[]")
+	// Bare IPv4/IPv6 (single or comma-separated list, optionally with :port) -> wrap as custom:<addrs>
+	first := strings.TrimSpace(strings.Split(v, ",")[0])
+	host := strings.Trim(first, "[]")
 	if idx := strings.LastIndexByte(host, ':'); idx > 0 && strings.Count(host, ":") == 1 {
 		host = host[:idx]
 	}

@@ -780,10 +780,34 @@ object TunnelManager {
                 appDnsOverrides = dnsOverrides
                 val domainDnsRaw = runCatching { SettingsStore(context).domainDnsRules.first() }
                     .getOrDefault("")
-                val domainDnsEnv = domainDnsRaw.lines()
+                val domainEntries = mutableListOf<String>()
+                // Auto-expand per-app DNS into domain rules for apps whose DNS
+                // queries go through Android's system netd (UID 0 / AID_DNS on SDK 35),
+                // where getConnectionOwnerUid cannot attribute UDP/53 back to the app.
+                val knownAppDomains = mapOf(
+                    "com.google.android.apps.bard" to listOf(
+                        "gemini.google.com", "generativelanguage.googleapis.com",
+                        "alkalimakersuite-pa.clients6.google.com", "aistudio.google.com",
+                        "bard.google.com", "proactivebackend-pa.googleapis.com",
+                        "assistant-s3-pa.googleapis.com",
+                    ),
+                    "com.openai.chatgpt" to listOf("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"),
+                    "com.spotify.music" to listOf("spotify.com", "scdn.co"),
+                    "com.discord" to listOf("discord.com", "discord.gg", "discordapp.com"),
+                    "com.instagram.android" to listOf("instagram.com", "cdninstagram.com"),
+                    "com.zhiliaoapp.musically" to listOf("tiktok.com", "tiktokv.com", "tiktokcdn.com"),
+                    "com.ss.android.ugc.trill" to listOf("tiktok.com", "tiktokv.com", "tiktokcdn.com"),
+                )
+                dnsOverrides.forEach { (pkg, dnsArg) ->
+                    knownAppDomains[pkg]?.forEach { dom ->
+                        domainEntries.add("$dom=$dnsArg")
+                    }
+                }
+                domainDnsRaw.lines()
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && !it.startsWith("#") && '=' in it }
-                    .joinToString(";")
+                    .forEach { domainEntries.add(it) }
+                val domainDnsEnv = domainEntries.joinToString(";")
                 if (domainDnsEnv.isNotEmpty()) {
                     env["MRTT_DOMAIN_DNS"] = domainDnsEnv
                     env["MRTT_APP_DNS"] = "1"
