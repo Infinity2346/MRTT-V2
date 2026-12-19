@@ -1166,7 +1166,7 @@ object TunnelManager {
                                 runCatching {
                                     val changed = TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
                                     val active = currentParams
-                                    if (changed && isRunning.value && active != null && active.profileId == profileId) {
+                                    if (changed && running.value && active != null && active.profileId == profileId) {
                                         updateLog(
                                             "binding_sync_restart",
                                             "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
