@@ -293,6 +293,10 @@ type rawClientSessions struct {
 	udpFlows         map[downlinkUDPKey]*downlinkPinnedFlow
 	udpLastSweep     int64
 	udpRR            int
+	supportsReorder  bool
+	dlSeq            uint32
+	stripeRR         int
+	stripeBurst      int
 	orderedFlows     map[downlinkUDPKey]*downlinkPinnedFlow
 	orderedLastSweep int64
 }
@@ -656,6 +660,45 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 		return false
 	}
 	now := time.Now().UnixMilli()
+	// Multi-worker TCP/QUIC striping for R1-capable clients: frame with 5-byte
+	// reorder header (0xF1 || seq) and stripe across all live least-loaded TURN
+	// workers in 2-packet mini-bursts so single-stream downloads (Chrome, Telegram,
+	// etc.) aggregate the full bandwidth of all active workers without TCP reorder stalls.
+	if ordered && cs.supportsReorder && len(cs.workers) > 1 && len(pkt) <= 1340 {
+		seq := cs.dlSeq
+		cs.dlSeq++
+		framed := getBuf2048()[:5+len(pkt)]
+		framed[0] = 0xF1
+		framed[1] = byte(seq >> 24)
+		framed[2] = byte(seq >> 16)
+		framed[3] = byte(seq >> 8)
+		framed[4] = byte(seq)
+		copy(framed[5:], pkt)
+
+		idx := nextLiveLeastLoaded(cs.workers, cs.stripeRR, now)
+		if idx >= 0 && cs.workers[idx].tryEnqueue(framed, false) {
+			cs.stripeBurst++
+			if cs.stripeBurst >= 2 {
+				cs.stripeRR = (idx + 1) % len(cs.workers)
+				cs.stripeBurst = 0
+			}
+			// On success the caller will not release the original packet.
+			putBuf2048(pkt)
+			r.mu.Unlock()
+			return true
+		}
+		if alt := tryEnqueueAny(cs.workers, cs.stripeRR+1, now, framed, false); alt >= 0 {
+			cs.stripeRR = (alt + 1) % len(cs.workers)
+			cs.stripeBurst = 0
+			putBuf2048(pkt)
+			r.mu.Unlock()
+			return true
+		}
+		// On failure downlinkLoop still owns pkt and releases it exactly once.
+		putBuf2048(framed)
+		r.mu.Unlock()
+		return false
+	}
 	if ordered {
 		worker := orderedDownlinkWorker(cs, key, now, len(pkt))
 		if worker != nil && worker.enqueueOrdered(pkt) {
@@ -792,6 +835,14 @@ func (r *rawRouter) pickDownlinkConn(dst string, pktSize int) *downlinkWorker {
 		cs.chunkStartTs = now
 	}
 	return w
+}
+
+func (r *rawRouter) enableReorder(ip string) {
+	r.mu.Lock()
+	if cs := r.sessions[ip]; cs != nil {
+		cs.supportsReorder = true
+	}
+	r.mu.Unlock()
 }
 
 func (r *rawRouter) register(ip string, conn net.Conn, deviceID string) *downlinkWorker {
@@ -1047,6 +1098,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 
 	dlWorker := router.register(assignedIP, clientConn, deviceID)
 	defer router.unregister(assignedIP, dlWorker)
+	for _, flag := range parts[2:] {
+		if flag == "R1" {
+			router.enableReorder(assignedIP)
+			break
+		}
+	}
 	log.Printf("[RAW] Сессия %s зарегистрирована (ip=%s, getConf=%v)", deviceID, assignedIP, isGetConf)
 	defer log.Printf("[RAW] Сессия %s (ip=%s) завершена", deviceID, assignedIP)
 

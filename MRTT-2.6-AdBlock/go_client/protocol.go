@@ -118,7 +118,7 @@ func readClientConfig(conn net.Conn, buffer []byte, frame string, retry func() e
 
 // SendAuth отправляет команду авторизации, чтобы сервер мог связать соединение с устройством
 func SendAuth(conn net.Conn, deviceID, password string) error {
-	payload := fmt.Sprintf("AUTH:%s|%s", deviceID, password)
+	payload := fmt.Sprintf("AUTH:%s|%s|R1", deviceID, password)
 	if _, err := conn.Write([]byte(payload)); err != nil {
 		return fmt.Errorf("отправка AUTH: %w", err)
 	}

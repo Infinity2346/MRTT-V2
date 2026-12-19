@@ -598,56 +598,72 @@ func (d *Dispatcher) writeLoop() {
 	case <-d.ready:
 	}
 
+	reorder := newDLReorderBuffer()
+	flushTicker := time.NewTicker(10 * time.Millisecond)
+	defer flushTicker.Stop()
+
+	deliver := func(pkt []byte, rawBuf []byte) {
+		if proxy := d.httpProxy.Load(); proxy != nil && proxy.receive(pkt) {
+			d.stats.TotalBytesDown.Add(int64(len(pkt)))
+			putPktBuf(rawBuf)
+			return
+		}
+		if d.tunFile != nil {
+			if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
+				log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
+			}
+			if appDNSEnabled.Load() {
+				zeroDNSResponseTTLsInIPv4UDPPacket(pkt)
+			}
+			if _, err := d.tunFile.Write(pkt); err != nil {
+				d.downWriteErrors.Add(1)
+				if d.ctx.Err() != nil {
+					putPktBuf(rawBuf)
+					return
+				}
+				if atomic.CompareAndSwapUint32(&d.firstWriteErr, 0, 1) {
+					rawDiagf("writeLoop: первая ошибка записи в tunFile: %v", err)
+				}
+			}
+			d.stats.TotalBytesDown.Add(int64(len(pkt)))
+			putPktBuf(rawBuf)
+			return
+		}
+
+		addrPtr := d.clientAddr.Load()
+		if addrPtr == nil {
+			putPktBuf(rawBuf)
+			return
+		}
+		addr := *addrPtr
+		if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
+			log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно локальному клиенту (%d байт) на адрес %s", len(pkt), addr.String())
+		}
+		if _, err := d.localConn.WriteTo(pkt, addr); err != nil {
+			d.downWriteErrors.Add(1)
+			if d.ctx.Err() != nil {
+				putPktBuf(rawBuf)
+				return
+			}
+		}
+		d.stats.TotalBytesDown.Add(int64(len(pkt)))
+		putPktBuf(rawBuf)
+	}
+
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
+		case now := <-flushTicker.C:
+			if reorder.pending > 0 {
+				reorder.flushExpired(now, deliver)
+			}
 		case pkt := <-d.ReturnCh:
-			if proxy := d.httpProxy.Load(); proxy != nil && proxy.receive(pkt) {
-				d.stats.TotalBytesDown.Add(int64(len(pkt)))
-				putPktBuf(pkt)
-				continue
+			if len(pkt) >= dlReorderHdrLen+20 && pkt[0] == dlReorderMagic {
+				reorder.push(pkt, time.Now(), deliver)
+			} else {
+				deliver(pkt, pkt)
 			}
-			if d.tunFile != nil {
-				if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
-					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
-				}
-				if appDNSEnabled.Load() {
-					zeroDNSResponseTTLsInIPv4UDPPacket(pkt)
-				}
-				if _, err := d.tunFile.Write(pkt); err != nil {
-					d.downWriteErrors.Add(1)
-					if d.ctx.Err() != nil {
-						putPktBuf(pkt)
-						return
-					}
-					if atomic.CompareAndSwapUint32(&d.firstWriteErr, 0, 1) {
-						rawDiagf("writeLoop: первая ошибка записи в tunFile: %v", err)
-					}
-				}
-				d.stats.TotalBytesDown.Add(int64(len(pkt)))
-				putPktBuf(pkt)
-				continue
-			}
-
-			addrPtr := d.clientAddr.Load()
-			if addrPtr == nil {
-				putPktBuf(pkt)
-				continue
-			}
-			addr := *addrPtr
-			if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
-				log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно локальному клиенту (%d байт) на адрес %s", len(pkt), addr.String())
-			}
-			if _, err := d.localConn.WriteTo(pkt, addr); err != nil {
-				d.downWriteErrors.Add(1)
-				if d.ctx.Err() != nil {
-					putPktBuf(pkt)
-					return
-				}
-			}
-			d.stats.TotalBytesDown.Add(int64(len(pkt)))
-			putPktBuf(pkt)
 		}
 	}
 }

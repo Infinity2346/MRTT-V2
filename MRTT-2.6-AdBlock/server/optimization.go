@@ -18,6 +18,8 @@ func enableBBR() {
 		{"sysctl", "-w", "net.ipv4.udp_wmem_min=16384"},
 		{"sysctl", "-w", "net.ipv4.tcp_rmem=4096 87380 25165824"},
 		{"sysctl", "-w", "net.ipv4.tcp_wmem=4096 65536 25165824"},
+		{"sysctl", "-w", "net.ipv4.tcp_slow_start_after_idle=0"},
+		{"sysctl", "-w", "net.ipv4.tcp_mtu_probing=1"},
 	}
 	for _, cmd := range cmds {
 		if out, err := runCmd(cmd[0], cmd[1:]...); err != nil {
