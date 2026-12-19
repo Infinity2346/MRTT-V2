@@ -1171,7 +1171,7 @@ object TunnelManager {
                                 runCatching {
                                     val changed = TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
                                     val active = currentParams
-                                    if (changed && isRunning.value && active != null && active.profileId == profileId) {
+                                    if (changed && running.value && active != null && active.profileId == profileId) {
                                         updateLog(
                                             "binding_sync_restart",
                                             "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
@@ -2312,7 +2312,7 @@ object TunnelManager {
     /** Вызывается фоновой синхронизацией при смене VK/MAX на сервере. */
     fun onProfileProviderSynced(context: Context, profileId: String, syncedProvider: String) {
         val active = currentParams
-        if (isRunning.value && active != null && active.profileId == profileId) {
+        if (running.value && active != null && active.profileId == profileId) {
             updateLog(
                 "binding_sync_restart",
                 "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
