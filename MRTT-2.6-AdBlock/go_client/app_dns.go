@@ -227,6 +227,7 @@ func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked boo
 			default:
 				// При перегрузке отдаём запрос обычному DNS туннеля, чтобы приложение
 				// не теряло связь (раньше пакет молча отбрасывался).
+				noteAppDNSFallback("очередь отдельного DNS переполнена — запрос ушёл в DNS туннеля")
 				d.stats.TotalBytesUp.Add(int64(len(q)))
 				d.tunReadCount.Add(1)
 				d.dispatchPacket(q)
@@ -417,8 +418,8 @@ func fragmentIPv4UDPDNSPacket(queryPkt, resp []byte, maxPayload int) [][]byte {
 		fragOff := off / 8
 		pkt[6] |= byte(fragOff >> 8)
 		pkt[7] = byte(fragOff)
-		pkt[8] = 64 // TTL
-		pkt[9] = 17 // UDP
+		pkt[8] = 64                       // TTL
+		pkt[9] = 17                       // UDP
 		copy(pkt[12:16], queryPkt[16:20]) // src = dst запроса
 		copy(pkt[16:20], queryPkt[12:16]) // dst = src запроса
 		binary.BigEndian.PutUint16(pkt[10:12], ipChecksum(pkt[:20]))

@@ -754,6 +754,7 @@ func RunSession(
 				putPktBuf(pkt)
 				return
 			default:
+				d.returnDroppedCount.Add(1)
 				// ReturnCh полон — пакет дропается, но эта горутина не
 				// блокируется. Раньше здесь не было default: если writeLoop
 				// не успевал разгружать ReturnCh (например TUN.Write тормозит

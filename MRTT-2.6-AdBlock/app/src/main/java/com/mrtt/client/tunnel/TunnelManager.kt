@@ -257,6 +257,11 @@ object TunnelManager {
         updateLog("network_event", message, 2, false)
     }
 
+    /** Диагностика отдельного DNS из локального AdBlock и RawTUN. */
+    fun addDnsAppLog(message: String, isError: Boolean = false) {
+        updateLog("dns_app_android_${message.hashCode()}", "[DNS-APP] $message", 2, isError)
+    }
+
     /**
      * Подробная диагностика подъёма Raw TUN (см. RawTunVpnService/RawTunEngine).
      * В отличие от addNetworkLog — каждый вызов отдельная строка, не схлопывается
@@ -986,7 +991,23 @@ object TunnelManager {
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("DNS_OWNER|")) {
-                        answerDnsOwner(lineTrim, observedProcess)
+                        // inet_diag может блокироваться на загруженной системе.
+                        // Не даём ему останавливать чтение статистики и остальных
+                        // команд Go; очередь ограничена, чтобы не накапливать
+                        // неограниченное число DNS-запросов.
+                        try {
+                            dnsOwnerExecutor.execute {
+                                if (process === observedProcess) {
+                                    runCatching { answerDnsOwner(lineTrim, observedProcess) }
+                                }
+                            }
+                        } catch (_: java.util.concurrent.RejectedExecutionException) {
+                            val id = lineTrim.split('|').getOrNull(1)
+                            if (id != null) {
+                                writeGoCommand("DNS_OWNER_ANSWER|$id|0", observedProcess)
+                            }
+                            noteDnsOwnerIssue("очередь определения UID переполнена — используется DNS туннеля")
+                        }
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("FLOW_OWNER|")) {
@@ -1200,9 +1221,12 @@ object TunnelManager {
                     // 1. Статистика (Обновляемая строка)
                     if (lineTrim.contains("[СТАТИСТИКА]")) {
                         val payload = lineTrim.substringAfter("[СТАТИСТИКА]").trim()
-                        val msg = payload.substringBefore(" | rate=")
+                        // В компактном статусе оставляем кумулятивный трафик
+                        // и скорость; полный payload с очередями идёт в журнал.
+                        val msg = payload.substringBefore(" | очереди:")
                         stats.value = msg
-                        val rate = payload.substringAfter(" | rate=", "").split(',', limit = 2)
+                        val ratePayload = payload.substringAfter(" | rate=", "").substringBefore(" |")
+                        val rate = ratePayload.split(',', limit = 2)
                         val down = rate.getOrNull(0)?.toLongOrNull()
                         val up = rate.getOrNull(1)?.toLongOrNull()
                         if (down != null && down >= 0L && up != null && up >= 0L) {
@@ -1256,7 +1280,7 @@ object TunnelManager {
                             lastUplinkMb = uplinkMb
                         }
 
-                        updateLog("stats", "[СТАТИСТИКА] $msg", 3, false)
+                        updateLog("stats", "[СТАТИСТИКА] $payload", 3, false)
                         return@forEachLine
                     }
 
@@ -2219,6 +2243,17 @@ object TunnelManager {
         Thread(r, "mrtt-flow-owner").apply { isDaemon = true }
     }
 
+    /** Отдельный bounded pool для DNS: не смешивается с FLOW_OWNER и не блокирует log reader. */
+    private val dnsOwnerExecutor = java.util.concurrent.ThreadPoolExecutor(
+        4,
+        4,
+        0L,
+        TimeUnit.MILLISECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(256),
+    ) { r ->
+        Thread(r, "mrtt-dns-owner").apply { isDaemon = true }
+    }
+
     /** Момент последней диагностики неудачного поиска UID для DNS (не чаще раза в 30 с). */
     @Volatile
     private var dnsOwnerDiagAtMs = 0L
@@ -2258,6 +2293,13 @@ object TunnelManager {
         )
     }
 
+    private fun noteDnsOwnerIssue(message: String) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - dnsOwnerDiagAtMs < 30_000L) return
+        dnsOwnerDiagAtMs = now
+        addRawDiagLog("[DNS-APP] $message", isError = true)
+    }
+
     /**
      * Go-движок спрашивает владельца DNS-запроса: «DNS_OWNER|id|src|sport|dst|dport».
      * Владельца UDP-потока определяет Android по UID (API 29+), затем возвращаем
@@ -2292,17 +2334,12 @@ object TunnelManager {
                 }
             }
             if (needUidForDns && packages == null) {
-                // Раз в 30 с фиксируем в логе, что владельца DNS-запроса найти не удалось:
-                // без UID переопределение DNS приложения молча не применяется.
-                val now = android.os.SystemClock.elapsedRealtime()
-                if (now - dnsOwnerDiagAtMs >= 30_000L) {
-                    dnsOwnerDiagAtMs = now
-                    addRawDiagLog(
-                        "[DNS-APP] UID владельца DNS-запроса не найден — используется DNS туннеля (api=${android.os.Build.VERSION.SDK_INT})",
-                        isError = true,
-                    )
-                }
+                noteDnsOwnerIssue(
+                    "UID владельца DNS-запроса не найден или Android вернул ошибку — используется DNS туннеля (api=${android.os.Build.VERSION.SDK_INT})",
+                )
             }
+        } else if (needUidForDns) {
+            noteDnsOwnerIssue("отдельный DNS требует Android 10 (API 29+) — используется DNS туннеля")
         }
         val flag = if (wants) 1 else 0
         val answer = if (dnsArg.isNotEmpty()) "DNS_OWNER_ANSWER|$id|$flag|$dnsArg" else "DNS_OWNER_ANSWER|$id|$flag"
@@ -2310,14 +2347,20 @@ object TunnelManager {
     }
 
     private fun resolveUdpOwnerPackages(fields: List<String>): Array<String>? =
-        resolveOwnerPackages(fields, android.system.OsConstants.IPPROTO_UDP)
+        resolveOwnerPackages(fields, android.system.OsConstants.IPPROTO_UDP) { error ->
+            noteDnsOwnerIssue("Android UID lookup error: ${error::class.simpleName}: ${error.message}")
+        }
 
     /**
      * Владелец сокета по UID (API 29+): fields = [заголовок, id, src, sport, dst, dport, …].
      * Точный поиск, затем повтор только по локальному порту — ядро Android
      * (баг aosp/755889) для sendto-сокетов держит локальный адрес 0.0.0.0.
      */
-    private fun resolveOwnerPackages(fields: List<String>, proto: Int): Array<String>? {
+    private fun resolveOwnerPackages(
+        fields: List<String>,
+        proto: Int,
+        onError: (Throwable) -> Unit = {},
+    ): Array<String>? {
         if (fields.size < 6 || android.os.Build.VERSION.SDK_INT < 29) return null
         return runCatching {
             val ctx = lastContext?.get() ?: return@runCatching null
@@ -2326,25 +2369,10 @@ object TunnelManager {
             val dport = fields[5].toIntOrNull() ?: return@runCatching null
             val src = java.net.InetAddress.getByName(fields[2])
             val dst = java.net.InetAddress.getByName(fields[4])
-            val remote = InetSocketAddress(dst, dport)
-            var uid = cm.getConnectionOwnerUid(
-                proto,
-                InetSocketAddress(src, sport),
-                remote,
-            )
-            if (uid < 0) {
-                // Сокет мог отправлять пакеты через sendto без connect(): ядро держит
-                // локальный адрес 0.0.0.0, и точное сравнение не находит владельца.
-                // Повторяем поиск только по локальному порту (wildcard 0.0.0.0).
-                uid = cm.getConnectionOwnerUid(
-                    proto,
-                    InetSocketAddress(java.net.InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), sport),
-                    remote,
-                )
-            }
+            val uid = ConnectionOwnerLookup.resolve(cm, proto, src, sport, dst, dport)
             if (uid < 0) return@runCatching null
             ctx.packageManager.getPackagesForUid(uid)
-        }.getOrNull()
+        }.onFailure(onError).getOrNull()
     }
 
     /**

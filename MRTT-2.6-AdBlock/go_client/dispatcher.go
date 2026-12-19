@@ -148,9 +148,35 @@ type Dispatcher struct {
 	// отличить "трафик из TUN не читается вообще" от "читается, но дропается
 	// из-за перегруженных воркеров" — оба выглядят одинаково снаружи (сервер
 	// не видит пакетов от клиента), но чинятся по-разному.
-	tunReadCount    atomic.Uint64
-	tunSentCount    atomic.Uint64
-	tunDroppedCount atomic.Uint64
+	tunReadCount       atomic.Uint64
+	tunSentCount       atomic.Uint64
+	tunDroppedCount    atomic.Uint64
+	returnDroppedCount atomic.Uint64
+	downWriteErrors    atomic.Uint64
+}
+
+// queueSnapshot читает длины каналов и атомарные счётчики без блокировки
+// горячего пути на время форматирования статистики.
+func (d *Dispatcher) queueSnapshot() statsQueueSnapshot {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	s := statsQueueSnapshot{
+		workerCount:   len(d.workers),
+		returnQueued:  len(d.ReturnCh),
+		tunRead:       d.tunReadCount.Load(),
+		tunSent:       d.tunSentCount.Load(),
+		tunDropped:    d.tunDroppedCount.Load(),
+		returnDropped: d.returnDroppedCount.Load(),
+		downErrors:    d.downWriteErrors.Load(),
+	}
+	for _, w := range d.workers {
+		if w == nil {
+			continue
+		}
+		s.workerQueued += len(w.SendCh) + len(w.PrioCh) + len(w.OrderedCh)
+	}
+	return s
 }
 
 func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) *Dispatcher {
@@ -168,6 +194,7 @@ func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) 
 		started:          time.Now(),
 	}
 
+	stats.attachDispatcher(d)
 	d.wg.Add(2)
 	go d.readLoop()
 	go d.writeLoop()
@@ -191,6 +218,7 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 		started:          time.Now(),
 	}
 
+	stats.attachDispatcher(d)
 	d.wg.Add(2)
 	go d.readLoop()
 	go d.writeLoop()
@@ -407,6 +435,9 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 	if nw == 0 {
 		d.mu.Unlock()
 		putPktBuf(pkt)
+		if d.tunFile != nil {
+			d.tunDroppedCount.Add(1)
+		}
 		return
 	}
 
@@ -582,6 +613,7 @@ func (d *Dispatcher) writeLoop() {
 					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
 				}
 				if _, err := d.tunFile.Write(pkt); err != nil {
+					d.downWriteErrors.Add(1)
 					if d.ctx.Err() != nil {
 						putPktBuf(pkt)
 						return
@@ -605,6 +637,7 @@ func (d *Dispatcher) writeLoop() {
 				log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно локальному клиенту (%d байт) на адрес %s", len(pkt), addr.String())
 			}
 			if _, err := d.localConn.WriteTo(pkt, addr); err != nil {
+				d.downWriteErrors.Add(1)
 				if d.ctx.Err() != nil {
 					putPktBuf(pkt)
 					return

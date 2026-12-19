@@ -281,30 +281,58 @@ class AdBlockVpnService : VpnService() {
         }
     }
 
+    private fun noteDnsAppIssue(message: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - dnsOwnerDiagAtMs < 30_000L) return
+        dnsOwnerDiagAtMs = now
+        Log.w(TAG, "[DNS-APP] $message")
+        TunnelManager.addDnsAppLog(message, isError = true)
+    }
+
+    private fun noteDnsAppApplied(pkg: String, dnsArg: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - dnsOwnerOkAtMs < 30_000L) return
+        dnsOwnerOkAtMs = now
+        val message = "Отдельный DNS применён: $pkg → $dnsArg"
+        Log.i(TAG, "[DNS-APP] $message")
+        TunnelManager.addDnsAppLog(message)
+    }
+
     private fun resolveAppDnsOverride(query: Query): String? {
-        if (Build.VERSION.SDK_INT < 29) return null
         val overrides = appDnsOverrides
         if (overrides.isEmpty()) return null
-        return runCatching {
+        if (Build.VERSION.SDK_INT < 29) {
+            noteDnsAppIssue("отдельный DNS требует Android 10 (API 29+)")
+            return null
+        }
+        try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val remote = InetSocketAddress(InetAddress.getByAddress(DNS_BYTES), 53)
-            var uid = cm.getConnectionOwnerUid(
+            val uid = ConnectionOwnerLookup.resolve(
+                cm,
                 OsConstants.IPPROTO_UDP,
-                InetSocketAddress(InetAddress.getByAddress(query.src), query.srcPort),
-                remote,
+                InetAddress.getByAddress(query.src),
+                query.srcPort,
+                InetAddress.getByAddress(DNS_BYTES),
+                53,
             )
             if (uid < 0) {
-                // sendto без connect(): локальный адрес сокета 0.0.0.0 — ищем только по порту.
-                uid = cm.getConnectionOwnerUid(
-                    OsConstants.IPPROTO_UDP,
-                    InetSocketAddress(InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), query.srcPort),
-                    remote,
-                )
+                noteDnsAppIssue("UID владельца DNS-запроса не найден — запрос уйдёт в DNS оператора (port=${query.srcPort})")
+                return null
             }
-            if (uid < 0) return@runCatching null
-            val packages = packageManager.getPackagesForUid(uid) ?: return@runCatching null
-            AppDns.pickForPackages(packages, overrides)
-        }.getOrNull()
+            val packages = packageManager.getPackagesForUid(uid)
+            if (packages == null) {
+                noteDnsAppIssue("PackageManager не вернул пакеты для UID=$uid")
+                return null
+            }
+            val override = AppDns.pickForPackages(packages, overrides)
+            if (override != null) {
+                noteDnsAppApplied(packages.joinToString(), override)
+            }
+            return override
+        } catch (e: Exception) {
+            noteDnsAppIssue("ошибка Android при определении владельца DNS: ${e::class.simpleName}: ${e.message}")
+            return null
+        }
     }
 
     private fun forwardOverride(query: Query, dnsArg: String, output: FileOutputStream) {
@@ -326,6 +354,7 @@ class AdBlockVpnService : VpnService() {
             }
         }
         // Не откатываемся молча на DNS оператора, чтобы не сливать запросы приложения.
+        noteDnsAppIssue("выбранный DNS не ответил или вернул ошибку: $dnsArg")
         if (!stopping) {
             writeReply(query, rcodeReply(query.dns, 2), output)
         }
@@ -587,6 +616,12 @@ class AdBlockVpnService : VpnService() {
 
         @Volatile
         private var appDnsOverrides: Map<String, String> = emptyMap()
+
+        @Volatile
+        private var dnsOwnerDiagAtMs = 0L
+
+        @Volatile
+        private var dnsOwnerOkAtMs = 0L
 
         val running = MutableStateFlow(false)
         val blocked = MutableStateFlow(0L)

@@ -329,9 +329,9 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 }
 
 // Ответ владельца UDP-сокета приходит с задержкой (inet_diag на Android):
-// старый таймаут 150 мс обрывал ожидание при загруженном потоке логов, и
+// старый таймаут 400 мс обрывал ожидание при загруженном потоке логов, и
 // переопределение DNS приложения молча откатывалось в DNS туннеля.
-// Новый бюджет 400 мс должен принять ответ, отданный через 250 мс.
+// Ответ через 600 мс должен попасть в увеличенный бюджет 1,5 с.
 func TestQueryDNSOwnerAcceptsDelayedAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -381,7 +381,7 @@ func TestQueryDNSOwnerAcceptsDelayedAnswer(t *testing.T) {
 		t.Fatal("запрос DNS_OWNER не зарегистрировался в ownerPending")
 	}
 
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	adblockAnswerOwner(fmt.Sprintf("%d|0|xbox", id))
 
 	res := <-done
