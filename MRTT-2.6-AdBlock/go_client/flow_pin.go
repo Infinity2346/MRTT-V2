@@ -31,7 +31,9 @@ const (
 	pinnedSweepEveryMS = 5_000
 	pinnedBurstBytes         = 32 * 1024
 	pinnedRefillPerMS        = 128
-	orderedRotateBytes       = 512 * 1024
+	orderedRotateTCPBytes    = 256 * 1024
+	orderedRotateQUICBytes   = 128 * 1024
+	orderedCongestQueue      = 16
 )
 
 type flowKey struct {
@@ -204,8 +206,12 @@ func (p *flowPinner) orderedWorker(workers []*WorkerSlot, key flowKey, now int64
 	}
 	needPick := !containsWorker(workers, f.worker)
 	if !needPick && len(workers) > 1 {
+		rotateBytes := int64(orderedRotateTCPBytes)
+		if key.proto == 17 {
+			rotateBytes = orderedRotateQUICBytes
+		}
 		f.backlog += int64(pktLen)
-		if f.backlog >= orderedRotateBytes && len(f.worker.OrderedCh) == 0 {
+		if f.backlog >= rotateBytes || len(f.worker.OrderedCh) >= orderedCongestQueue {
 			f.backlog = 0
 			needPick = true
 		}

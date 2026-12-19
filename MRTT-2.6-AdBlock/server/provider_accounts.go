@@ -192,6 +192,16 @@ func (s *maxAccountStore) importAccount(id string, from io.Reader) error {
 	return s.save(id, account)
 }
 
+type cachedMaxToken struct {
+	token   string
+	expires time.Time
+}
+
+type cachedMaxLease struct {
+	lease   bindingLease
+	expires time.Time
+}
+
 type accountBindingProvider struct {
 	store *maxAccountStore
 	auth  maxAuthTransport
@@ -202,6 +212,11 @@ type accountBindingProvider struct {
 	vkTokens  vkSessionTokens
 	vkCallsMu sync.Mutex
 	vkCalls   map[string]*vkSessionCalls
+	// Per-account MAX cache so multiple configs sharing one server MAX account
+	// do not hammer MAX WebSocket LOGIN or block each other on flock/429.
+	maxCacheMu sync.Mutex
+	maxTokens  map[string]cachedMaxToken
+	maxLeases  map[string]cachedMaxLease
 }
 
 type vkSessionCalls struct {
@@ -224,8 +239,81 @@ func newAccountBindingProvider(store *maxAccountStore) *accountBindingProvider {
 	}
 }
 
+func (p *accountBindingProvider) getCachedMaxLease(accountID string, grant bindingGrant) (bindingLease, bool) {
+	p.maxCacheMu.Lock()
+	defer p.maxCacheMu.Unlock()
+	if p.maxLeases == nil {
+		return bindingLease{}, false
+	}
+	entry, ok := p.maxLeases[accountID]
+	if !ok || !time.Now().Before(entry.expires) {
+		delete(p.maxLeases, accountID)
+		return bindingLease{}, false
+	}
+	lease := entry.lease
+	lease.ExpiresAt = min(lease.ExpiresAt, grant.ExpiresAt)
+	if !validBindingLease(lease, grant) {
+		delete(p.maxLeases, accountID)
+		return bindingLease{}, false
+	}
+	return lease, true
+}
+
+func (p *accountBindingProvider) putCachedMaxLease(accountID string, lease bindingLease) {
+	p.maxCacheMu.Lock()
+	defer p.maxCacheMu.Unlock()
+	if p.maxLeases == nil {
+		p.maxLeases = make(map[string]cachedMaxLease)
+	}
+	p.maxLeases[accountID] = cachedMaxLease{
+		lease:   lease,
+		expires: time.Now().Add(15 * time.Second),
+	}
+}
+
+func (p *accountBindingProvider) getCachedMaxToken(accountID string) (string, bool) {
+	p.maxCacheMu.Lock()
+	defer p.maxCacheMu.Unlock()
+	if p.maxTokens == nil {
+		return "", false
+	}
+	entry, ok := p.maxTokens[accountID]
+	if !ok || !time.Now().Before(entry.expires) {
+		delete(p.maxTokens, accountID)
+		return "", false
+	}
+	return entry.token, true
+}
+
+func (p *accountBindingProvider) putCachedMaxToken(accountID, token string) {
+	p.maxCacheMu.Lock()
+	defer p.maxCacheMu.Unlock()
+	if p.maxTokens == nil {
+		p.maxTokens = make(map[string]cachedMaxToken)
+	}
+	p.maxTokens[accountID] = cachedMaxToken{
+		token:   token,
+		expires: time.Now().Add(45 * time.Second),
+	}
+}
+
+func (p *accountBindingProvider) clearCachedMax(accountID string) {
+	p.maxCacheMu.Lock()
+	defer p.maxCacheMu.Unlock()
+	delete(p.maxTokens, accountID)
+	delete(p.maxLeases, accountID)
+}
+
 func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) (bindingLease, error) {
 	var lease bindingLease
+	// Fast path for MAX when multiple configs/groups share one server account:
+	// serve a recently fetched TURN lease immediately without blocking on flock
+	// or hitting MAX WebSocket LOGIN rate limits.
+	if grant.Provider == "max" {
+		if cached, ok := p.getCachedMaxLease(grant.Account, grant); ok {
+			return cached, nil
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	lock, err := p.store.lock(grant.Account)
@@ -233,6 +321,11 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 		retry := time.NewTicker(50 * time.Millisecond)
 		defer retry.Stop()
 		for errors.Is(err, unix.EWOULDBLOCK) {
+			if grant.Provider == "max" {
+				if cached, ok := p.getCachedMaxLease(grant.Account, grant); ok {
+					return cached, nil
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return lease, ctx.Err()
@@ -246,6 +339,12 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	}
 	unlock := sync.OnceFunc(func() { lock.Close() })
 	defer unlock()
+	// Re-check MAX lease cache once we hold the lock (another goroutine may have just populated it).
+	if grant.Provider == "max" {
+		if cached, ok := p.getCachedMaxLease(grant.Account, grant); ok {
+			return cached, nil
+		}
+	}
 	account, err := p.store.load(grant.Account)
 	if err != nil {
 		return lease, err
@@ -282,15 +381,28 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 		fetch = func(a maxAccount) (bindingLease, error) { return p.vkLease(ctx, grant, a) }
 	} else {
 		fetch = func(a maxAccount) (bindingLease, error) {
+			if cachedTok, ok := p.getCachedMaxToken(grant.Account); ok {
+				if l, err := p.callLease(ctx, grant, a, cachedTok); err == nil {
+					p.putCachedMaxLease(grant.Account, l)
+					return l, nil
+				}
+				p.clearCachedMax(grant.Account)
+			}
 			token, err := p.auth.callToken(ctx, a, func(rotated string) error {
 				account.Token, persisted.Token = rotated, rotated
 				return p.store.save(grant.Account, persisted)
 			})
 			if err != nil {
+				p.clearCachedMax(grant.Account)
 				return lease, fmt.Errorf("%w: %w", errMAXAuthorize, err)
 			}
+			p.putCachedMaxToken(grant.Account, token)
 			a.Token = account.Token
-			return p.callLease(ctx, grant, a, token)
+			l, err := p.callLease(ctx, grant, a, token)
+			if err == nil {
+				p.putCachedMaxLease(grant.Account, l)
+			}
+			return l, err
 		}
 	}
 	call := account.callState(grant.callSlot)

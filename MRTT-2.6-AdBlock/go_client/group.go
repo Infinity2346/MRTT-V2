@@ -247,7 +247,7 @@ func WorkerGroup(
 	if !getConfig {
 		configSent = 1
 	}
-	if activeTurnBinding != nil && activeTurnBinding.provider == "max" && groupID == 1 && activeTurnBinding.workers.demand > 0 {
+	if activeTurnBinding != nil && groupID == 1 && activeTurnBinding.workers.demand > 0 {
 		go activeTurnBinding.watchWorkerBudget(ctx, stats)
 	}
 

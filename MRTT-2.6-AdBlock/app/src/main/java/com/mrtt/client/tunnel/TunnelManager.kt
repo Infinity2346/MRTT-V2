@@ -1164,7 +1164,17 @@ object TunnelManager {
                             bindingUpdateJob = launch(Dispatchers.IO) {
                                 prior?.join()
                                 runCatching {
-                                    TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
+                                    val changed = TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
+                                    val active = currentParams
+                                    if (changed && isRunning.value && active != null && active.profileId == profileId) {
+                                        updateLog(
+                                            "binding_sync_restart",
+                                            "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
+                                            2,
+                                            false,
+                                        )
+                                        start(ctx, active, isSwitching = true)
+                                    }
                                 }.onFailure { err ->
                                     if (err is kotlinx.coroutines.CancellationException) throw err
                                     updateLog("binding_sync_save", "Не удалось сохранить синхронизацию транспорта", 50, true)

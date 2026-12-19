@@ -279,6 +279,24 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			})
 			return
 		}
+		// Fast path: if a cached MAX lease is already warm for this account,
+		// serve it immediately without consuming provider slots or hitting 429/503
+		// when multiple configs share one server MAX account.
+		if socket == "" && grant.Provider == "max" && accountProvider != nil {
+			if cached, ok := accountProvider.getCachedMaxLease(grant.Account, grant); ok {
+				cached.Workers = maxBindingWorkers
+				if hasReport {
+					cached.FairWorkers = budgets.update(account, profile, report, maxBindingWorkers, time.Now())
+				}
+				cached.DNSDomain = currentMDTTDomain()
+				cached.Provider = grant.Provider
+				cached.BoundProviders = boundProviders
+				cached.DefaultProvider = defaultProvider
+				cached.MAXLeaseSlots = vkCallSlots
+				writeAdminJSON(w, http.StatusOK, cached)
+				return
+			}
+		}
 		// Lightweight budget heartbeats must still reach the server while all
 		// provider lease requests are in flight.
 		select {

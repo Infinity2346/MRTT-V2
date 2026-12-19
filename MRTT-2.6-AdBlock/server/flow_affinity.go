@@ -78,8 +78,15 @@ func orderedDownlinkWorker(cs *rawClientSessions, key downlinkUDPKey, now int64,
 		needPick = true
 	}
 	if !needPick && len(pktLen) > 0 && len(cs.workers) > 1 {
+		rotateBytes := int64(downlinkOrderedRotateTCPBytes)
+		if key.proto == 17 {
+			rotateBytes = downlinkOrderedRotateQUICBytes
+		}
 		f.backlog += int64(pktLen[0])
-		if f.backlog >= downlinkOrderedRotateBytes && len(f.worker.orderedCh) == 0 {
+		// Rotate across live least-loaded TURN workers once the flow reaches a
+		// macro-chunk boundary OR the current relay's queue builds up (>= 16),
+		// without waiting for the congested worker's queue to fully drain.
+		if f.backlog >= rotateBytes || len(f.worker.orderedCh) >= downlinkOrderedCongestQueue {
 			f.backlog = 0
 			needPick = true
 		}

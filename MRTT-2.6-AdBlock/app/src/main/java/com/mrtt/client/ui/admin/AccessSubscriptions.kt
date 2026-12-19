@@ -601,7 +601,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                             ?: part.provider.takeIf { bound == null || it in bound }
                             ?: bound?.firstOrNull()
                     } else null
-                    member.label to accessProfileLink(member, node.ip, port, serverAccessJson(node, provider, bound))
+                    member.label to accessProfileLink(member, node.ip, port, serverAccessJson(node, provider, bound, stableLink = true))
                 }
             }
             if (links.isEmpty()) null else runCatching { LegacyMrttLink.shareSubscription(subscription.name, links) }.getOrNull()

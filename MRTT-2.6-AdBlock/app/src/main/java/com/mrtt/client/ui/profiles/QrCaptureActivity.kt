@@ -1,56 +1,68 @@
 package com.mrtt.client.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
+import android.util.Size
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
 import com.google.zxing.BarcodeFormat
-import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
-import com.google.zxing.LuminanceSource
-import com.google.zxing.MultiFormatReader
-import com.google.zxing.Reader
-import com.google.zxing.Result
 import com.google.zxing.client.android.Intents
-import com.google.zxing.common.GlobalHistogramBinarizer
-import com.google.zxing.common.HybridBinarizer
-import com.journeyapps.barcodescanner.BarcodeCallback
-import com.journeyapps.barcodescanner.BarcodeResult
-import com.journeyapps.barcodescanner.DecoratedBarcodeView
-import com.journeyapps.barcodescanner.Decoder
-import com.journeyapps.barcodescanner.DecoderFactory
-import com.journeyapps.barcodescanner.camera.CameraSettings
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Оптимизированный сканер QR-кодов:
- * - непрерывный автофокус (FOCUS_MODE_CONTINUOUS_PICTURE), metering + exposure без ломающего OEM barcode scene mode;
- * - широкая область распознавания почти по всему кадру (не нужно ювелирно целиться);
- * - специализированный декодер только для QR_CODE с TRY_HARDER, ALSO_INVERTED и двойной бинаризацией
- *   (HybridBinarizer + GlobalHistogramBinarizer для экранов телефонов и бликов);
- * - tap-to-focus по нажатию на превью и кнопка фонарика.
+ * Мгновенный сканер QR-кодов на CameraX (Camera2) + Google ML Kit (bundled, 100% офлайн):
+ * - нативный Camera2 непрерывный автофокус + tap-to-focus (FocusMeteringAction) по любой точке;
+ * - анализ полного кадра 1280x720 без узкой рамки (не нужно целиться в маленький квадрат);
+ * - ML Kit распознаёт плотные mrtt:// QR-коды под углом, в движении и с бликами за ~50–150 мс;
+ * - возвращает стандартный Intents.Scan.RESULT для полной совместимости с ScanContract.
  */
 class QrCaptureActivity : ComponentActivity() {
-    private lateinit var barcodeView: DecoratedBarcodeView
+    private lateinit var previewView: PreviewView
+    private lateinit var analysisExecutor: ExecutorService
+    private var camera: Camera? = null
     private var torchOn = false
-    private var finished = false
+    private val delivered = AtomicBoolean(false)
     private var cameraPermissionRequested = false
+
+    private val scanner by lazy {
+        val options = BarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+        BarcodeScanning.getClient(options)
+    }
 
     private val requestCameraPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            barcodeView.resume()
+            startCamera()
         } else {
             Toast.makeText(this, "Для сканирования QR-кода нужен доступ к камере", Toast.LENGTH_SHORT).show()
             setResult(Activity.RESULT_CANCELED)
@@ -58,45 +70,36 @@ class QrCaptureActivity : ComponentActivity() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        analysisExecutor = Executors.newSingleThreadExecutor()
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
 
-        barcodeView = DecoratedBarcodeView(this).apply {
-            // Широкая область захвата — не нужно точно выравнивать мелкий QR в маленький квадрат.
-            barcodeView.marginFraction = 0.04
-            barcodeView.cameraSettings = CameraSettings().apply {
-                isAutoFocusEnabled = true
-                focusMode = CameraSettings.FocusMode.CONTINUOUS
-                isContinuousFocusEnabled = true
-                isExposureEnabled = true
-                isMeteringEnabled = true
-                isBarcodeSceneModeEnabled = false
-                isAutoTorchEnabled = false
-            }
-            barcodeView.decoderFactory = FastQrDecoderFactory()
-            setStatusText("Наведите камеру на QR-код подключения")
+        previewView = PreviewView(this).apply {
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
         }
 
-        // Tap-to-focus: мягкий перезапуск фокусировки при тапе по экрану.
-        barcodeView.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_DOWN) {
-                runCatching {
-                    val cam = barcodeView.barcodeView.cameraInstance
-                    if (cam != null && cam.isOpen) {
-                        barcodeView.pause()
-                        barcodeView.resume()
-                    }
-                }
+        // Tap-to-focus + экспозиция по точке касания.
+        previewView.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_UP) {
+                val cam = camera ?: return@setOnTouchListener false
+                val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                val action = FocusMeteringAction.Builder(
+                    point,
+                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+                ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                runCatching { cam.cameraControl.startFocusAndMetering(action) }
             }
-            false
+            true
         }
 
         root.addView(
-            barcodeView,
+            previewView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -137,13 +140,11 @@ class QrCaptureActivity : ComponentActivity() {
                 setPadding((14 * density).toInt(), (10 * density).toInt(), (14 * density).toInt(), (10 * density).toInt())
                 setBackgroundColor(0x66000000)
                 setOnClickListener {
-                    torchOn = !torchOn
-                    if (torchOn) {
-                        barcodeView.setTorchOn()
-                        text = "Фонарик: ВКЛ"
-                    } else {
-                        barcodeView.setTorchOff()
-                        text = "Фонарик"
+                    val cam = camera ?: return@setOnClickListener
+                    if (cam.cameraInfo.hasFlashUnit()) {
+                        torchOn = !torchOn
+                        cam.cameraControl.enableTorch(torchOn)
+                        text = if (torchOn) "Фонарик: ВКЛ" else "Фонарик"
                     }
                 }
             }
@@ -166,60 +167,121 @@ class QrCaptureActivity : ComponentActivity() {
             ),
         )
 
-        setContentView(root)
+        val hint = TextView(this).apply {
+            text = "Наведите камеру на QR-код — добавится автоматически"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x66000000)
+            setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+        }
+        root.addView(
+            hint,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                bottomMargin = (48 * density).toInt()
+            },
+        )
 
-        barcodeView.decodeSingle(object : BarcodeCallback {
-            override fun barcodeResult(result: BarcodeResult?) {
-                val text = result?.text?.takeIf { it.isNotEmpty() } ?: return
-                if (finished) return
-                finished = true
-                val data = Intent().apply {
-                    putExtra(Intents.Scan.RESULT, text)
-                    putExtra(Intents.Scan.RESULT_FORMAT, result.barcodeFormat?.name ?: BarcodeFormat.QR_CODE.name)
-                }
-                setResult(Activity.RESULT_OK, data)
-                finish()
-            }
-        })
+        setContentView(root)
     }
 
     override fun onResume() {
         super.onResume()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            barcodeView.resume()
+            startCamera()
         } else if (!cameraPermissionRequested) {
             cameraPermissionRequested = true
             requestCameraPermission.launch(Manifest.permission.CAMERA)
         }
     }
 
-    override fun onPause() {
-        barcodeView.pause()
-        super.onPause()
+    @SuppressLint("UnsafeOptInUsageError")
+    private fun startCamera() {
+        val providerFuture = ProcessCameraProvider.getInstance(this)
+        providerFuture.addListener({
+            val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+
+            // 1280x720 — идеальный баланс скорости (30-60 fps) и чёткости для плотных mrtt:// QR-кодов.
+            val resolutionSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(1280, 720),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                    ),
+                )
+                .build()
+
+            val analysis = ImageAnalysis.Builder()
+                .setResolutionSelector(resolutionSelector)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+
+            analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                if (delivered.get()) {
+                    imageProxy.close()
+                    return@setAnalyzer
+                }
+                val mediaImage = imageProxy.image
+                if (mediaImage == null) {
+                    imageProxy.close()
+                    return@setAnalyzer
+                }
+                val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+                scanner.process(inputImage)
+                    .addOnSuccessListener { barcodes ->
+                        val value = barcodes.firstNotNullOfOrNull { it.rawValue?.takeIf(String::isNotEmpty) }
+                        if (value != null && delivered.compareAndSet(false, true)) {
+                            runOnUiThread {
+                                val data = Intent().apply {
+                                    putExtra(Intents.Scan.RESULT, value)
+                                    putExtra(Intents.Scan.RESULT_FORMAT, BarcodeFormat.QR_CODE.name)
+                                }
+                                setResult(Activity.RESULT_OK, data)
+                                finish()
+                            }
+                        }
+                    }
+                    .addOnCompleteListener {
+                        imageProxy.close()
+                    }
+            }
+
+            runCatching {
+                provider.unbindAll()
+                camera = provider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    analysis,
+                )
+                // Мягкий стартовый фокус по центру кадра для быстрого захвата.
+                previewView.post {
+                    val cam = camera ?: return@post
+                    if (previewView.width > 0 && previewView.height > 0) {
+                        val center = previewView.meteringPointFactory.createPoint(
+                            previewView.width / 2f,
+                            previewView.height / 2f,
+                        )
+                        val action = FocusMeteringAction.Builder(
+                            center,
+                            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+                        ).setAutoCancelDuration(2, TimeUnit.SECONDS).build()
+                        runCatching { cam.cameraControl.startFocusAndMetering(action) }
+                    }
+                }
+            }
+        }, ContextCompat.getMainExecutor(this))
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        return barcodeView.onKeyDown(keyCode, event) || super.onKeyDown(keyCode, event)
-    }
-
-    private class FastQrDecoderFactory : DecoderFactory {
-        override fun createDecoder(baseHints: MutableMap<DecodeHintType, *>): Decoder {
-            val hints = HashMap<DecodeHintType, Any>()
-            hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(BarcodeFormat.QR_CODE)
-            hints[DecodeHintType.TRY_HARDER] = java.lang.Boolean.TRUE
-            hints[DecodeHintType.ALSO_INVERTED] = java.lang.Boolean.TRUE
-            hints[DecodeHintType.CHARACTER_SET] = "UTF-8"
-            val reader = MultiFormatReader().apply { setHints(hints) }
-            return DualBinarizerQrDecoder(reader)
-        }
-    }
-
-    private class DualBinarizerQrDecoder(reader: Reader) : Decoder(reader) {
-        override fun decode(source: LuminanceSource): Result? {
-            // 1. Быстрый проход HybridBinarizer (лучше при неравномерном освещении).
-            decode(BinaryBitmap(HybridBinarizer(source)))?.let { return it }
-            // 2. Fallback GlobalHistogramBinarizer (быстрее и надёжнее для плотных QR с экранов).
-            return decode(BinaryBitmap(GlobalHistogramBinarizer(source)))
-        }
+    override fun onDestroy() {
+        runCatching { scanner.close() }
+        analysisExecutor.shutdown()
+        super.onDestroy()
     }
 }

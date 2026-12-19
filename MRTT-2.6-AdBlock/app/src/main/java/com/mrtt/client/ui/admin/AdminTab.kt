@@ -641,7 +641,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
             port = serverPort,
             peerPort = if (server.manualPortsEnabled) server.dtlsPort else 56000,
             adminPassword = adminToken,
-            access = serverAccessJson(server, workerLimits.defaults[entry.password], entryBound),
+            access = serverAccessJson(server, workerLimits.defaults[entry.password], entryBound, stableLink = true),
             accounts = entryAccounts,
             accountLabels = accountLabels,
             bindingsLoaded = entryKnown,
@@ -1113,22 +1113,29 @@ internal fun serverAccessJson(
     server: ManagedServer,
     provider: String? = null,
     boundProviders: Collection<String>? = null,
+    stableLink: Boolean = false,
 ): String {
     if (server.adminCertPin.isBlank()) return ""
     val access = org.json.JSONObject().put("pin", server.adminCertPin)
     // Порт API, если он не стандартный: по нему приложение получает TURN от сервера.
     if (server.apiPort != BINDING_PORT) access.put("bp", server.apiPort)
-    val validBound = boundProviders
-        ?.mapNotNull { it.takeIf { p -> p == "vk" || p == "max" } }
-        ?.distinct()
-        ?.sortedBy { if (it == "vk") 0 else 1 }
-    val effectiveProvider = if (validBound != null) {
-        provider?.takeIf { it in validBound } ?: validBound.firstOrNull()
+    if (stableLink) {
+        // Постоянная ссылка не содержит меняющиеся prov/bound: клиент автоматически
+        // получает актуальный VK/MAX с сервера при подключении и синхронизации.
+        access.put("auto", 1)
     } else {
-        provider?.takeIf { it == "vk" || it == "max" }
+        val validBound = boundProviders
+            ?.mapNotNull { it.takeIf { p -> p == "vk" || p == "max" } }
+            ?.distinct()
+            ?.sortedBy { if (it == "vk") 0 else 1 }
+        val effectiveProvider = if (validBound != null) {
+            provider?.takeIf { it in validBound } ?: validBound.firstOrNull()
+        } else {
+            provider?.takeIf { it == "vk" || it == "max" }
+        }
+        if (effectiveProvider != null) access.put("prov", effectiveProvider)
+        if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
     }
-    if (effectiveProvider != null) access.put("prov", effectiveProvider)
-    if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
     if (server.dnsDomain.isNotBlank() && server.dnsKey.isNotBlank()) access.put("dns", server.dnsDomain).put("dk", server.dnsKey)
     return access.toString()
 }

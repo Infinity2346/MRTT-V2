@@ -115,7 +115,11 @@ internal object LegacyMrttLink {
     }
 
     private fun encrypt(payload: String): String {
-        val nonce = ByteArray(12).also(SecureRandom()::nextBytes)
+        // Детерминированный nonce (SIV-стиль) гарантирует, что для одного конфига
+        // ссылка mrtt:// остаётся строго постоянной при повторной генерации.
+        val nonce = MessageDigest.getInstance("SHA-256")
+            .digest("mrtt-link-nonce-v1\u0000$payload".toByteArray(Charsets.UTF_8))
+            .copyOf(12)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, formatKey, GCMParameterSpec(128, nonce))
         return Base64.getUrlEncoder().withoutPadding().encodeToString(nonce + cipher.doFinal(payload.toByteArray(Charsets.UTF_8)))

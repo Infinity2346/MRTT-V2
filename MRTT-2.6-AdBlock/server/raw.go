@@ -49,11 +49,12 @@ const (
 	downlinkPinSweepMS     = 5_000
 	downlinkPinBurstBytes  = 32 * 1024
 	downlinkPinRefillPerMS = 128
-	// Macro-chunk rotation threshold for single-flow bulk video/downloads so a
-	// single TCP/QUIC flow does not stay bottlenecked on one slow TURN relay
-	// while other live workers sit idle. Large enough (~512 KB, ~400 packets)
-	// to avoid fine-grained per-RTT reordering.
-	downlinkOrderedRotateBytes = 512 * 1024
+	// Macro-chunk rotation thresholds for sustained single-flow video/downloads
+	// (especially YouTube HTTP/3 QUIC on UDP/443) so traffic aggregates bandwidth
+	// across all live TURN workers instead of capping at one ~500 KB/s relay.
+	downlinkOrderedRotateTCPBytes  = 256 * 1024
+	downlinkOrderedRotateQUICBytes = 64 * 1024
+	downlinkOrderedCongestQueue    = 16
 )
 
 // downlinkChunkSizeFor зеркалит chunkSizeFor из go_client/dispatcher.go —
@@ -657,8 +658,26 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 	now := time.Now().UnixMilli()
 	if ordered {
 		worker := orderedDownlinkWorker(cs, key, now, len(pkt))
+		if worker != nil && worker.enqueueOrdered(pkt) {
+			r.mu.Unlock()
+			return true
+		}
+		// For QUIC (UDP/443, e.g. YouTube video), never drop packets while
+		// another live worker has free capacity.
+		if key.proto == 17 && len(cs.workers) > 1 {
+			alt := tryEnqueueAny(cs.workers, cs.udpRR, now, pkt, false)
+			if alt >= 0 {
+				cs.udpRR = (alt + 1) % len(cs.workers)
+				if f := cs.orderedFlows[key]; f != nil {
+					f.worker = cs.workers[alt]
+					f.backlog = 0
+				}
+				r.mu.Unlock()
+				return true
+			}
+		}
 		r.mu.Unlock()
-		return worker != nil && worker.enqueueOrdered(pkt)
+		return false
 	}
 	defer r.mu.Unlock()
 	if handled, sent, bulk := enqueuePinnedUDP(cs, pkt, now); handled {
