@@ -281,6 +281,9 @@ func main() {
 		hashes = []string{teamsLinkPlaceholder}
 	}
 	if binding != nil {
+		if *teamsCache != "" {
+			setTeamsCacheFile(*teamsCache)
+		}
 		hashes = []string{"server-binding-" + binding.provider}
 	}
 	if *checkHashes {
@@ -363,6 +366,9 @@ func main() {
 		RawMode:    activeConnMode == "rawtun",
 		NativeSRTP: *nativeSRTP,
 		Transport:  activeTurnTransport,
+	}
+	if binding != nil {
+		binding.setTunnelParams(tp, peer)
 	}
 
 	diagCfg := &diagConfig{

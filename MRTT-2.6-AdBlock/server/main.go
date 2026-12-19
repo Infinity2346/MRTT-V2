@@ -412,7 +412,10 @@ func main() {
 				mux.HandleFunc("/api/profile/status", handleAPIProfileStatus)
 				mux.HandleFunc("/api/profile/unbind", handleAPIProfileUnbind)
 				if *bindings != "" {
-					mux.HandleFunc("/api/turn-binding", turnBindingHandler(*bindings, accountProvider))
+					bh := turnBindingHandler(*bindings, accountProvider)
+					setActiveTurnBindingHandler(bh)
+					mux.HandleFunc("/api/turn-binding", bh)
+					initYandexBeacon(*bindings, accountProvider)
 				}
 				server := &http.Server{
 					Addr:              *adminListen,

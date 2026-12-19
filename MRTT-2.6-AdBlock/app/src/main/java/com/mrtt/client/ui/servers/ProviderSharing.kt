@@ -54,6 +54,31 @@ internal object ServerAccountLabels {
     }
 }
 
+/**
+ * Кеш списка серверных аккаунтов VK/MAX (ID -> провайдер), чтобы окно редактирования
+ * конфига открывалось мгновенно без 2–4 секундного ожидания SSH.
+ */
+internal object ServerAccountsCache {
+    private const val FRESH_TTL_MS = 60_000L
+    private data class Entry(val accounts: Map<String, String>, val updatedAtMs: Long)
+    private val state = MutableStateFlow<Map<String, Entry>>(emptyMap())
+
+    fun forServer(serverId: String): Map<String, String>? = state.value[serverId]?.accounts
+
+    fun isFresh(serverId: String): Boolean {
+        val entry = state.value[serverId] ?: return false
+        return android.os.SystemClock.elapsedRealtime() - entry.updatedAtMs < FRESH_TTL_MS
+    }
+
+    fun update(serverId: String, accounts: Map<String, String>) {
+        state.value = state.value + (serverId to Entry(accounts, android.os.SystemClock.elapsedRealtime()))
+    }
+
+    fun invalidate(serverId: String) {
+        state.value = state.value - serverId
+    }
+}
+
 private class ServerBinaryMissing : IllegalStateException()
 
 private fun accountReadError(error: Exception): String = when (error) {
@@ -568,6 +593,51 @@ internal fun ProviderAccountFields(
 }
 
 /**
+ * Применяет привязки аккаунтов VK/MAX и сервис по умолчанию за ОДНО SSH-подключение,
+ * вместо двух раздельных SSH-рукопожатий (ускоряет сохранение конфига в 2–3 раза).
+ */
+internal suspend fun applyConfigBindingsAndDefault(
+    context: Context,
+    server: ManagedServer,
+    password: String,
+    accounts: Map<String, String>?,
+    days: Int,
+    defaultProvider: String?,
+    clearDefault: Boolean,
+) {
+    val needAccounts = accounts != null
+    val needDefault = defaultProvider != null || clearDefault
+    if (!needAccounts && !needDefault) return
+    val host = PeerAddress.host(server.ip).removeSurrounding("[", "]")
+    val address = if (':' in host) "[$host]" else host
+    val peer = "$address:${if (server.manualPortsEnabled) server.dtlsPort else 56000}"
+    withContext(Dispatchers.IO) {
+        ManagedServerSSH.connect(context, server).use { ssh ->
+            if (accounts != null) {
+                val body = JSONObject().put("accounts", JSONArray(accounts.values.toList())).put("peer", peer)
+                    .put("days", if (days <= 0) 365 else days.coerceAtMost(365)).put("password", password)
+                val payload = body.toString().toByteArray()
+                try {
+                    ssh.runRoot(issueBindingCommand(accounts.isEmpty()), payload)
+                } finally {
+                    payload.fill(0)
+                }
+            }
+            if (needDefault) {
+                val provValue = if (clearDefault) "" else defaultProvider.orEmpty()
+                val body = JSONObject().put("op", "default").put("password", password).put("provider", provValue)
+                val payload = body.toString().toByteArray()
+                try {
+                    ssh.runRoot("/usr/local/bin/mrtt-server --worker-limits", payload)
+                } finally {
+                    payload.fill(0)
+                }
+            }
+        }
+    }
+}
+
+/**
  * Привязывает к конфигу аккаунты VK/MAX только на сервере: ссылка конфига не меняется,
  * клиент выводит ключ привязки из пароля. Пустой список отвязывает конфиг.
  */
@@ -650,7 +720,9 @@ internal suspend fun listServerAccounts(context: Context, server: ManagedServer)
         if (providersRaw == "MRTT_SERVER_BINARY_MISSING") throw ServerBinaryMissing()
         val result = JSONObject(providersRaw)
         ServerAccountLabels.update(server.id, labels)
-        result.keys().asSequence().associateWith(result::getString).toSortedMap()
+        val sorted = result.keys().asSequence().associateWith(result::getString).toSortedMap()
+        ServerAccountsCache.update(server.id, sorted)
+        sorted
     }
 }
 
@@ -670,15 +742,18 @@ internal fun AccountSlots(
     val context = LocalContext.current
     val allLabels by ServerAccountLabels.flow().collectAsState()
     val labels = allLabels[server.id].orEmpty()
-    var accounts by remember(server.id) { mutableStateOf<Map<String, String>?>(null) }
+    // Мгновенно показываем закэшированный список аккаунтов, не блокируя открытие окна редактирования.
+    var accounts by remember(server.id) { mutableStateOf(ServerAccountsCache.forServer(server.id)) }
     var error by remember(server.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(server.id) {
+        if (accounts != null && ServerAccountsCache.isFresh(server.id)) return@LaunchedEffect
         try {
             accounts = listServerAccounts(context, server)
+            error = null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            error = accountReadError(e)
+            if (accounts == null) error = accountReadError(e)
         }
     }
     AccountSlotFields(accounts, error, selected, defaultProvider, enabled, onSelected, onDefaultProvider, labels = labels)

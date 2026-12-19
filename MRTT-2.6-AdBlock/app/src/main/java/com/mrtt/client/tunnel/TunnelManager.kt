@@ -428,6 +428,11 @@ object TunnelManager {
                         activeProfileId = ""
                     }
                 }
+                if (params.profileId.isNotBlank()) {
+                    // Быстрая синхронизация актуального провайдера VK/MAX с сервера перед стартом
+                    // (таймаут 1.8 с — не задерживает подключение при работе через MDTT).
+                    runCatching { ProfileServerSync.syncProfileById(appContext, params.profileId, timeoutMs = 1_800L) }
+                }
                 val binding = try {
                     withContext(Dispatchers.IO) { TurnBindings(appContext).forProfile(params.profileId, params.peer) }
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1166,7 +1171,7 @@ object TunnelManager {
                                 runCatching {
                                     val changed = TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
                                     val active = currentParams
-                                    if (changed && running.value && active != null && active.profileId == profileId) {
+                                    if (changed && isRunning.value && active != null && active.profileId == profileId) {
                                         updateLog(
                                             "binding_sync_restart",
                                             "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
@@ -2303,6 +2308,20 @@ object TunnelManager {
     /** Актуальное состояние главного выключателя AdBlock для текущей Go-сессии. */
     @Volatile
     private var adBlockEnabled: Boolean = false
+
+    /** Вызывается фоновой синхронизацией при смене VK/MAX на сервере. */
+    fun onProfileProviderSynced(context: Context, profileId: String, syncedProvider: String) {
+        val active = currentParams
+        if (isRunning.value && active != null && active.profileId == profileId) {
+            updateLog(
+                "binding_sync_restart",
+                "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
+                2,
+                false,
+            )
+            start(context.applicationContext, active, isSwitching = true)
+        }
+    }
 
     /** Немедленно включает или выключает DNS-фильтр AdBlock в работающем Go-процессе. */
     fun setAdBlockEnabled(enabled: Boolean) {

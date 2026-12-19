@@ -1,0 +1,357 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cbeuw/connutil"
+	"github.com/pion/dtls/v3"
+	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
+	"github.com/pion/transport/v4/stdnet"
+	"github.com/pion/turn/v5"
+)
+
+type bindingProxyWireReq struct {
+	Grant string          `json:"grant"`
+	Body  json.RawMessage `json:"body"`
+}
+
+func exchangeBindingOverConn(ctx context.Context, activeConn net.Conn, grant string, body []byte, via string) (*http.Response, error) {
+	wireReq, err := json.Marshal(bindingProxyWireReq{
+		Grant: grant,
+		Body:  json.RawMessage(body),
+	})
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = activeConn.SetDeadline(deadline)
+	if _, err := activeConn.Write(append([]byte("BINDING:"), wireReq...)); err != nil {
+		return nil, fmt.Errorf("%s write: %w", via, err)
+	}
+	respBuf := make([]byte, 2048)
+	n, err := activeConn.Read(respBuf)
+	if err != nil {
+		return nil, fmt.Errorf("%s read: %w", via, err)
+	}
+	reply := string(respBuf[:n])
+	if !strings.HasPrefix(reply, "BINDING_OK:") {
+		return nil, fmt.Errorf("%s server error: %s", via, reply)
+	}
+	rest := strings.TrimPrefix(reply, "BINDING_OK:")
+	idx := strings.IndexByte(rest, ':')
+	if idx <= 0 {
+		return nil, fmt.Errorf("%s malformed reply", via)
+	}
+	statusCode, err := strconv.Atoi(rest[:idx])
+	if err != nil {
+		return nil, fmt.Errorf("%s invalid status: %w", via, err)
+	}
+	respBody := []byte(rest[idx+1:])
+	log.Printf("[TURN] Креды серверной привязки получены через %s (без MDTT, HTTP %d)", via, statusCode)
+	return &http.Response{
+		StatusCode: statusCode,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(respBody)),
+	}, nil
+}
+
+// requestViaBootstrapCascade runs free, zero-config, no-MDTT bootstrap methods
+// in parallel when direct HTTPS (:56002) is blocked:
+//   - Direct UDP + RTP-obfs AEAD (:56000) — bypasses TCP/TLS SNI filters without any third-party domain;
+//   - Anonymous VK Teams TURN (:56000) — bypasses direct foreign-IP UDP blocks via whitelisted VK/Mail.ru TURN.
+// Whichever succeeds first wins immediately and cancels the other.
+func (b *turnBinding) requestViaBootstrapCascade(ctx context.Context, grant string, body []byte) (*http.Response, error) {
+	raceCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+
+	b.mu.Lock()
+	hasBeacon := b.beaconURL != "" && b.beaconKey != ""
+	b.mu.Unlock()
+
+	type res struct {
+		resp *http.Response
+		err  error
+	}
+	count := 2
+	if hasBeacon {
+		count = 3
+	}
+	ch := make(chan res, count)
+
+	if hasBeacon {
+		go func() {
+			r, err := b.requestViaYandexBeacon(raceCtx, grant, body)
+			ch <- res{r, err}
+		}()
+	}
+	go func() {
+		r, err := b.requestViaDirectUDPBootstrap(raceCtx, grant, body)
+		ch <- res{r, err}
+	}()
+	go func() {
+		r, err := b.requestViaTeamsBootstrap(raceCtx, grant, body)
+		ch <- res{r, err}
+	}()
+
+	var firstErr error
+	for i := 0; i < count; i++ {
+		r := <-ch
+		if r.err == nil && r.resp != nil {
+			cancel()
+			return r.resp, nil
+		}
+		if firstErr == nil {
+			firstErr = r.err
+		}
+	}
+	if firstErr == nil {
+		firstErr = errors.New("all no-MDTT bootstrap methods failed")
+	}
+	return nil, firstErr
+}
+
+// requestViaDirectUDPBootstrap sends the /api/turn-binding request directly to
+// mrtt-server:56000 over UDP wrapped in RTP-obfs AEAD (Opus/H.264 masquerade).
+// Requires no TCP, no TLS SNI, no third-party domain, no MDTT, and no accounts.
+func (b *turnBinding) requestViaDirectUDPBootstrap(ctx context.Context, grant string, body []byte) (*http.Response, error) {
+	b.mu.Lock()
+	tp := b.tp
+	peer := b.peerAddr
+	b.mu.Unlock()
+	if tp == nil || peer == nil || len(tp.WrapKey) != wrapKeyLen {
+		return nil, errors.New("direct UDP bootstrap unavailable")
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	network := "udp4"
+	if peer.IP.To4() == nil {
+		network = "udp6"
+	}
+	udpConn, err := net.ListenUDP(network, nil)
+	if err != nil {
+		return nil, fmt.Errorf("Direct UDP bootstrap listen: %w", err)
+	}
+	defer udpConn.Close()
+	stopUDP := context.AfterFunc(dCtx, func() { _ = udpConn.Close() })
+	defer stopUDP()
+
+	obfsCfg, err := NewObfsConfig(tp.ObfsMode)
+	if err != nil {
+		return nil, err
+	}
+	obfsWriteState, err := NewObfsState()
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &obfsDirectConn{
+		relay:      udpConn,
+		peer:       peer,
+		wrapKey:    tp.WrapKey,
+		cfg:        obfsCfg,
+		writeState: obfsWriteState,
+	}
+	if err := wrapped.handshakeFreshWrap(dCtx); err != nil {
+		return nil, fmt.Errorf("Direct UDP bootstrap WRAP handshake: %w", err)
+	}
+	defer wrapped.Close()
+	return exchangeBindingOverConn(dCtx, wrapped, grant, body, "Direct UDP RTP bootstrap")
+}
+
+// requestViaTeamsBootstrap delivers a /api/turn-binding request to mrtt-server's
+// main UDP port (56000) through a free, anonymous VK Teams TURN relay.
+// It requires no MDTT, no custom domain, no registration, and no VK/MAX account,
+// enabling server-bound VK/MAX profiles to connect even behind strict operator
+// whitelists where direct HTTPS/UDP to the VPS is blocked.
+func (b *turnBinding) requestViaTeamsBootstrap(ctx context.Context, grant string, body []byte) (*http.Response, error) {
+	b.mu.Lock()
+	tp := b.tp
+	peer := b.peerAddr
+	b.mu.Unlock()
+	if tp == nil || peer == nil {
+		return nil, errors.New("teams bootstrap unavailable: tunnel params not set")
+	}
+
+	bCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+
+	creds, err := fetchTeamsCredentials(bCtx, teamsLinkPlaceholder, 0)
+	if err != nil {
+		return nil, fmt.Errorf("VK Teams bootstrap creds: %w", err)
+	}
+	if len(creds.ServerAddrs) == 0 {
+		return nil, errors.New("VK Teams bootstrap: empty TURN server list")
+	}
+
+	target, err := selectTurnTarget(tp, creds.ServerAddrs, 0)
+	if err != nil {
+		return nil, fmt.Errorf("VK Teams bootstrap target: %w", err)
+	}
+	turnAddr := target.Addr
+
+	turnConn, turnConnCloser, err := dialTURNConn(bCtx, target)
+	if err != nil {
+		return nil, fmt.Errorf("VK Teams bootstrap socket: %w", err)
+	}
+	defer turnConnCloser.Close()
+
+	addrFamily := turn.RequestedAddressFamilyIPv4
+	if peer.IP.To4() == nil {
+		addrFamily = turn.RequestedAddressFamilyIPv6
+	}
+	tc, err := turn.NewClient(&turn.ClientConfig{
+		STUNServerAddr:         turnAddr,
+		TURNServerAddr:         turnAddr,
+		Conn:                   turnConn,
+		Net:                    new(stdnet.Net),
+		Username:               creds.Username,
+		Password:               creds.Password,
+		RequestedAddressFamily: addrFamily,
+		LoggerFactory:          &NullLoggerFactory{},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("VK Teams bootstrap TURN client: %w", err)
+	}
+	defer tc.Close()
+	stopAlloc := context.AfterFunc(bCtx, func() {
+		turnConnCloser.Close()
+		tc.Close()
+	})
+	defer stopAlloc()
+
+	if err := tc.Listen(); err != nil {
+		return nil, fmt.Errorf("VK Teams bootstrap TURN listen: %w", err)
+	}
+	relay, err := tc.Allocate()
+	stopAlloc()
+	if err != nil {
+		return nil, fmt.Errorf("VK Teams bootstrap TURN allocate: %w", err)
+	}
+	defer relay.Close()
+
+	useWrap := len(tp.WrapKey) == wrapKeyLen
+	var activeConn net.Conn
+	if useWrap && (tp.NoDTLS || tp.NativeSRTP == "wrap" || tp.NativeSRTP == "auto" || (tp.RawMode && tp.NativeSRTP == "")) {
+		obfsCfg, err := NewObfsConfig(tp.ObfsMode)
+		if err != nil {
+			return nil, err
+		}
+		obfsWriteState, err := NewObfsState()
+		if err != nil {
+			return nil, err
+		}
+		wrapped := &obfsDirectConn{
+			relay:      relay,
+			peer:       peer,
+			wrapKey:    tp.WrapKey,
+			cfg:        obfsCfg,
+			writeState: obfsWriteState,
+		}
+		if err := wrapped.handshakeFreshWrap(bCtx); err != nil {
+			return nil, fmt.Errorf("VK Teams bootstrap WRAP handshake: %w", err)
+		}
+		activeConn = wrapped
+	} else {
+		pipeA, pipeB := connutil.AsyncPacketPipe()
+		defer pipeA.Close()
+		defer pipeB.Close()
+		var dtlsObfsCfg *ObfsConfig
+		var obfsWriteState *ObfsState
+		if useWrap {
+			dtlsObfsCfg, err = NewObfsConfig(tp.ObfsMode)
+			if err != nil {
+				return nil, err
+			}
+			obfsWriteState, err = NewObfsState()
+			if err != nil {
+				return nil, err
+			}
+		}
+		go func() {
+			buf := make([]byte, readBufSize+obfsMaxOverhead)
+			plain := make([]byte, readBufSize)
+			var replay mediaReplay
+			for {
+				n, _, rErr := relay.ReadFrom(buf)
+				if rErr != nil {
+					return
+				}
+				payload := buf[:n]
+				if useWrap {
+					if !obfsIsRTPPacket(payload) {
+						continue
+					}
+					m, uErr := obfsUnwrapPacket(tp.WrapKey, payload, plain)
+					if uErr != nil || !replay.accept(payload, obfsWriteState, dtlsObfsCfg.Unified) {
+						continue
+					}
+					payload = plain[:m]
+				}
+				if _, wErr := pipeA.WriteTo(payload, peer); wErr != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			bBuf := make([]byte, readBufSize)
+			wire := make([]byte, readBufSize+obfsMaxOverhead)
+			for {
+				n, _, rErr := pipeA.ReadFrom(bBuf)
+				if rErr != nil {
+					return
+				}
+				out := bBuf[:n]
+				if useWrap {
+					wrapped, wErr := obfsWrapPacketTo(tp.WrapKey, out, dtlsObfsCfg, obfsWriteState, wire)
+					if wErr != nil {
+						return
+					}
+					out = wrapped
+				}
+				if _, wErr := relay.WriteTo(out, peer); wErr != nil {
+					return
+				}
+			}
+		}()
+		cert, err := selfsign.GenerateSelfSigned()
+		if err != nil {
+			return nil, err
+		}
+		dtlsConn, err := dtls.Client(pipeB, peer, &dtls.Config{
+			Certificates:           []tls.Certificate{cert},
+			InsecureSkipVerify:     true,
+			ExtendedMasterSecret:   dtls.RequireExtendedMasterSecret,
+			CipherSuites:           []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+			ConnectionIDGenerator:  dtls.OnlySendCIDGenerator(),
+			MTU:                    1100,
+			FlightInterval:         dtlsFlightInterval,
+			ReplayProtectionWindow: 4096,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := dtlsConn.HandshakeContext(bCtx); err != nil {
+			dtlsConn.Close()
+			return nil, fmt.Errorf("VK Teams bootstrap DTLS handshake: %w", err)
+		}
+		activeConn = dtlsConn
+	}
+	defer activeConn.Close()
+
+	return exchangeBindingOverConn(bCtx, activeConn, grant, body, "VK Teams bootstrap")
+}

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,16 +23,22 @@ import (
 )
 
 type turnBinding struct {
-	mu          sync.Mutex
-	provider    string
-	endpoint    string
-	grant       string
-	altProvider string
-	altGrant    string
-	peer        string
-	callSession string
-	lastSyncKey string
-	client      *http.Client
+	mu            sync.Mutex
+	provider      string
+	endpoint      string
+	relayEndpoint string
+	beaconURL     string
+	beaconKey     string
+	grant         string
+	altProvider   string
+	altGrant      string
+	peer          string
+	callSession   string
+	lastSyncKey   string
+	client        *http.Client
+	relayClient   *http.Client
+	tp            *TurnParams
+	peerAddr      *net.UDPAddr
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
@@ -137,10 +144,24 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 	} else {
 		altProvider, altGrant = "", ""
 	}
+	var relayEndpoint string
+	var relayClient *http.Client
+	if rawRelay := strings.TrimSpace(os.Getenv("MRTT_BINDING_RELAY_URL")); rawRelay != "" {
+		if rp, rErr := url.Parse(rawRelay); rErr == nil && rp.Scheme == "https" && rp.Hostname() != "" && rp.User == nil {
+			relayEndpoint = rawRelay
+			relayClient = &http.Client{
+				Timeout:       15 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}
+		}
+	}
+	beaconURL := strings.TrimSpace(os.Getenv("MRTT_BEACON_URL"))
+	beaconKey := strings.TrimSpace(os.Getenv("MRTT_BEACON_KEY"))
 	return &turnBinding{
-		provider: provider, endpoint: endpoint, grant: grant,
+		provider: provider, endpoint: endpoint, relayEndpoint: relayEndpoint,
+		beaconURL: beaconURL, beaconKey: beaconKey, grant: grant,
 		altProvider: altProvider, altGrant: altGrant,
-		peer: peer, callSession: callSession, client: client, dns: dns,
+		peer: peer, callSession: callSession, client: client, relayClient: relayClient, dns: dns,
 		requestSlot: make(chan struct{}, 1),
 	}, nil
 }
@@ -400,6 +421,13 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	return result.Username, result.Password, urls, nil
 }
 
+func (b *turnBinding) setTunnelParams(tp *TurnParams, peer *net.UDPAddr) {
+	b.mu.Lock()
+	b.tp = tp
+	b.peerAddr = peer
+	b.mu.Unlock()
+}
+
 func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest) (*http.Response, error) {
 	endpoint := b.endpoint
 	if b.dns != nil && payload.Only {
@@ -423,15 +451,46 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	payload.Provider, payload.Peer = b.provider, b.peer
 	grant := b.grant
 	payload.AltProvider, payload.AltGrant = b.altProvider, b.altGrant
+	hasBootstrap := b.tp != nil && b.peerAddr != nil
 	b.mu.Unlock()
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	reqCtx := ctx
+	var directCancel context.CancelFunc
+	if b.dns == nil && (hasBootstrap || b.relayEndpoint != "") {
+		// Short direct HTTPS probe so whitelist networks fail over quickly
+		// to the free anonymous VK Teams TURN bootstrap (or relay) without MDTT.
+		reqCtx, directCancel = context.WithTimeout(ctx, 4*time.Second)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
+		if directCancel != nil {
+			directCancel()
+		}
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+grant)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
+	if directCancel != nil {
+		directCancel()
+	}
+	// Fallback 1: optional HTTPS relay URL if configured.
+	if err != nil && b.dns == nil && b.relayEndpoint != "" && b.relayClient != nil && ctx.Err() == nil {
+		if relayReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, b.relayEndpoint, bytes.NewReader(body)); rErr == nil {
+			relayReq.Header.Set("Authorization", "Bearer "+grant)
+			relayReq.Header.Set("Content-Type", "application/json")
+			if rResp, rDoErr := b.relayClient.Do(relayReq); rDoErr == nil {
+				return rResp, nil
+			}
+		}
+	}
+	// Fallback 2 (zero-config, free, no MDTT, no domains/registrations):
+	// race Direct UDP RTP-obfs (:56000) and anonymous VK Teams TURN (:56000).
+	if err != nil && b.dns == nil && hasBootstrap && ctx.Err() == nil {
+		if bResp, bErr := b.requestViaBootstrapCascade(ctx, grant, body); bErr == nil {
+			return bResp, nil
+		}
+	}
 	if b.dns != nil && ctx.Err() == nil {
 		if err != nil {
 			b.dns.noteResult(endpoint, err) // сетевой отказ: туннель под подозрением

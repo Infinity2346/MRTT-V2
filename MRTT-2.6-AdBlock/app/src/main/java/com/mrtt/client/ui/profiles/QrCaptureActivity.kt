@@ -52,10 +52,35 @@ class QrCaptureActivity : ComponentActivity() {
     private var cameraPermissionRequested = false
 
     private val scanner by lazy {
-        val options = BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-        BarcodeScanning.getClient(options)
+        runCatching {
+            val options = BarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                .build()
+            BarcodeScanning.getClient(options)
+        }.getOrNull()
+    }
+
+    private val fallbackLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { res ->
+        setResult(res.resultCode, res.data)
+        finish()
+    }
+
+    private fun launchZxingFallback() {
+        if (delivered.compareAndSet(false, true)) {
+            runCatching {
+                val fallback = Intent(this, com.journeyapps.barcodescanner.CaptureActivity::class.java).apply {
+                    intent?.extras?.let(::putExtras)
+                    action = intent?.action ?: Intents.Scan.ACTION
+                }
+                fallbackLauncher.launch(fallback)
+            }.onFailure {
+                Toast.makeText(this, "Не удалось открыть камеру для QR-кода", Toast.LENGTH_SHORT).show()
+                setResult(Activity.RESULT_CANCELED)
+                finish()
+            }
+        }
     }
 
     private val requestCameraPermission = registerForActivityResult(
@@ -200,9 +225,22 @@ class QrCaptureActivity : ComponentActivity() {
 
     @SuppressLint("UnsafeOptInUsageError")
     private fun startCamera() {
-        val providerFuture = ProcessCameraProvider.getInstance(this)
+        val mlScanner = scanner
+        if (mlScanner == null) {
+            launchZxingFallback()
+            return
+        }
+        val providerFuture = runCatching { ProcessCameraProvider.getInstance(this) }.getOrNull()
+        if (providerFuture == null) {
+            launchZxingFallback()
+            return
+        }
         providerFuture.addListener({
-            val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+            val provider = runCatching { providerFuture.get() }.getOrNull()
+            if (provider == null) {
+                launchZxingFallback()
+                return@addListener
+            }
             val preview = Preview.Builder().build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
@@ -223,36 +261,41 @@ class QrCaptureActivity : ComponentActivity() {
                 .build()
 
             analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                if (delivered.get()) {
-                    imageProxy.close()
-                    return@setAnalyzer
-                }
-                val mediaImage = imageProxy.image
-                if (mediaImage == null) {
-                    imageProxy.close()
-                    return@setAnalyzer
-                }
-                val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-                scanner.process(inputImage)
-                    .addOnSuccessListener { barcodes ->
-                        val value = barcodes.firstNotNullOfOrNull { it.rawValue?.takeIf(String::isNotEmpty) }
-                        if (value != null && delivered.compareAndSet(false, true)) {
-                            runOnUiThread {
-                                val data = Intent().apply {
-                                    putExtra(Intents.Scan.RESULT, value)
-                                    putExtra(Intents.Scan.RESULT_FORMAT, BarcodeFormat.QR_CODE.name)
+                try {
+                    if (delivered.get()) {
+                        imageProxy.close()
+                        return@setAnalyzer
+                    }
+                    val mediaImage = imageProxy.image
+                    if (mediaImage == null) {
+                        imageProxy.close()
+                        return@setAnalyzer
+                    }
+                    val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+                    mlScanner.process(inputImage)
+                        .addOnSuccessListener { barcodes ->
+                            val value = barcodes.firstNotNullOfOrNull { it.rawValue?.takeIf(String::isNotEmpty) }
+                            if (value != null && delivered.compareAndSet(false, true)) {
+                                runOnUiThread {
+                                    val data = Intent().apply {
+                                        putExtra(Intents.Scan.RESULT, value)
+                                        putExtra(Intents.Scan.RESULT_FORMAT, BarcodeFormat.QR_CODE.name)
+                                    }
+                                    setResult(Activity.RESULT_OK, data)
+                                    finish()
                                 }
-                                setResult(Activity.RESULT_OK, data)
-                                finish()
                             }
                         }
-                    }
-                    .addOnCompleteListener {
-                        imageProxy.close()
-                    }
+                        .addOnCompleteListener {
+                            imageProxy.close()
+                        }
+                } catch (_: Throwable) {
+                    runCatching { imageProxy.close() }
+                    runOnUiThread { launchZxingFallback() }
+                }
             }
 
-            runCatching {
+            val bound = runCatching {
                 provider.unbindAll()
                 camera = provider.bindToLifecycle(
                     this,
@@ -276,11 +319,14 @@ class QrCaptureActivity : ComponentActivity() {
                     }
                 }
             }
+            if (bound.isFailure) {
+                launchZxingFallback()
+            }
         }, ContextCompat.getMainExecutor(this))
     }
 
     override fun onDestroy() {
-        runCatching { scanner.close() }
+        runCatching { scanner?.close() }
         analysisExecutor.shutdown()
         super.onDestroy()
     }

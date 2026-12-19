@@ -186,8 +186,10 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                     exitState = runCatching { loadExits(context, server, list) }.getOrDefault(exitState)
                     val loadedLimits: WorkerLimitState? = runCatching { loadWorkerLimits(context, server, list) }.getOrNull()
                     workerLimits = loadedLimits ?: workerLimits
-                    if (bindings.values.any { it.isNotEmpty() } || ServerAccountLabels.forServer(server.id).isEmpty()) {
-                        runCatching { loadServerAccountLabels(context, server) }
+                    if (!ServerAccountsCache.isFresh(server.id) || ServerAccountLabels.forServer(server.id).isEmpty()) {
+                        // За один SSH-вызов прогреваем и список аккаунтов, и их названия —
+                        // окно редактирования конфига после этого открывается мгновенно.
+                        runCatching { listServerAccounts(context, server) }
                             .onFailure { err -> if (err is kotlinx.coroutines.CancellationException) throw err }
                     }
                     val currentBindings = refreshedBindings
@@ -521,8 +523,15 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                                 try {
                                     if (exit.isNotEmpty()) setConfigExit(context, server, entry.password, exit)
                                     if (accounts.isNotEmpty()) {
-                                        bindConfigAccounts(context, server, accounts, lifetime, entry.password)
-                                        setConfigDefaultProvider(context, server, entry.password, chosenProvider)
+                                        applyConfigBindingsAndDefault(
+                                            context = context,
+                                            server = server,
+                                            password = entry.password,
+                                            accounts = accounts,
+                                            days = lifetime,
+                                            defaultProvider = chosenProvider,
+                                            clearDefault = false,
+                                        )
                                     }
                                 } catch (e: Exception) {
                                     withContext(kotlinx.coroutines.NonCancellable) {
@@ -592,21 +601,29 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         failure = result.message
                     } else {
                         apiSaved = true
-                        // Меняем привязки только когда текущее состояние привязок известно,
-                        // чтобы сбой SSH не стёр и не пропустил отвязку существующего аккаунта.
-                        if (entryKnownBindings && accounts != entryInitialAccounts) {
-                            bindConfigAccounts(context, server, accounts, days ?: remaining, entry.password)
-                        }
+                        // Объединяем привязку аккаунтов и смену провайдера в ОДНУ SSH-сессию.
+                        val accountsChanged = entryKnownBindings && accounts != entryInitialAccounts
+                        val chosenProvider = if (accounts.isNotEmpty()) {
+                            if (provider in accounts) provider else accounts.keys.first()
+                        } else null
+                        val needSetDefault = entryKnownBindings && chosenProvider != null &&
+                            chosenProvider != workerLimits.defaults[entry.password]
+                        val needClearDefault = entryKnownBindings && accounts.isEmpty() &&
+                            workerLimits.defaults[entry.password].orEmpty().isNotEmpty()
+                        applyConfigBindingsAndDefault(
+                            context = context,
+                            server = server,
+                            password = entry.password,
+                            accounts = if (accountsChanged) accounts else null,
+                            days = days ?: remaining,
+                            defaultProvider = if (needSetDefault) chosenProvider else null,
+                            clearDefault = needClearDefault,
+                        )
                         if (exit != exitState.configs[entry.password].orEmpty()) setConfigExit(context, server, entry.password, exit)
                         if (entryKnownBindings) {
-                            if (accounts.isNotEmpty()) {
-                                val chosenProvider = if (provider in accounts) provider else accounts.keys.first()
-                                if (chosenProvider != workerLimits.defaults[entry.password]) {
-                                    setConfigDefaultProvider(context, server, entry.password, chosenProvider)
-                                }
+                            if (chosenProvider != null) {
                                 workerLimits = workerLimits.copy(defaults = workerLimits.defaults + (entry.password to chosenProvider))
-                            } else if (workerLimits.defaults[entry.password].orEmpty().isNotEmpty()) {
-                                clearConfigDefaultProvider(context, server, entry.password)
+                            } else if (needClearDefault) {
                                 workerLimits = workerLimits.copy(defaults = workerLimits.defaults - entry.password)
                             }
                             bindings = bindings + (entry.password to accounts)
@@ -1137,6 +1154,7 @@ internal fun serverAccessJson(
         if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
     }
     if (server.dnsDomain.isNotBlank() && server.dnsKey.isNotBlank()) access.put("dns", server.dnsDomain).put("dk", server.dnsKey)
+    if (server.beaconUrl.isNotBlank() && server.beaconKey.isNotBlank()) access.put("burl", server.beaconUrl).put("bk", server.beaconKey)
     return access.toString()
 }
 

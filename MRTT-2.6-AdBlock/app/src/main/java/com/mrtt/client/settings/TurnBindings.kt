@@ -25,13 +25,19 @@ internal class TurnBindingConfig private constructor(
     /** DNS-туннель до сервера привязки, когда VPS напрямую недоступен (белые списки). */
     val dnsDomain: String = "",
     val dnsKey: String = "",
+    /** Опциональный HTTPS-релей в белом списке (например Yandex Cloud / RU-прокси) для работы без MDTT. */
+    val relayUrl: String = "",
+    /** Публичная ссылка зашифрованного Яндекс Маяка (белые списки без MDTT). */
+    val beaconUrl: String = "",
+    /** 32-байтный ключ AES-256-GCM расшифровки Яндекс Маяка. */
+    val beaconKey: String = "",
 ) {
     fun workerCount(requested: Int): Int = requested.coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
     val label: String get() = if (provider == "max") "Серверная привязка MAX" else "Серверная привязка VK"
 
     val hasDnsTunnel: Boolean get() = dnsDomain.isNotEmpty() && dnsKey.isNotEmpty()
 
-    fun withDnsDomain(domain: String) = TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, domain, dnsKey)
+    fun withDnsDomain(domain: String) = TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, domain, dnsKey, relayUrl, beaconUrl, beaconKey)
 
     /** [nativeLibraryDir] — где лежит клиент DNS-туннеля (libmdtt.so). */
     fun applyTo(environment: MutableMap<String, String>, nativeLibraryDir: String, alt: TurnBindingConfig? = null) {
@@ -43,6 +49,11 @@ internal class TurnBindingConfig private constructor(
             environment["MRTT_BINDING_ALT_GRANT"] = alt.grant
         }
         if (pin.isNotEmpty()) environment["MRTT_BINDING_PIN"] = pin
+        if (relayUrl.isNotEmpty()) environment["MRTT_BINDING_RELAY_URL"] = relayUrl
+        if (beaconUrl.isNotEmpty() && beaconKey.isNotEmpty()) {
+            environment["MRTT_BEACON_URL"] = beaconUrl
+            environment["MRTT_BEACON_KEY"] = beaconKey
+        }
         if (dnsDomain.isNotEmpty() && dnsKey.isNotEmpty()) {
             environment["MRTT_BINDING_DNS_DOMAIN"] = dnsDomain
             environment["MRTT_BINDING_DNS_KEY"] = dnsKey
@@ -51,7 +62,12 @@ internal class TurnBindingConfig private constructor(
     }
 
     fun encode(): String = JSONObject().put("provider", provider).put("peer", peer).put("url", endpoint)
-        .put("grant", grant).put("workers", workers).put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey).toString()
+        .put("grant", grant).put("workers", workers).put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey)
+        .apply {
+            if (relayUrl.isNotEmpty()) put("relay", relayUrl)
+            if (beaconUrl.isNotEmpty()) put("burl", beaconUrl)
+            if (beaconKey.isNotEmpty()) put("bk", beaconKey)
+        }.toString()
 
     companion object {
         val DNS_DOMAIN = Regex("""([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}""")
@@ -67,6 +83,9 @@ internal class TurnBindingConfig private constructor(
             val pin = json.optString("pin")
             val dnsDomain = json.optString("dns")
             val dnsKey = json.optString("dk")
+            val relayUrl = json.optString("relay").takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
+            val beaconUrl = json.optString("burl").takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
+            val beaconKey = json.optString("bk").takeIf { it.matches(Regex("[A-Za-z0-9_-]{43}")) }.orEmpty()
             val url = URI(endpoint)
             val target = URI("udp://$peer")
             require(
@@ -80,7 +99,7 @@ internal class TurnBindingConfig private constructor(
                     (dnsDomain.isEmpty() || dnsDomain.length <= 120 && dnsDomain.matches(DNS_DOMAIN) &&
                         dnsKey.matches(Regex("[A-Za-z0-9+/=_-]{16,128}")))
             )
-            return TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, dnsDomain, dnsKey)
+            return TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, dnsDomain, dnsKey, relayUrl, beaconUrl, beaconKey)
         }
     }
 }
@@ -180,11 +199,19 @@ private fun deriveProfileBindings(profile: ConnectionProfile, peer: String, prov
         ?: error("Обновите ссылку профиля: для серверной привязки нужен отпечаток сертификата.")
     val dnsDomain = access.optString("dns")
     val dnsKey = access.optString("dk")
+    val relayUrl = access.optString("relay")
+    val beaconUrl = access.optString("burl")
+    val beaconKey = access.optString("bk")
     val grants = listOf("vk", "max").map { id ->
         TurnBindingConfig.parse(JSONObject().put("provider", id).put("peer", peer)
             .put("url", "https://$address:$apiPort/api/turn-binding").put("grant", bindingKey(id, password))
             .put("workers", if (id == "max") PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
-            .put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey).toString())
+            .put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey)
+            .apply {
+                if (relayUrl.isNotBlank()) put("relay", relayUrl)
+                if (beaconUrl.isNotBlank()) put("burl", beaconUrl)
+                if (beaconKey.isNotBlank()) put("bk", beaconKey)
+            }.toString())
     }
     return ProfileTurnBindings(provider, grants, serverSelected = false, derivedProviders = setOf("vk", "max"))
 }

@@ -423,15 +423,16 @@ private fun ServerOverviewScreen(
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (section == 3) ServerCascadeSection(server, servers)
-            else if (section == 4) ServerRoutingSection(server, servers)
-            else if (section == 5) ServerOutboundsSection(server, servers)
+            if (section == 3) YandexBeaconSection(server)
+            else if (section == 4) ServerCascadeSection(server, servers)
+            else if (section == 5) ServerRoutingSection(server, servers)
+            else if (section == 6) ServerOutboundsSection(server, servers)
             else key(server.id) { AccessListScreen(server = server, servers = servers, onBack = onBack, section = section) }
         }
     }
 }
 
-private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Каскад", "Маршрутизация", "Исходящие")
+private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Яндекс Маяк", "Каскад", "Маршрутизация", "Исходящие")
 
 @Composable
 private fun ServerActionCard(

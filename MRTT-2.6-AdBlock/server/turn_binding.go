@@ -151,7 +151,6 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 	requestSlots := make(chan struct{}, 16)
 	var accountMu sync.Mutex
 	inFlight := make(map[string]int)
-	var budgets bindingWorkerBudgets
 	workerLimitsPath := filepath.Join(filepath.Dir(path), "worker-limits.json")
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -265,10 +264,9 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			share := report.Demand
-			if grant.Provider == "max" {
-				share = budgets.update(account, profile, report, maxBindingWorkers, time.Now())
-			}
+			// Always grant every user their full requested worker count (up to maxBindingWorkers)
+			// instead of dividing one shared pool across users.
+			share := min(maxBindingWorkers, report.Demand)
 			writeAdminJSON(w, http.StatusOK, map[string]any{
 				"workers":          maxBindingWorkers,
 				"fair_workers":     share,
@@ -278,24 +276,6 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				"dns_domain":       currentMDTTDomain(),
 			})
 			return
-		}
-		// Fast path: if a cached MAX lease is already warm for this account,
-		// serve it immediately without consuming provider slots or hitting 429/503
-		// when multiple configs share one server MAX account.
-		if socket == "" && grant.Provider == "max" && accountProvider != nil {
-			if cached, ok := accountProvider.getCachedMaxLease(grant.Account, grant); ok {
-				cached.Workers = maxBindingWorkers
-				if hasReport {
-					cached.FairWorkers = budgets.update(account, profile, report, maxBindingWorkers, time.Now())
-				}
-				cached.DNSDomain = currentMDTTDomain()
-				cached.Provider = grant.Provider
-				cached.BoundProviders = boundProviders
-				cached.DefaultProvider = defaultProvider
-				cached.MAXLeaseSlots = vkCallSlots
-				writeAdminJSON(w, http.StatusOK, cached)
-				return
-			}
 		}
 		// Lightweight budget heartbeats must still reach the server while all
 		// provider lease requests are in flight.
@@ -307,7 +287,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		accountMu.Lock()
-		if inFlight[account] >= 4 {
+		if inFlight[account] >= 16 {
 			accountMu.Unlock()
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
@@ -400,10 +380,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 		lease.Workers = maxBindingWorkers
 		if hasReport {
-			lease.FairWorkers = report.Demand
-			if grant.Provider == "max" {
-				lease.FairWorkers = budgets.update(account, profile, report, maxBindingWorkers, time.Now())
-			}
+			lease.FairWorkers = min(maxBindingWorkers, report.Demand)
 		}
 		lease.DNSDomain = currentMDTTDomain()
 		lease.Provider = grant.Provider

@@ -205,9 +205,11 @@ class MainActivity : ComponentActivity() {
         currentActivity = this
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
         VkAuthWebViewManager.checkAndShowPendingAuth(this)
+        ProfileServerSync.startForegroundSync(applicationContext)
     }
 
     override fun onStop() {
+        ProfileServerSync.stopForegroundSync()
         super.onStop()
         activeActivities--
         if (currentActivity == this) {
