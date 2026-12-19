@@ -68,6 +68,41 @@ class SubscriptionLinksTest {
     }
 
     @Test
+    fun bindingRefreshReusesProfileWithoutRemoteId() {
+        val stored = ConnectionProfile(
+            "local-id", "VPN", "vpn.example:56000", "", 9, 9000, "password",
+            serverAccess = """{"pin":"old","bound":["max"]}""",
+        )
+        val refreshed = stored.copy(serverAccess = """{"pin":"new","bound":["vk"]}""")
+        val candidates = mutableListOf(stored)
+        val savedIdentities = mapOf(stored.id to "old-identity")
+
+        // The saved identity changes with serverAccess, but the local profile must
+        // still be reused when the subscription entry has no remote id.
+        assertSame(stored, takeSubscriptionFallback(candidates, savedIdentities, refreshed))
+        assertTrue(candidates.isEmpty())
+
+        // A remote id is a stable identity of its own. Do not silently attach a
+        // different remote entry to the old profile just because the endpoint matches.
+        val remoteCandidates = mutableListOf(stored)
+        assertNull(takeSubscriptionFallback(
+            remoteCandidates,
+            savedIdentities,
+            refreshed.copy(subscriptionItemId = "different-remote-id"),
+        ))
+        assertEquals(listOf(stored), remoteCandidates)
+
+        // Profiles saved before identities were introduced retain the legacy
+        // endpoint/password migration path, including for remote-id entries.
+        val legacyCandidates = mutableListOf(stored)
+        assertSame(stored, takeSubscriptionFallback(
+            legacyCandidates,
+            emptyMap(),
+            refreshed.copy(subscriptionItemId = "remote-id"),
+        ))
+    }
+
+    @Test
     fun remoteSubscriptionIsFetchedAndUsesHeaderTitle() = runBlocking {
         val mrtt = link("connect?v=2&host=vpn.example&peer=56800&password=example")
         val body = Base64.getEncoder().encode("vless://skip\n$mrtt".toByteArray())

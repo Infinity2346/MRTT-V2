@@ -157,6 +157,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
         isLoading = true
         errorMessage = null
         scope.launch {
+            var refreshedBindings: Map<String, Map<String, String>>? = null
             when (val result = AdminApiClient.listPasswords(deployIp, serverPort, adminToken)) {
                 is AdminApiClient.Result.Success -> {
                     passwords = result.value
@@ -165,6 +166,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                     val apiBindings = result.value.mapNotNull { entry -> entry.bindings?.let { entry.password to it } }.toMap()
                     if (apiBindings.size == result.value.size) {
                         bindings = apiBindings
+                        refreshedBindings = apiBindings
                         bindingsLoaded = true
                         bindingsError = null
                     } else {
@@ -172,6 +174,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         runCatching { list.zip(configBindings(context, server, list)).toMap() }
                             .onSuccess {
                                 bindings = it
+                                refreshedBindings = it
                                 bindingsLoaded = true
                                 bindingsError = null
                             }
@@ -181,18 +184,22 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             }
                     }
                     exitState = runCatching { loadExits(context, server, list) }.getOrDefault(exitState)
-                    val loadedLimits = runCatching { loadWorkerLimits(context, server, list) }.getOrNull()
+                    val loadedLimits: WorkerLimitState? = runCatching { loadWorkerLimits(context, server, list) }.getOrNull()
                     workerLimits = loadedLimits ?: workerLimits
                     if (bindings.values.any { it.isNotEmpty() } || ServerAccountLabels.forServer(server.id).isEmpty()) {
                         runCatching { loadServerAccountLabels(context, server) }
                             .onFailure { err -> if (err is kotlinx.coroutines.CancellationException) throw err }
                     }
-                    if (loadedLimits != null) {
+                    val currentBindings = refreshedBindings
+                    if (currentBindings != null) {
                         // Смена аккаунтов/сервиса конфига сразу применяется к локально
                         // импортированным конфигам этого сервера: без повторного импорта
                         // свежей ссылки приложение иначе показывает старые данные.
+                        // Не привязываем это к успешной загрузке лимитов или состоянию
+                        // предыдущего refresh: обновление должно использовать только
+                        // привязки, успешно полученные в этом проходе.
                         runCatching {
-                            syncLocalProfilesFromAdmin(context, server, bindings, loadedLimits.defaults)
+                            syncLocalProfilesFromAdmin(context, server, currentBindings, loadedLimits?.defaults.orEmpty())
                         }
                     }
                 }
@@ -1126,6 +1133,18 @@ internal fun serverAccessJson(
     return access.toString()
 }
 
+/** Provider from a completed limits response, or the existing access when limits are unavailable. */
+internal fun adminProfileProvider(
+    currentAccess: String,
+    defaults: Map<String, String>,
+    password: String,
+): String? {
+    defaults[password]?.let { return it }
+    return runCatching {
+        org.json.JSONObject(currentAccess).optString("prov").takeIf { it == "vk" || it == "max" }
+    }.getOrNull()
+}
+
 /**
  * Обновляет serverAccess локально импортированных конфигов этого сервера по
  * свежим привязкам из админ-панели: смена VK/MAX и сервиса по умолчанию сразу
@@ -1149,7 +1168,8 @@ internal suspend fun syncLocalProfilesFromAdmin(
         val bound = bindings[profile.password] ?: continue
         val host = PeerAddress.host(profile.peer).lowercase(Locale.ROOT).removeSurrounding("[", "]")
         if (host != serverHost) continue
-        val access = runCatching { serverAccessJson(server, defaults[profile.password].orEmpty(), bound.keys) }
+        val provider = adminProfileProvider(profile.serverAccess, defaults, profile.password)
+        val access = runCatching { serverAccessJson(server, provider, bound.keys) }
             .getOrDefault("")
         if (access.isBlank() || access == profile.serverAccess) continue
         runCatching { profiles.saveProfile(profile.copy(serverAccess = access), fromSubscriptionSync = true) }

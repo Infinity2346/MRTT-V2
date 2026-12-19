@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -171,5 +172,76 @@ func TestWorkerBudgetSurvivesSaturatedLeaseQueue(t *testing.T) {
 	}
 	if res := call(secrets[0], `{"provider":"max","peer":"vpn.test:56000","worker_device":"a","worker_demand":10,"worker_budget_only":true}`); res.Code != http.StatusOK {
 		t.Fatalf("budget heartbeat blocked by provider queue: %d", res.Code)
+	}
+}
+
+func TestTurnBindingAltGrantAutoSwitchAndSync(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "turn-bindings.json")
+	limitsPath := filepath.Join(dir, "worker-limits.json")
+	socket := filepath.Join(dir, "max.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(bindingLease{
+			Username: "max-user", Password: "max-pass",
+			URLs:      []string{"turn:198.51.100.10:3478?transport=udp"},
+			ExpiresAt: time.Now().Add(2 * time.Minute).Unix(),
+		})
+	})}
+	go adapter.Serve(listener)
+	t.Cleanup(func() { _ = adapter.Close(); _ = listener.Close() })
+
+	vkSecret := bytes.Repeat([]byte{0x11}, sha256.Size)
+	maxSecret := bytes.Repeat([]byte{0x22}, sha256.Size)
+	maxDigest := sha256.Sum256(maxSecret)
+	passID := wrapKeyID("shared-user-password")
+	registry := bindingRegistry{
+		Sockets: map[string]string{"max": socket},
+		Grants: map[string]bindingGrant{
+			hex.EncodeToString(maxDigest[:]): {
+				Provider: "max", Account: "owner-max", Peer: "vpn.test:56000",
+				ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+				PasswordID: passID,
+			},
+		},
+	}
+	if err := writeBindingRegistry(path, registry); err != nil {
+		t.Fatal(err)
+	}
+	// Configure server default provider = max.
+	if err := os.WriteFile(limitsPath, []byte(`{"defaults":{"`+passID+`":"max"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Make password active in db.
+	dbMutex.Lock()
+	prevDB := db
+	db = &Database{Passwords: map[string]*PasswordEntry{"shared-user-password": {}}}
+	dbMutex.Unlock()
+	t.Cleanup(func() {
+		dbMutex.Lock()
+		db = prevDB
+		dbMutex.Unlock()
+	})
+
+	handle := turnBindingHandler(path, nil)
+	vkB64 := base64.RawURLEncoding.EncodeToString(vkSecret)
+	maxB64 := base64.RawURLEncoding.EncodeToString(maxSecret)
+	body := fmt.Sprintf(`{"provider":"vk","peer":"vpn.test:56000","alt_provider":"max","alt_grant":"%s"}`, maxB64)
+	req := httptest.NewRequest(http.MethodPost, "/api/turn-binding", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+vkB64)
+	reply := httptest.NewRecorder()
+	handle.ServeHTTP(reply, req)
+	if reply.Code != http.StatusOK {
+		t.Fatalf("expected auto-switch to MAX (200), got %d", reply.Code)
+	}
+	var got bindingLease
+	if err := json.Unmarshal(reply.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Provider != "max" || got.DefaultProvider != "max" || len(got.BoundProviders) != 1 || got.BoundProviders[0] != "max" {
+		t.Fatalf("unexpected sync fields in lease: %+v", got)
 	}
 }

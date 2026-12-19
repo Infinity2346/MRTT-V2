@@ -34,10 +34,14 @@ internal class TurnBindingConfig private constructor(
     fun withDnsDomain(domain: String) = TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, domain, dnsKey)
 
     /** [nativeLibraryDir] — где лежит клиент DNS-туннеля (libmdtt.so). */
-    fun applyTo(environment: MutableMap<String, String>, nativeLibraryDir: String) {
+    fun applyTo(environment: MutableMap<String, String>, nativeLibraryDir: String, alt: TurnBindingConfig? = null) {
         environment["MRTT_BINDING_PROVIDER"] = provider
         environment["MRTT_BINDING_URL"] = endpoint
         environment["MRTT_BINDING_GRANT"] = grant
+        if (alt != null && alt.provider != provider && alt.grant.isNotEmpty()) {
+            environment["MRTT_BINDING_ALT_PROVIDER"] = alt.provider
+            environment["MRTT_BINDING_ALT_GRANT"] = alt.grant
+        }
         if (pin.isNotEmpty()) environment["MRTT_BINDING_PIN"] = pin
         if (dnsDomain.isNotEmpty() && dnsKey.isNotEmpty()) {
             environment["MRTT_BINDING_DNS_DOMAIN"] = dnsDomain
@@ -120,15 +124,30 @@ internal data class ProfileTurnBindings(
         val fresh = checkNotNull(deriveProfileBindings(updated, active.peer, selected))
         val prevBound = serverAccessBoundProviders(previous.serverAccess)
         val nextBound = serverAccessBoundProviders(updated.serverAccess)
-        val nextServerSelected = if (nextBound != null && nextBound.isEmpty() && prevBound != nextBound &&
-            grants.all { it.provider in managed }) {
-            false
-        } else {
-            serverSelected
+        val allManaged = grants.all { it.provider in managed }
+        val nextServerSelected = when {
+            nextBound != null && nextBound.isEmpty() && prevBound != nextBound && allManaged -> false
+            nextBound != null && nextBound.isNotEmpty() && (prevBound == null || prevBound.isEmpty()) && allManaged -> true
+            else -> serverSelected
         }
-        return copy(serverSelected = nextServerSelected, derivedProviders = managed, grants = grants.map { saved ->
+        val nextProv = runCatching { JSONObject(updated.serverAccess).optString("prov") }.getOrNull()
+            ?.takeIf { it == "vk" || it == "max" }
+            ?.takeIf { nextBound == null || it in nextBound }
+            ?: nextBound?.sortedBy { if (it == "vk") 0 else 1 }?.firstOrNull()
+        val updatedGrants = grants.map { saved ->
             if (saved.provider in managed) fresh.grants.first { it.provider == saved.provider } else saved
-        })
+        }
+        val nextSelected = if (nextServerSelected && nextProv != null && updatedGrants.any { it.provider == nextProv }) {
+            nextProv
+        } else {
+            selected
+        }
+        return copy(
+            selected = nextSelected,
+            serverSelected = nextServerSelected,
+            derivedProviders = managed,
+            grants = updatedGrants,
+        )
     }
 
     companion object {
@@ -192,7 +211,8 @@ internal fun serverAccessBoundProviders(serverAccess: String): Set<String>? {
 internal fun shouldAutoSelectServerBinding(serverAccess: String): Boolean {
     if (serverAccess.isBlank()) return false
     val access = runCatching { JSONObject(serverAccess) }.getOrNull() ?: return false
-    if (access.optString("dk").isBlank()) return false
+    // Серверная привязка работает и по прямому pinned HTTPS (без MDTT), и через MDTT.
+    if (!access.optString("pin").startsWith("sha256/")) return false
     val bound = serverAccessBoundProviders(serverAccess)
     if (bound != null) return bound.isNotEmpty()
     // Старые ссылки без "bound": включаем привязку только если сервер явно указал сервис по умолчанию.
@@ -227,6 +247,10 @@ internal fun displayBoundProviders(serverAccess: String, stored: ProfileTurnBind
     return providers.distinct().sortedBy { if (it == "vk") 0 else 1 }
 }
 
+/** An explicit own-account choice must survive server-access refreshes. */
+internal fun shouldAdoptServerProvider(options: ProfileTurnBindings?): Boolean =
+    options == null || options.serverSelected
+
 internal class TurnBindings(context: Context) {
     private val app = context.applicationContext
     private val values = context.applicationContext.getSharedPreferences("server_turn_bindings", Context.MODE_PRIVATE)
@@ -258,14 +282,22 @@ internal class TurnBindings(context: Context) {
         val saved = storedOptions(profileId, peer)
         val provider = settings.transportProvider(profileId).first() ?: saved?.selected ?: "vk"
         if (saved?.serverSelected == true) {
-            return checkNotNull(saved.grants.firstOrNull { it.provider == provider }) {
+            return checkNotNull(saved.grants.firstOrNull { it.provider == provider } ?: saved.active) {
                 "В этом профиле нет серверного доступа ${provider.uppercase()}."
             }.also {
                 requirePeer(it, peer)
-                check(it.hasDnsTunnel) { "Серверная привязка работает через MDTT. Попросите у владельца сервера новую ссылку на конфиг." }
             }
         }
         return if (provider == "max" && PersonalMax(app).group() == null) ownMax(profileId, peer) else null
+    }
+
+    /** Второй грант (VK/MAX) того же профиля, чтобы go_client мог бесшовно переключаться за сервером. */
+    suspend fun alternateForProfile(profileId: String, peer: String, active: TurnBindingConfig): TurnBindingConfig? {
+        val saved = runCatching { storedOptions(profileId, peer) }.getOrNull()
+        val other = saved?.grants?.firstOrNull { it.provider != active.provider && it.peer == peer }
+        if (other != null) return other
+        val derived = runCatching { derivedOptions(profileId, peer) }.getOrNull()
+        return derived?.grants?.firstOrNull { it.provider != active.provider && it.peer == peer }
     }
 
     fun ownMax(profileId: String, peer: String): TurnBindingConfig? = values.getString("own-max:$profileId", null)?.let {
@@ -330,11 +362,51 @@ internal class TurnBindings(context: Context) {
         val provider = access.optString("prov").takeIf { it == "vk" || it == "max" }
             ?.takeIf { bound == null || it in bound }
             ?: bound?.sortedBy { if (it == "vk") 0 else 1 }?.firstOrNull()
-        provider?.let { settings.adoptServerProvider(profileId, it) }
-        if (profiles.encryptedBinding(profileId) != null) return
+        val encrypted = profiles.encryptedBinding(profileId)
+        val stored = encrypted?.let {
+            runCatching { secrets.decrypt(it)?.let(ProfileTurnBindings::parse) }.getOrNull()
+        }
+        // Если пользователь явно выбрал «Свой аккаунт», серверная ссылка не должна
+        // менять провайдера и переводить подключение в личный MAX/VK вход. Для
+        // серверной привязки обновление по-прежнему применяется.
+        if (shouldAdoptServerProvider(stored)) provider?.let { settings.adoptServerProvider(profileId, it) }
+        if (encrypted != null) {
+            if (stored != null && stored.serverSelected && provider != null &&
+                stored.selected != provider && stored.grants.any { it.provider == provider }) {
+                profiles.updateBinding(profileId, secrets.encrypt(stored.copy(selected = provider).encode()))
+            }
+            return
+        }
         if (!shouldAutoSelectServerBinding(profile.serverAccess)) return
         val options = derivedOptions(profileId, profile.peer) ?: return
-        profiles.initDerivedBinding(profile, secrets.encrypt(options.copy(serverSelected = true).encode()))
+        val selectedProv = provider?.takeIf { p -> options.grants.any { it.provider == p } } ?: options.selected
+        profiles.initDerivedBinding(profile, secrets.encrypt(options.copy(selected = selectedProv, serverSelected = true).encode()))
+    }
+
+    /** Применяет смену провайдера VK/MAX и списка привязок, пришедшую с сервера. */
+    suspend fun syncFromServer(profileId: String, defaultProvider: String, boundProviders: List<String>) {
+        if (profileId.isBlank()) return
+        val profile = profiles.getProfileOnce(profileId) ?: return
+        val validBound = boundProviders.filter { it == "vk" || it == "max" }.distinct().sortedBy { if (it == "vk") 0 else 1 }
+        val validProv = defaultProvider.takeIf { it == "vk" || it == "max" } ?: validBound.firstOrNull() ?: return
+        val access = runCatching {
+            if (profile.serverAccess.isNotBlank()) JSONObject(profile.serverAccess) else JSONObject()
+        }.getOrDefault(JSONObject())
+        access.put("prov", validProv)
+        if (validBound.isNotEmpty()) {
+            access.put("bound", JSONArray(validBound))
+        }
+        val nextAccess = access.toString()
+        if (nextAccess != profile.serverAccess && profile.serverAccess.isNotBlank()) {
+            profiles.saveProfile(profile.copy(serverAccess = nextAccess), fromSubscriptionSync = true)
+        }
+        val stored = runCatching { storedOptions(profileId, profile.peer) }.getOrNull()
+        if (shouldAdoptServerProvider(stored)) {
+            settings.adoptServerProvider(profileId, validProv)
+            if (stored != null && stored.grants.any { it.provider == validProv } && stored.selected != validProv) {
+                profiles.updateBinding(profileId, secrets.encrypt(stored.copy(selected = validProv).encode()))
+            }
+        }
     }
 
     /** Новый домен MDTT от сервера: в данных доступа конфига и в сохранённой привязке. */

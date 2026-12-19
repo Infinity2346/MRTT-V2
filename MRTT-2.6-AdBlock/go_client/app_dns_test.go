@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -45,6 +47,31 @@ func TestAdblockAnswerOwnerParsesOptionalAppDNS(t *testing.T) {
 	got3 := <-chCustom
 	if !got3.wantsFilter || got3.dnsArg != "custom:9.9.9.9,https://dns.google/dns-query" {
 		t.Fatalf("custom dns answer mismatch: %+v", got3)
+	}
+}
+
+func TestAdBlockCommandTogglesRunningFilter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "adblock.list")
+	if err := os.WriteFile(path, []byte("blocked.example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	filter := NewAdFilter(path, true)
+	previous := adFilter
+	adFilter = filter
+	t.Cleanup(func() { adFilter = previous })
+
+	query := buildTestDNSQuery("blocked.example", 0x4242, [4]byte{10, 0, 0, 2}, [4]byte{1, 1, 1, 1}, 53000, 0)
+	adblockSetEnabled(true)
+	if end, blocked := filter.BlockedEnd(query); !blocked || end == 0 {
+		t.Fatal("ADBLOCK_ON did not enable the running filter")
+	}
+	adblockSetEnabled(false)
+	if _, blocked := filter.BlockedEnd(query); blocked {
+		t.Fatal("ADBLOCK_OFF left the running filter enabled")
+	}
+	adblockSetEnabled(true)
+	if _, blocked := filter.BlockedEnd(query); !blocked {
+		t.Fatal("ADBLOCK_ON did not restore the running filter")
 	}
 }
 
@@ -302,9 +329,9 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 }
 
 // Ответ владельца UDP-сокета приходит с задержкой (inet_diag на Android):
-// старый таймаут 150 мс обрывал ожидание при загруженном потоке логов, и
+// старый таймаут 400 мс обрывал ожидание при загруженном потоке логов, и
 // переопределение DNS приложения молча откатывалось в DNS туннеля.
-// Новый бюджет 400 мс должен принять ответ, отданный через 250 мс.
+// Ответ через 600 мс должен попасть в увеличенный бюджет 1,5 с.
 func TestQueryDNSOwnerAcceptsDelayedAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -354,11 +381,36 @@ func TestQueryDNSOwnerAcceptsDelayedAnswer(t *testing.T) {
 		t.Fatal("запрос DNS_OWNER не зарегистрировался в ownerPending")
 	}
 
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	adblockAnswerOwner(fmt.Sprintf("%d|0|xbox", id))
 
 	res := <-done
 	if !res.ok || res.info.dnsArg != "xbox" {
 		t.Fatalf("delayed owner answer mismatch: ok=%v info=%+v", res.ok, res.info)
+	}
+}
+
+func TestZeroDNSResponseTTLs(t *testing.T) {
+	// Build a minimal DNS response with 1 A record (TTL=300) and 1 OPT record (TTL=0x00008000).
+	msg := []byte{
+		0x12, 0x34, 0x81, 0x80, // ID, Flags (QR=1, RD=1, RA=1)
+		0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // QD=1, AN=1, NS=0, AR=1
+		// Question: a.b IN A
+		1, 'a', 1, 'b', 0, 0x00, 0x01, 0x00, 0x01,
+		// Answer: ptr 0xc00c, Type A, Class IN, TTL=300 (0x0000012c), RDLEN=4, 1.2.3.4
+		0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x04, 1, 2, 3, 4,
+		// Additional: root 0x00, Type OPT (41), UDP size 1232, ExtRCODE/Flags=0x00008000, RDLEN=0
+		0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+	}
+	if !zeroDNSResponseTTLs(msg) {
+		t.Fatal("expected A record TTL to be zeroed")
+	}
+	// A record TTL offset: 12 + 9 (question) + 6 = 27..31
+	if msg[27] != 0 || msg[28] != 0 || msg[29] != 0 || msg[30] != 0 {
+		t.Fatalf("A record TTL was not zeroed: %x", msg[27:31])
+	}
+	// OPT record flags at offset: 37 + 5 = 42..46 must be preserved
+	if msg[44] != 0x80 {
+		t.Fatalf("OPT record flags were corrupted: %x", msg[42:46])
 	}
 }

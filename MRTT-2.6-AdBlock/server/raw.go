@@ -30,25 +30,30 @@ import (
 
 // downlinkChunkSizeFor — сколько подряд downlink-пакетов такого размера
 // уходят через один и тот же воркер/TURN-relay, прежде чем переключиться на
-// следующий. Как и в клиентском dispatcher.go (chunkSizeFor): без этого
-// пакеты одного TCP-потока летят вперемешку через relay с разным latency →
-// reorder на клиенте → cwnd collapse. Размер зависит от размера пакета по
-// той же логике, что и на клиенте — крупные пакеты группируем покрупнее,
-// мелкие (вероятно ACK встречного аплоада) переключаем/размазываем быстрее.
+// следующий. Это fallback для трафика без flow affinity: TCP и QUIC с
+// определённым 5-tuple вместо chunk-раздачи используют orderedCh. Как и в
+// клиентском dispatcher.go (chunkSizeFor), крупные пакеты группируем
+// покрупнее, а мелкие служебные пакеты можно размазывать быстрее.
 // Аплинк размазывается по воркерам естественно (каждый воркер пишет в общий
 // TUN сам по себе), а вот даунлинк — один читатель (downlinkLoop), поэтому
 // распределение по воркерам нужно делать явно.
 const (
 	downlinkMaxDwellMS     = 100
 	downlinkPrioThreshold  = 128
-	downlinkPrioBuf        = 256
-	downlinkWorkerBuf      = 1024
+	downlinkPrioBuf        = 512
+	downlinkWorkerBuf      = 2048
+	downlinkOrderedBuf     = downlinkWorkerBuf * 2
 	downlinkPinUDPMax      = 600
 	downlinkPinIdleMS      = 30_000
 	downlinkPinMax         = 4096
 	downlinkPinSweepMS     = 5_000
 	downlinkPinBurstBytes  = 32 * 1024
 	downlinkPinRefillPerMS = 128
+	// Macro-chunk rotation threshold for single-flow bulk video/downloads so a
+	// single TCP/QUIC flow does not stay bottlenecked on one slow TURN relay
+	// while other live workers sit idle. Large enough (~512 KB, ~400 packets)
+	// to avoid fine-grained per-RTT reordering.
+	downlinkOrderedRotateBytes = 512 * 1024
 )
 
 // downlinkChunkSizeFor зеркалит chunkSizeFor из go_client/dispatcher.go —
@@ -76,16 +81,17 @@ func downlinkChunkSizeFor(pktSize int) int {
 // а фактическую запись в каждый conn делает своя горутина — так запись в N
 // relay идёт параллельно, и медленный конкретный relay не блокирует остальные.
 type downlinkWorker struct {
-	conn     net.Conn
-	deviceID string
-	sendCh   chan []byte
-	prioCh   chan []byte
-	stopCh   chan struct{}
-	done     chan struct{}
-	mu       sync.Mutex
-	closed   bool
-	failed   atomic.Bool
-	lastRx   atomic.Int64 // unix ms последнего пакета от клиента (данные или keepalive)
+	conn      net.Conn
+	deviceID  string
+	sendCh    chan []byte
+	prioCh    chan []byte
+	orderedCh chan []byte // initialized before run; never replaced
+	stopCh    chan struct{}
+	done      chan struct{}
+	mu        sync.Mutex
+	closed    bool
+	failed    atomic.Bool
+	lastRx    atomic.Int64 // unix ms последнего пакета от клиента (данные или keepalive)
 }
 
 // downlinkStaleAfter — сколько поток может молчать, прежде чем downlink
@@ -95,7 +101,7 @@ type downlinkWorker struct {
 // долю downlink до idleTimeout (90 с): после пробуждения клиент поднимал
 // новые потоки, а половина входящего трафика ещё полторы минуты уходила в
 // мёртвые relay.
-const downlinkStaleAfter = 30 * time.Second
+const downlinkStaleAfter = 15 * time.Second
 
 func (w *downlinkWorker) noteRx(now time.Time) { w.lastRx.Store(now.UnixMilli()) }
 
@@ -105,12 +111,13 @@ func (w *downlinkWorker) stale(nowMS int64) bool {
 
 func newDownlinkWorker(conn net.Conn, deviceID string) *downlinkWorker {
 	w := &downlinkWorker{
-		conn:     conn,
-		deviceID: deviceID,
-		sendCh:   make(chan []byte, downlinkWorkerBuf),
-		prioCh:   make(chan []byte, downlinkPrioBuf),
-		stopCh:   make(chan struct{}),
-		done:     make(chan struct{}),
+		conn:      conn,
+		deviceID:  deviceID,
+		sendCh:    make(chan []byte, downlinkWorkerBuf),
+		prioCh:    make(chan []byte, downlinkPrioBuf),
+		orderedCh: make(chan []byte, downlinkOrderedBuf),
+		stopCh:    make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 	w.noteRx(time.Now())
 	go w.run()
@@ -124,6 +131,8 @@ func (w *downlinkWorker) run() {
 			select {
 			case p := <-w.prioCh:
 				putBuf2048(p)
+			case p := <-w.orderedCh:
+				putBuf2048(p)
 			default:
 				goto drainSend
 			}
@@ -132,6 +141,8 @@ func (w *downlinkWorker) run() {
 		for {
 			select {
 			case p := <-w.sendCh:
+				putBuf2048(p)
+			case p := <-w.orderedCh:
 				putBuf2048(p)
 			default:
 				return
@@ -148,6 +159,7 @@ func (w *downlinkWorker) run() {
 			case <-w.stopCh:
 				return
 			case pkt = <-w.prioCh:
+			case pkt = <-w.orderedCh:
 			case pkt = <-w.sendCh:
 			}
 		}
@@ -212,6 +224,30 @@ func (w *downlinkWorker) tryEnqueue(pkt []byte, prio bool) bool {
 	return false
 }
 
+// enqueueOrdered кладёт пакет в FIFO ordered-потока без блокирования
+// downlinkLoop. При переполнении пакет отбрасывается, а не переносится на
+// другой worker: это сохраняет порядок TCP/QUIC и не создаёт head-of-line
+// блокировку для остальных клиентов.
+func (w *downlinkWorker) enqueueOrdered(pkt []byte) bool {
+	if w == nil {
+		return false
+	}
+	// Keep mu locked through the nonblocking send. stop() uses the same mutex
+	// to mark the worker closed and to stop its writer; otherwise it could win
+	// the race after the closed check and leave this packet without a reader.
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.failed.Load() || w.orderedCh == nil {
+		return false
+	}
+	select {
+	case w.orderedCh <- pkt:
+		return true
+	default:
+		return false
+	}
+}
+
 // enqueue кладёт пакет в очередь на отправку. Неблокирующе: если воркер
 // отстаёт и канал переполнен, пакет возвращается в пул и дропается.
 func (w *downlinkWorker) enqueue(pkt []byte) bool {
@@ -236,6 +272,7 @@ func (w *downlinkWorker) stop() {
 type downlinkUDPKey struct {
 	src, dst     [4]byte
 	sport, dport uint16
+	proto        byte
 }
 
 type downlinkPinnedFlow struct {
@@ -246,15 +283,17 @@ type downlinkPinnedFlow struct {
 }
 
 type rawClientSessions struct {
-	workers      []*downlinkWorker
-	rrIndex      int
-	rrCount      int
-	chunkTarget  int
-	chunkStartTs int64 // unix millis начала текущего chunk'а — для downlinkMaxDwellMS
-	prioRR       int
-	udpFlows     map[downlinkUDPKey]*downlinkPinnedFlow
-	udpLastSweep int64
-	udpRR        int
+	workers          []*downlinkWorker
+	rrIndex          int
+	rrCount          int
+	chunkTarget      int
+	chunkStartTs     int64 // unix millis начала текущего chunk'а — для downlinkMaxDwellMS
+	prioRR           int
+	udpFlows         map[downlinkUDPKey]*downlinkPinnedFlow
+	udpLastSweep     int64
+	udpRR            int
+	orderedFlows     map[downlinkUDPKey]*downlinkPinnedFlow
+	orderedLastSweep int64
 }
 
 var allowPrivateRaw bool
@@ -406,17 +445,22 @@ func (r *rawRouter) hasSession(dst string) bool {
 }
 
 func (r *rawRouter) downlinkLoop() {
-	buf := make([]byte, 2048)
 	var lastDst [4]byte
 	var lastDstStr string
 	for {
+		// Each read owns a pooled buffer. On successful enqueue ownership moves
+		// to the downlink worker; every early exit returns it to the pool. This
+		// avoids copying every UDP datagram before the asynchronous write.
+		buf := getBuf2048()
 		n, err := r.file.Read(buf)
 		if err != nil {
+			putBuf2048(buf)
 			log.Printf("[RAW] downlink остановлен: %v", err)
 			return
 		}
 		pkt := buf[:n]
 		if len(pkt) < 20 || pkt[0]>>4 != 4 {
+			putBuf2048(pkt)
 			continue // короткий пакет или не IPv4 — raw-режим IPv6 не поддерживает, как и WG-путь
 		}
 		var dstIP [4]byte
@@ -430,6 +474,7 @@ func (r *rawRouter) downlinkLoop() {
 			if atomic.CompareAndSwapUint32(&r.noSessionLogged, 0, 1) {
 				log.Printf("[RAW] downlink: нет сессии для %s (пакет от интернета, но клиент не зарегистрирован)", dst)
 			}
+			putBuf2048(pkt)
 			continue
 		}
 		// Ответ DNS для домена из правил, адреса которого не попали в nft
@@ -437,20 +482,15 @@ func (r *rawRouter) downlinkLoop() {
 		// иначе первые соединения ушли бы мимо маршрута правила. Резолвер
 		// клиента повторит запрос.
 		if !nodeRoutes.observeDNS(pkt, true) {
+			putBuf2048(pkt)
 			continue
 		}
-		pktLen := len(pkt)
-		// Копируем в pooled-буфер: pkt живёт в общем buf, который readLoop
-		// тут же перезапишет следующим Read — writer-горутина воркера должна
-		// получить свою независимую копию, раз запись теперь асинхронная.
-		out := getBuf2048()[:pktLen]
-		copy(out, pkt)
-		if r.enqueueDownlink(dst, out) {
+		if r.enqueueDownlink(dst, pkt) {
 			if atomic.CompareAndSwapUint32(&r.firstDownlink, 0, 1) {
-				log.Printf("[RAW] Первый downlink-пакет доставлен клиенту %s (%d байт)", dst, pktLen)
+				log.Printf("[RAW] Первый downlink-пакет доставлен клиенту %s (%d байт)", dst, len(pkt))
 			}
 		} else {
-			putBuf2048(out)
+			putBuf2048(pkt)
 		}
 	}
 }
@@ -471,7 +511,7 @@ func nextLiveLeastLoaded(workers []*downlinkWorker, start int, now int64) int {
 			continue
 		}
 		stale := w.stale(now)
-		load := len(w.sendCh) + len(w.prioCh)
+		load := len(w.sendCh) + len(w.prioCh) + len(w.orderedCh)
 		if bestIdx == -1 || (bestStale && !stale) || (stale == bestStale && load < bestLoad) {
 			bestIdx = idx
 			bestStale = stale
@@ -540,26 +580,14 @@ func sweepDownlinkUDPFlows(cs *rawClientSessions, now int64) {
 // (UDP/443, например загрузки Chrome HTTP/3) и мелкий UDP (игры/голос/DNS)
 // на одном воркере, чтобы не вызывать reorder и обвал cwnd.
 func enqueuePinnedUDP(cs *rawClientSessions, pkt []byte, now int64) (handled, sent, bulk bool) {
-	if len(pkt) < 20 {
+	key, ok := parseDownlinkFlowKey(pkt)
+	// TCP и QUIC обрабатываются ordered-путём в enqueueDownlink. Здесь остаётся
+	// только обычный маленький UDP, для которого priority-канал безопасен.
+	if !ok || key.proto != 17 || key.sport == 443 {
 		return false, false, false
 	}
-	ihl := int(pkt[0]&0x0f) * 4
-	if ihl < 20 || pkt[9] != 17 || len(pkt) < ihl+8 {
-		return false, false, false
-	}
-	if (uint16(pkt[6])&0x1f)<<8|uint16(pkt[7]) != 0 {
-		return false, false, false
-	}
-	sport := uint16(pkt[ihl])<<8 | uint16(pkt[ihl+1])
-	dport := uint16(pkt[ihl+2])<<8 | uint16(pkt[ihl+3])
-	quic := sport == 443
 	large := len(pkt) > downlinkPinUDPMax
-	var key downlinkUDPKey
-	copy(key.src[:], pkt[12:16])
-	copy(key.dst[:], pkt[16:20])
-	key.sport = sport
-	key.dport = dport
-	if large && !quic && cs.udpFlows[key] == nil {
+	if large && cs.udpFlows[key] == nil {
 		return false, false, true
 	}
 	if cs.udpFlows == nil {
@@ -569,7 +597,7 @@ func enqueuePinnedUDP(cs *rawClientSessions, pkt []byte, now int64) (handled, se
 		sweepDownlinkUDPFlows(cs, now)
 	}
 	f := cs.udpFlows[key]
-	if large && !quic && f == nil {
+	if large && f == nil {
 		return false, false, true
 	}
 	if f == nil {
@@ -582,26 +610,20 @@ func enqueuePinnedUDP(cs *rawClientSessions, pkt []byte, now int64) (handled, se
 		f = &downlinkPinnedFlow{lastSeen: now}
 		cs.udpFlows[key] = f
 	}
-	if quic {
-		f.lastSeen = now
-		f.bulk = false
-	} else {
-		if elapsed := now - f.lastSeen; elapsed > 0 {
-			f.backlog = max(int64(0), f.backlog-elapsed*downlinkPinRefillPerMS)
-		}
-		f.backlog += int64(len(pkt))
-		f.lastSeen = now
-		if f.backlog >= downlinkPinBurstBytes {
-			f.backlog = downlinkPinBurstBytes
-			f.bulk = true
-		} else if f.backlog <= downlinkPinBurstBytes/2 {
-			f.bulk = false
-		}
-		if f.bulk || large {
-			return false, false, true
-		}
+	if elapsed := now - f.lastSeen; elapsed > 0 {
+		f.backlog = max(int64(0), f.backlog-elapsed*downlinkPinRefillPerMS)
 	}
-	// Крупный QUIC идёт в sendCh, чтобы не вытеснять ACK-пакеты из prioCh.
+	f.backlog += int64(len(pkt))
+	f.lastSeen = now
+	if f.backlog >= downlinkPinBurstBytes {
+		f.backlog = downlinkPinBurstBytes
+		f.bulk = true
+	} else if f.backlog <= downlinkPinBurstBytes/2 {
+		f.bulk = false
+	}
+	if f.bulk || large {
+		return false, false, true
+	}
 	prio := len(pkt) <= downlinkPinUDPMax
 	if downlinkWorkerIndex(cs.workers, f.worker) >= 0 && !f.worker.failed.Load() && !f.worker.stale(now) {
 		if f.worker.tryEnqueue(pkt, prio) {
@@ -616,18 +638,29 @@ func enqueuePinnedUDP(cs *rawClientSessions, pkt []byte, now int64) (handled, se
 	return true, false, false
 }
 
-// enqueueDownlink ставит downlink-пакет в очередь подходящего воркера клиента:
-// закрепляет QUIC/мелкий UDP, отдаёт мелкие пакеты (TCP ACK встречного аплоада)
-// через prioCh без разрыва текущего chunk'а, и при переполнении/ошибке воркера
-// сразу перекидывает пакет на самый свободный живой воркер.
+// enqueueDownlink ставит downlink-пакет в очередь подходящего воркера клиента.
+// TCP и QUIC закрепляются за одним worker и отправляются в его orderedCh:
+// все пакеты потока сохраняют порядок, включая маленькие ACK. Обычный маленький
+// UDP по-прежнему может использовать prioCh, а крупный не-QUIC UDP остаётся на
+// adaptive chunk-раздаче. Ordered-очередь неблокирующая, поэтому один медленный
+// relay не останавливает downlinkLoop для остальных клиентов.
 func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
+	key, ok := parseDownlinkFlowKey(pkt)
+	ordered := ok && (key.proto == 6 || key.proto == 17 && key.sport == 443)
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	cs := r.sessions[dst]
 	if cs == nil || len(cs.workers) == 0 {
+		r.mu.Unlock()
 		return false
 	}
 	now := time.Now().UnixMilli()
+	if ordered {
+		worker := orderedDownlinkWorker(cs, key, now, len(pkt))
+		r.mu.Unlock()
+		return worker != nil && worker.enqueueOrdered(pkt)
+	}
+	defer r.mu.Unlock()
 	if handled, sent, bulk := enqueuePinnedUDP(cs, pkt, now); handled {
 		return sent
 	} else if len(pkt) <= downlinkPrioThreshold && !bulk {

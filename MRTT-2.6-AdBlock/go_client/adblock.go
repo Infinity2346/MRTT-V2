@@ -300,6 +300,8 @@ type dnsOwnerInfo struct {
 	dnsArg      string
 }
 
+const dnsOwnerResponseTimeout = 1500 * time.Millisecond
+
 var (
 	ownerNextID  uint64 = 1
 	ownerMu      sync.Mutex
@@ -347,11 +349,10 @@ func queryDNSOwner(ctx context.Context, p []byte) (dnsOwnerInfo, bool) {
 		binary.BigEndian.Uint16(p[20:22]),
 		p[16], p[17], p[18], p[19],
 		binary.BigEndian.Uint16(p[22:24]))
-	// Старая Android-сторона присылает ответ с задержкой (поиск владельца UDP-сокета
-	// через inet_diag): 150 мс не хватало при загруженном потоке логов, и переопределение
-	// DNS приложения молча откатывалось в DNS туннеля. Запас до 400 мс покрывает и
-	// повторный запрос по wildcard-адресу, оставаясь ниже DNS-таймаута приложения.
-	timer := time.NewTimer(400 * time.Millisecond)
+	// Android может выполнять несколько netlink lookup для UDP-сокета.
+	// Ответ больше не блокирует log reader, но все равно нужен запас на
+	// загруженную систему; 1,5 с остаётся ниже типичного DNS-таймаута приложения.
+	timer := time.NewTimer(dnsOwnerResponseTimeout)
 	defer timer.Stop()
 	select {
 	case info := <-ch:

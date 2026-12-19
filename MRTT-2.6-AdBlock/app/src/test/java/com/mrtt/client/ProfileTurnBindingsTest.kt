@@ -46,6 +46,16 @@ class ProfileTurnBindingsTest {
     }
 
     @Test
+    fun ownAccountChoiceSurvivesServerAccessAdoption() {
+        val own = ProfileTurnBindings("max", listOf(grant("max")), serverSelected = false)
+        val server = own.copy(serverSelected = true)
+
+        assertFalse(shouldAdoptServerProvider(own))
+        assertTrue(shouldAdoptServerProvider(server))
+        assertTrue(shouldAdoptServerProvider(null))
+    }
+
+    @Test
     fun refreshedAccessUpdatesDerivedGrantAndPreservesManualGrant() {
         val oldPin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         val newPin = "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
@@ -116,5 +126,11 @@ class ProfileTurnBindingsTest {
         val refreshed = stored.withUpdatedServerAccess(before, after)
         assertFalse(refreshed.serverSelected)
         assertEquals(emptyList<String>(), displayBoundProviders(unbound, refreshed))
+
+        // Серверная привязка MAX без MDTT (dk пустой, но есть pin и bound=["max"]) включается автоматически.
+        val boundMaxNoMdtt = """{"pin":"$pin","prov":"max","bound":["max"]}"""
+        assertTrue(shouldAutoSelectServerBinding(boundMaxNoMdtt))
+        val reAdded = refreshed.withUpdatedServerAccess(after, before.copy(serverAccess = boundMaxNoMdtt))
+        assertTrue(reAdded.serverSelected)
     }
 }
