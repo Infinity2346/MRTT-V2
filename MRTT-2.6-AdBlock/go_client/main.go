@@ -163,6 +163,10 @@ func main() {
 				adblockSetEnabled(true)
 			case line == "ADBLOCK_OFF":
 				adblockSetEnabled(false)
+			case line == "SMART_AI_ON":
+				smartAISetEnabled(true)
+			case line == "SMART_AI_OFF":
+				smartAISetEnabled(false)
 			case line == "APP_DNS_ON":
 				setAppDNSEnabled(true)
 				log.Printf("[DNS-APP] Команда APP_DNS_ON получена — отдельный DNS приложений включён")

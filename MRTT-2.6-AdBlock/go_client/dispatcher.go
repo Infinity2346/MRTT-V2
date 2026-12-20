@@ -360,6 +360,7 @@ func (d *Dispatcher) readLoop() {
 			if filter != nil {
 				if !filter.perApp {
 					if replyLen, ok := filter.Reply(buf[:n]); ok {
+						observeSmartAIDNS(buf[:n], true)
 						_, _ = d.tunFile.Write(buf[:replyLen])
 						continue
 					}
@@ -367,6 +368,7 @@ func (d *Dispatcher) readLoop() {
 					adEnd, adBlocked = filter.BlockedEnd(buf[:n])
 				}
 			}
+			observeSmartAIDNS(buf[:n], adBlocked)
 			if (adBlocked || appDNSEnabled.Load()) && d.handlePerAppDNS(buf[:n], filter, adBlocked, adEnd) {
 				continue
 			}

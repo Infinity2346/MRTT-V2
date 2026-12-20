@@ -92,6 +92,8 @@ data class SmartAiSettings(
     val maxRamMb: Int = 512,
     val cpuThreads: Int = 2,
     val batterySaverMode: Boolean = true,
+    val customModelUrl: String = "",
+    val customModelName: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("enabled", enabled)
@@ -108,6 +110,8 @@ data class SmartAiSettings(
         .put("max_ram_mb", maxRamMb)
         .put("cpu_threads", cpuThreads)
         .put("battery_saver_mode", batterySaverMode)
+        .put("custom_model_url", customModelUrl)
+        .put("custom_model_name", customModelName)
 
     companion object {
         fun fromJson(o: JSONObject?): SmartAiSettings {
@@ -127,6 +131,8 @@ data class SmartAiSettings(
                 maxRamMb = o.optInt("max_ram_mb", 512).coerceIn(256, 1536),
                 cpuThreads = o.optInt("cpu_threads", 2).coerceIn(1, 6),
                 batterySaverMode = o.optBoolean("battery_saver_mode", true),
+                customModelUrl = o.optString("custom_model_url", ""),
+                customModelName = o.optString("custom_model_name", ""),
             )
         }
     }
@@ -334,4 +340,39 @@ data class SmartAiStats(
     val avgConfidence: Float = 0f,
     val lastSelectedDns: String = "",
     val lastDnsReason: String = "",
+)
+
+enum class AiProposalKind {
+    DOMAIN_RULE,
+    DNS_PRESET,
+    ROLLBACK,
+}
+
+enum class AiProposalState {
+    PENDING,
+    APPLIED,
+    DISMISSED,
+}
+
+/** Предложенное нейросетью правило, которое пользователь может принять или отклонить в чате. */
+data class AiProposedAction(
+    val kind: AiProposalKind,
+    val summary: String,
+    val domain: String = "",
+    val region: AiRegion = AiRegion.UNKNOWN,
+    val contentKind: AiContentKind = AiContentKind.CONTENT,
+    val route: AiRouteAction = AiRouteAction.VPN,
+    val adAction: AiAdAction = AiAdAction.IGNORE,
+    val dnsPreset: String = "auto",
+)
+
+/** Сообщение во встроенном чате с MRTT Smart AI. */
+data class AiChatMessage(
+    val id: String,
+    val timestampMs: Long,
+    val fromUser: Boolean,
+    val text: String,
+    val siteSummary: String = "",
+    val proposal: AiProposedAction? = null,
+    val proposalState: AiProposalState = AiProposalState.PENDING,
 )

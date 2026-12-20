@@ -851,6 +851,8 @@ object TunnelManager {
                     }
                 }
                 env["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
+                SmartAiEngine.ensureInitialized(appContext)
+                env["MRTT_SMART_AI"] = if (SmartAiEngine.isEnabled()) "1" else "0"
                 if (binding != null) {
                     val altBinding = runCatching {
                         TurnBindings(appContext).alternateForProfile(params.profileId, params.peer, binding)
@@ -1213,6 +1215,18 @@ object TunnelManager {
                             else -> {
                                 writeCaptchaResult("error:invalid CAPTCHA_SOLVE format")
                             }
+                        }
+                        return@forEachLine
+                    }
+
+                    // Живые DNS-запросы из RAW-туннеля для MRTT Smart AI (только когда AI включён).
+                    if (lineTrim.startsWith("MRTT_AI_DNS|")) {
+                        val parts = lineTrim.substringAfter("MRTT_AI_DNS|").split('|', limit = 2)
+                        val domain = parts.getOrNull(0).orEmpty()
+                        val blocked = parts.getOrNull(1) == "1"
+                        val ctx = lastContext?.get()
+                        if (ctx != null && domain.isNotEmpty()) {
+                            SmartAiEngine.observeLiveDomain(ctx, domain, blocked)
                         }
                         return@forEachLine
                     }
@@ -2387,6 +2401,11 @@ object TunnelManager {
     fun setAdBlockEnabled(enabled: Boolean) {
         adBlockEnabled = enabled
         writeGoCommand(if (enabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
+    }
+
+    /** Немедленно включает или выключает отправку живых DNS-запросов в MRTT Smart AI. */
+    fun setSmartAiEnabled(enabled: Boolean) {
+        writeGoCommand(if (enabled) "SMART_AI_ON" else "SMART_AI_OFF")
     }
 
     /** Немедленно обновляет карту индивидуальных DNS приложений для работающего Go-процесса. */

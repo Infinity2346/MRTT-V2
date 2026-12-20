@@ -93,7 +93,19 @@ type AdFilter struct {
 // MRTT_ADBLOCK_UID turns on per-app decisions via DNS_OWNER commands.
 var adFilter *AdFilter
 
+var smartAIEnabled atomic.Bool
+
+var smartAIDedup = struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}{
+	seen: make(map[string]time.Time),
+}
+
 func init() {
+	if os.Getenv("MRTT_SMART_AI") == "1" {
+		smartAIEnabled.Store(true)
+	}
 	if path := os.Getenv("MRTT_ADBLOCK"); path != "" {
 		f := &AdFilter{path: path, perApp: os.Getenv("MRTT_ADBLOCK_UID") != ""}
 		if os.Getenv("MRTT_ADBLOCK_ENABLED") == "0" {
@@ -123,6 +135,73 @@ func adblockSetEnabled(enabled bool) {
 	if adFilter != nil {
 		adFilter.SetEnabled(enabled)
 	}
+}
+
+func smartAISetEnabled(enabled bool) {
+	smartAIEnabled.Store(enabled)
+}
+
+func extractDNSQueryDomain(p []byte) string {
+	if !IsDNS(p) {
+		return ""
+	}
+	offset := 40
+	var domain strings.Builder
+	for {
+		if offset >= len(p) {
+			return ""
+		}
+		size := int(p[offset])
+		offset++
+		if size == 0 {
+			break
+		}
+		if size > 63 || offset+size >= 295 || offset+size > len(p) {
+			return ""
+		}
+		label := p[offset : offset+size]
+		for _, b := range label {
+			if b < 0x20 || b > 0x7e || b == '.' {
+				return ""
+			}
+		}
+		if domain.Len() > 0 {
+			domain.WriteByte('.')
+		}
+		domain.Write(label)
+		offset += size
+	}
+	if domain.Len() == 0 {
+		return ""
+	}
+	return strings.ToLower(domain.String())
+}
+
+func observeSmartAIDNS(pkt []byte, blocked bool) {
+	if !smartAIEnabled.Load() {
+		return
+	}
+	domain := extractDNSQueryDomain(pkt)
+	if domain == "" {
+		return
+	}
+	now := time.Now()
+	smartAIDedup.mu.Lock()
+	if prev, ok := smartAIDedup.seen[domain]; ok && now.Sub(prev) < 30*time.Second {
+		smartAIDedup.mu.Unlock()
+		return
+	}
+	if len(smartAIDedup.seen) > 2048 {
+		clear(smartAIDedup.seen)
+	}
+	smartAIDedup.seen[domain] = now
+	smartAIDedup.mu.Unlock()
+
+	flag := "0"
+	if blocked {
+		flag = "1"
+	}
+	fmt.Printf("MRTT_AI_DNS|%s|%s\n", domain, flag)
 }
 
 func (f *AdFilter) refresh() bool {

@@ -37,9 +37,9 @@ import java.util.concurrent.TimeUnit
  * - выгрузка из RAM, остановка и удаление файла модели.
  */
 internal object GgufModelManager {
-    private const val MODEL_ID = "Qwen3-0.6B-Q4_K_M"
-    private const val MODEL_FILE_NAME = "Qwen3-0.6B-Q4_K_M.gguf"
-    private val MODEL_URLS = listOf(
+    private const val DEFAULT_MODEL_ID = "Qwen3-0.6B-Q4_K_M"
+    private const val DEFAULT_MODEL_FILE_NAME = "Qwen3-0.6B-Q4_K_M.gguf"
+    private val DEFAULT_MODEL_URLS = listOf(
         "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
         "https://hf-mirror.com/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
         "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
@@ -47,9 +47,12 @@ internal object GgufModelManager {
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val _status = MutableStateFlow(AiModelStatus(modelId = MODEL_ID, fileName = MODEL_FILE_NAME))
+    private val _status = MutableStateFlow(AiModelStatus(modelId = DEFAULT_MODEL_ID, fileName = DEFAULT_MODEL_FILE_NAME))
     val status: StateFlow<AiModelStatus> = _status.asStateFlow()
 
+    @Volatile private var activeModelId: String = DEFAULT_MODEL_ID
+    @Volatile private var activeFileName: String = DEFAULT_MODEL_FILE_NAME
+    @Volatile private var activeUrls: List<String> = DEFAULT_MODEL_URLS
     @Volatile private var downloadJob: Job? = null
     @Volatile private var activeCall: Call? = null
     @Volatile private var mappedBuffer: MappedByteBuffer? = null
@@ -57,8 +60,33 @@ internal object GgufModelManager {
     @Volatile private var mappedFile: RandomAccessFile? = null
     @Volatile private var nativeLoaded: Boolean = false
 
+    fun configureModel(context: Context, customUrl: String, customName: String = "") {
+        val cleanUrl = customUrl.trim()
+        if (cleanUrl.isBlank()) {
+            activeModelId = DEFAULT_MODEL_ID
+            activeFileName = DEFAULT_MODEL_FILE_NAME
+            activeUrls = DEFAULT_MODEL_URLS
+        } else {
+            val derivedName = customName.trim().ifBlank {
+                cleanUrl.substringBefore('?').substringAfterLast('/').removeSuffix(".gguf")
+                    .ifBlank { "custom-model" }
+            }
+            val safeStem = derivedName.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "custom-model" }
+            activeModelId = derivedName.take(64)
+            activeFileName = if (safeStem.endsWith(".gguf", ignoreCase = true)) safeStem else "$safeStem.gguf"
+            activeUrls = buildList {
+                add(cleanUrl)
+                if (cleanUrl.startsWith("https://huggingface.co/", ignoreCase = true)) {
+                    add(cleanUrl.replaceFirst("https://huggingface.co/", "https://hf-mirror.com/", ignoreCase = true))
+                }
+            }
+        }
+        unloadInternal()
+        refreshState(context)
+    }
+
     private fun modelFile(context: Context): File =
-        File(File(context.filesDir, "smart_ai/models"), MODEL_FILE_NAME)
+        File(File(context.filesDir, "smart_ai/models"), activeFileName)
 
     fun refreshState(context: Context) {
         if (downloadJob?.isActive == true) return
@@ -66,8 +94,8 @@ internal object GgufModelManager {
         if (!file.isFile || file.length() < 64L) {
             _status.value = AiModelStatus(
                 phase = AiModelPhase.NOT_DOWNLOADED,
-                modelId = MODEL_ID,
-                fileName = MODEL_FILE_NAME,
+                modelId = activeModelId,
+                fileName = activeFileName,
             )
             return
         }
@@ -75,8 +103,8 @@ internal object GgufModelManager {
         val isActive = mappedBuffer != null || nativeLoaded
         _status.value = AiModelStatus(
             phase = if (isActive) AiModelPhase.ACTIVE else AiModelPhase.DOWNLOADED,
-            modelId = MODEL_ID,
-            fileName = MODEL_FILE_NAME,
+            modelId = activeModelId,
+            fileName = activeFileName,
             downloadedBytes = file.length(),
             totalBytes = file.length(),
             ramUsageMb = if (isActive) ((file.length() / (1024L * 1024L)).toInt().coerceAtLeast(16)) else 0,
@@ -114,25 +142,30 @@ internal object GgufModelManager {
         downloadJob = scope.launch {
             val target = modelFile(appCtx)
             target.parentFile?.mkdirs()
-            val part = File(target.parentFile, "$MODEL_FILE_NAME.part")
+            val modelId = activeModelId
+            val fileName = activeFileName
+            val urls = activeUrls
+            val part = File(target.parentFile, "$fileName.part")
             val proxy = TunnelProxy.current()
             val routeLabel = if (proxy != null) "через MRTT VPN" else "напрямую"
 
             _status.value = _status.value.copy(
                 phase = AiModelPhase.DOWNLOADING,
+                modelId = modelId,
+                fileName = fileName,
                 downloadedBytes = if (part.isFile) part.length() else 0L,
                 totalBytes = 0L,
                 speedBytesPerSec = 0L,
                 error = "",
             )
-            onLog(AiLogCategory.SYSTEM, "Начата загрузка модели $MODEL_ID (GGUF)", "Маршрут: $routeLabel")
+            onLog(AiLogCategory.SYSTEM, "Начата загрузка модели $modelId (GGUF)", "Маршрут: $routeLabel")
 
             // При активном MRTT VPN сначала идём через туннель (huggingface.co в РФ
             // часто блокируется), затем резервно напрямую; без VPN — напрямую.
             val routes = if (proxy != null) listOf(proxy, null) else listOf(null)
             var lastError: Exception? = null
 
-            for (rawUrl in MODEL_URLS) {
+            for (rawUrl in urls) {
                 for (routeProxy in routes) {
                     try {
                         val client = buildDownloadClient(routeProxy)
@@ -143,15 +176,15 @@ internal object GgufModelManager {
                         check(part.renameTo(target)) { "Не удалось сохранить файл модели" }
                         _status.value = AiModelStatus(
                             phase = AiModelPhase.DOWNLOADED,
-                            modelId = MODEL_ID,
-                            fileName = MODEL_FILE_NAME,
+                            modelId = modelId,
+                            fileName = fileName,
                             downloadedBytes = target.length(),
                             totalBytes = target.length(),
                             metadata = meta,
                         )
                         onLog(
                             AiLogCategory.SYSTEM,
-                            "Модель $MODEL_ID загружена (${target.length() / (1024 * 1024)} МБ)",
+                            "Модель $modelId загружена (${target.length() / (1024 * 1024)} МБ)",
                             "GGUF v${meta.version}, тензоров: ${meta.tensorCount}, маршрут: ${if (routeProxy != null) "MRTT VPN" else "напрямую"}",
                         )
                         return@launch
@@ -186,7 +219,7 @@ internal object GgufModelManager {
                 speedBytesPerSec = 0L,
                 error = finalMsg,
             )
-            onLog(AiLogCategory.ERROR, "Ошибка загрузки модели $MODEL_ID", finalMsg)
+            onLog(AiLogCategory.ERROR, "Ошибка загрузки модели $modelId", finalMsg)
         }
     }
 
@@ -292,8 +325,8 @@ internal object GgufModelManager {
             val effectiveRam = minOf(fileSizeMb, maxRamMb)
             _status.value = AiModelStatus(
                 phase = AiModelPhase.ACTIVE,
-                modelId = MODEL_ID,
-                fileName = MODEL_FILE_NAME,
+                modelId = activeModelId,
+                fileName = activeFileName,
                 downloadedBytes = file.length(),
                 totalBytes = file.length(),
                 ramUsageMb = effectiveRam,
@@ -302,7 +335,7 @@ internal object GgufModelManager {
             )
             onLog(
                 AiLogCategory.SYSTEM,
-                "Модель $MODEL_ID загружена в память ($effectiveRam МБ / лимит $maxRamMb МБ)",
+                "Модель $activeModelId загружена в память ($effectiveRam МБ / лимит $maxRamMb МБ)",
                 "GGUF v${meta.version}, тензоров: ${meta.tensorCount}, нативный llama.cpp: ${if (nativeLoaded) "да" else "локальный нейроклассификатор"}",
             )
             true
@@ -330,13 +363,13 @@ internal object GgufModelManager {
         unloadInternal()
         val file = modelFile(context)
         runCatching { file.delete() }
-        runCatching { File(file.parentFile, "$MODEL_FILE_NAME.part").delete() }
+        runCatching { File(file.parentFile, "$activeFileName.part").delete() }
         _status.value = AiModelStatus(
             phase = AiModelPhase.NOT_DOWNLOADED,
-            modelId = MODEL_ID,
-            fileName = MODEL_FILE_NAME,
+            modelId = activeModelId,
+            fileName = activeFileName,
         )
-        onLog(AiLogCategory.SYSTEM, "Файл модели $MODEL_ID удалён с устройства", "")
+        onLog(AiLogCategory.SYSTEM, "Файл модели $activeModelId удалён с устройства", "")
     }
 
     private fun unloadInternal() {
@@ -366,8 +399,8 @@ internal object GgufModelManager {
             return GgufMetadata(
                 version = version,
                 tensorCount = tensorCount,
-                architecture = "qwen3",
-                modelName = "$MODEL_ID (KV: $kvCount)",
+                architecture = "gguf",
+                modelName = "$activeModelId (KV: $kvCount)",
                 contextLength = 4096,
                 fileSizeBytes = file.length(),
             )

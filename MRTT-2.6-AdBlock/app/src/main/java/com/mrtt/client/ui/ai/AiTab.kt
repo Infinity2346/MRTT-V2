@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
@@ -67,6 +68,7 @@ import com.mrtt.client.AiDecisionRecord
 import com.mrtt.client.AiDomainMemory
 import com.mrtt.client.AiLogCategory
 import com.mrtt.client.AiModelPhase
+import com.mrtt.client.AiProposalState
 import com.mrtt.client.AiRegion
 import com.mrtt.client.AiRouteAction
 import com.mrtt.client.SettingsStore
@@ -92,9 +94,13 @@ fun AiTab() {
     val logs by SmartAiEngine.logs.collectAsStateWithLifecycle()
     val dnsBenchmark by SmartAiEngine.dnsBenchmark.collectAsStateWithLifecycle()
     val busy by SmartAiEngine.busy.collectAsStateWithLifecycle()
+    val chatMessages by SmartAiEngine.chatMessages.collectAsStateWithLifecycle()
 
-    var section by rememberSaveable { mutableIntStateOf(0) } // 0=Обзор, 1=Сайты и история, 2=Настройки, 3=Логи
+    var section by rememberSaveable { mutableIntStateOf(0) } // 0=Обзор, 4=Чат, 1=Решения, 2=Настройки, 3=Логи
     var domainInput by rememberSaveable { mutableStateOf("") }
+    var chatInput by rememberSaveable { mutableStateOf("") }
+    var decisionSearch by rememberSaveable { mutableStateOf("") }
+    var decisionCategory by rememberSaveable { mutableStateOf("ALL") }
     var logSearch by rememberSaveable { mutableStateOf("") }
     var logFilter by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -102,6 +108,7 @@ fun AiTab() {
     var inspectDecision by remember { mutableStateOf<AiDecisionRecord?>(null) }
     var editTarget by remember { mutableStateOf<AiDomainMemory?>(null) }
     var confirmClearMemory by remember { mutableStateOf(false) }
+    var showCustomModelDialog by remember { mutableStateOf(false) }
 
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
@@ -148,7 +155,13 @@ fun AiTab() {
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    listOf(0 to "Обзор", 1 to "Решения (${memory.size})", 2 to "Настройки", 3 to "Логи (${logs.size})").forEach { (idx, title) ->
+                    listOf(
+                        0 to "Обзор",
+                        4 to "Чат",
+                        1 to "Решения (${memory.size})",
+                        2 to "Настройки",
+                        3 to "Логи (${logs.size})",
+                    ).forEach { (idx, title) ->
                         FilterChip(
                             selected = section == idx,
                             onClick = { section = idx },
@@ -236,6 +249,18 @@ fun AiTab() {
                                     Text("Удалить")
                                 }
                             }
+                            OutlinedButton(onClick = { showCustomModelDialog = true }) {
+                                Text(if (settings.customModelUrl.isBlank()) "Своя модель (ссылка)" else "Изменить ссылку")
+                            }
+                        }
+                        if (settings.customModelUrl.isNotBlank()) {
+                            Text(
+                                "Источник: ${settings.customModelUrl}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -358,16 +383,226 @@ fun AiTab() {
                 }
             }
 
+            4 -> {
+                // Чат с нейросетью: команды, реальный заход на сайты и подтверждение правил
+                item(key = "chat_header") {
+                    AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Чат с MRTT Smart AI", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Пишите команды: AI зайдёт на сайт, проверит его и предложит добавить правило с подтверждением.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (chatMessages.isNotEmpty()) {
+                                TextButton(onClick = { SmartAiEngine.clearChat() }) { Text("Очистить") }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(
+                                "Зайди на gosuslugi.ru и проверь",
+                                "Сделай чтобы youtube.com шёл через VPN",
+                                "Заблокируй рекламу an.yandex.ru",
+                                "Проверь лучший DNS",
+                                "Статистика",
+                            ).forEach { prompt ->
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        scope.launch { SmartAiEngine.sendChatMessage(context, prompt) }
+                                    },
+                                    label = { Text(prompt, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = chatInput,
+                                onValueChange = { chatInput = it },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                placeholder = { Text("Напишите команду или сайт…") },
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            Button(
+                                enabled = chatInput.isNotBlank() && !busy,
+                                onClick = {
+                                    val msg = chatInput.trim()
+                                    chatInput = ""
+                                    scope.launch { SmartAiEngine.sendChatMessage(context, msg) }
+                                },
+                            ) {
+                                if (busy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Filled.Send, contentDescription = "Отправить", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (chatMessages.isEmpty()) {
+                    item(key = "chat_empty") {
+                        AppSectionCard {
+                            Text(
+                                "Напишите команду выше или нажмите на быструю подсказку. Например: «Зайди на ozon.ru и сделай напрямую» — AI проверит сайт и покажет кнопку «Добавить это правило».",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else {
+                    items(chatMessages.asReversed(), key = { "chat_${it.id}" }) { msg ->
+                        AppSectionCard(
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            color = if (msg.fromUser) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f) else null,
+                        ) {
+                            Text(
+                                "${if (msg.fromUser) "Вы" else "MRTT Smart AI"} · ${timeFmt.format(Date(msg.timestampMs))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (msg.siteSummary.isNotBlank()) {
+                                Text(
+                                    msg.siteSummary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(msg.text, style = MaterialTheme.typography.bodySmall)
+                            msg.proposal?.let { prop ->
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                Text(
+                                    "Предлагаемое правило: ${prop.summary}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                when (msg.proposalState) {
+                                    AiProposalState.PENDING -> {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Button(
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    scope.launch {
+                                                        val res = SmartAiEngine.confirmChatProposal(context, msg.id, accept = true)
+                                                        Toast.makeText(context, res, Toast.LENGTH_SHORT).show()
+                                                    }
+                                                },
+                                            ) {
+                                                Text("Добавить это правило")
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        val res = SmartAiEngine.confirmChatProposal(context, msg.id, accept = false)
+                                                        Toast.makeText(context, res, Toast.LENGTH_SHORT).show()
+                                                    }
+                                                },
+                                            ) {
+                                                Text("Отклонить")
+                                            }
+                                        }
+                                    }
+                                    AiProposalState.APPLIED -> {
+                                        Text(
+                                            "Правило добавлено и применено ✓",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                    AiProposalState.DISMISSED -> {
+                                        Text(
+                                            "Правило отклонено",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             1 -> {
-                // 5, 8, 11, 12. Просмотр анализируемых сайтов, причин решений, ручное исправление и история
+                // 5, 8, 11, 12. Решения по категориям, поиск, удаление по одному, причины и исправление
+                val categories = listOf(
+                    "ALL" to "Все (${memory.size})",
+                    "RU" to "РФ (${memory.count { it.region == AiRegion.RUSSIAN }})",
+                    "FOREIGN" to "Зарубеж. (${memory.count { it.region == AiRegion.FOREIGN }})",
+                    "AD" to "Реклама (${memory.count { it.contentKind == AiContentKind.AD_TRACKER }})",
+                    "MEDIA" to "Медиа (${memory.count { it.contentKind == AiContentKind.MEDIA }})",
+                    "DIRECT" to "Напрямую (${memory.count { it.route == AiRouteAction.DIRECT }})",
+                    "VPN" to "VPN (${memory.count { it.route == AiRouteAction.VPN }})",
+                    "EDITED" to "Исправлено (${memory.count { it.userCorrected }})",
+                )
+                val filteredMemory = memory.filter { item ->
+                    val catOk = when (decisionCategory) {
+                        "RU" -> item.region == AiRegion.RUSSIAN
+                        "FOREIGN" -> item.region == AiRegion.FOREIGN
+                        "AD" -> item.contentKind == AiContentKind.AD_TRACKER
+                        "MEDIA" -> item.contentKind == AiContentKind.MEDIA
+                        "DIRECT" -> item.route == AiRouteAction.DIRECT
+                        "VPN" -> item.route == AiRouteAction.VPN
+                        "EDITED" -> item.userCorrected
+                        else -> true
+                    }
+                    val q = decisionSearch.trim()
+                    val qOk = q.isEmpty() || item.domain.contains(q, ignoreCase = true) || item.reason.contains(q, ignoreCase = true)
+                    catOk && qOk
+                }
+
                 item(key = "mem_header") {
-                    AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Запомненные сайты (${memory.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "Нажмите на сайт, чтобы увидеть причины выбора DNS/маршрута, или нажмите значок редактирования для ручного исправления и дообучения нейросети.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Запомненные решения (${filteredMemory.size} из ${memory.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        OutlinedTextField(
+                            value = decisionSearch,
+                            onValueChange = { decisionSearch = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            placeholder = { Text("Поиск сайта или решения") },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (decisionSearch.isNotEmpty()) {
+                                    IconButton(onClick = { decisionSearch = "" }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Очистить")
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            categories.forEach { (key, label) ->
+                                FilterChip(
+                                    selected = decisionCategory == key,
+                                    onClick = { decisionCategory = key },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 modifier = Modifier.weight(1f),
@@ -386,24 +621,25 @@ fun AiTab() {
                             ) {
                                 Icon(Icons.Filled.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Очистить память")
+                                Text("Очистить всё")
                             }
                         }
                     }
                 }
 
-                if (memory.isEmpty()) {
+                if (filteredMemory.isEmpty()) {
                     item(key = "mem_empty") {
                         AppSectionCard {
                             Text(
-                                "Память пока пуста. Включите Smart AI или проверьте любой домен во вкладке «Обзор».",
+                                if (memory.isEmpty()) "Память пока пуста. Включите Smart AI или проверьте домен во вкладке «Обзор» или «Чат»."
+                                else "Нет сайтов в выбранной категории.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
                 } else {
-                    items(memory.take(80), key = { "mem_${it.domain}" }) { item ->
+                    items(filteredMemory.take(100), key = { "mem_${it.domain}" }) { item ->
                         AppSectionCard(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -426,10 +662,16 @@ fun AiTab() {
                                         color = MaterialTheme.colorScheme.primary,
                                     )
                                 }
-                                Row {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
                                     TextButton(onClick = { inspectMemory = item }) { Text("Причины") }
                                     IconButton(onClick = { editTarget = item }) {
                                         Icon(Icons.Filled.Edit, contentDescription = "Исправить решение")
+                                    }
+                                    IconButton(onClick = {
+                                        SmartAiEngine.deleteDomainMemory(context, item.domain)
+                                        Toast.makeText(context, "Удалено: ${item.domain}", Toast.LENGTH_SHORT).show()
+                                    }) {
+                                        Icon(Icons.Filled.DeleteOutline, contentDescription = "Удалить решение")
                                     }
                                 }
                             }
@@ -437,7 +679,7 @@ fun AiTab() {
                     }
                 }
 
-                // 8. История решений AI
+                // 8. История решений AI с удалением по одному
                 item(key = "history_header") {
                     AppSectionCard(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -462,7 +704,12 @@ fun AiTab() {
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                    TextButton(onClick = { inspectDecision = rec }) { Text("Детали") }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        TextButton(onClick = { inspectDecision = rec }) { Text("Детали") }
+                                        IconButton(onClick = { SmartAiEngine.deleteDecisionHistory(context, rec.id) }) {
+                                            Icon(Icons.Filled.DeleteOutline, contentDescription = "Удалить запись", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -814,6 +1061,63 @@ fun AiTab() {
             },
             dismissButton = {
                 TextButton(onClick = { confirmClearMemory = false }) { Text("Отмена") }
+            },
+        )
+    }
+
+    if (showCustomModelDialog) {
+        var urlInput by remember { mutableStateOf(settings.customModelUrl) }
+        var nameInput by remember { mutableStateOf(settings.customModelName) }
+        MrttDialog(
+            onDismissRequest = { showCustomModelDialog = false },
+            title = { Text("Своя модель (GGUF по ссылке)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Вставьте прямую ссылку на любой .gguf файл (например с HuggingFace). Если оставить пустым — используется модель по умолчанию Qwen3-0.6B-Q4_K_M.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Ссылка на .gguf (https://...)") },
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Название модели (необязательно)") },
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val msg = SmartAiEngine.setCustomModel(
+                        context = context,
+                        rawUrl = urlInput,
+                        customName = nameInput,
+                        startDownloadNow = urlInput.isNotBlank(),
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    if (!msg.startsWith("Ссылка должна")) showCustomModelDialog = false
+                }) { Text(if (urlInput.isBlank()) "По умолчанию" else "Скачать модель") }
+            },
+            dismissButton = {
+                if (settings.customModelUrl.isNotBlank()) {
+                    TextButton(onClick = {
+                        val msg = SmartAiEngine.setCustomModel(context, "", "", startDownloadNow = false)
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        showCustomModelDialog = false
+                    }) { Text("Сбросить на Qwen3") }
+                } else {
+                    TextButton(onClick = { showCustomModelDialog = false }) { Text("Отмена") }
+                }
             },
         )
     }

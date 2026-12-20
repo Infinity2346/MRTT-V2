@@ -75,6 +75,9 @@ object SmartAiEngine {
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
+    private val _chatMessages = MutableStateFlow<List<AiChatMessage>>(emptyList())
+    val chatMessages: StateFlow<List<AiChatMessage>> = _chatMessages.asStateFlow()
+
     val modelStatus: StateFlow<AiModelStatus> = GgufModelManager.status
 
     @Volatile private var dnsSwitchesCount = 0
@@ -96,7 +99,8 @@ object SmartAiEngine {
             appContext = ctx
             store = SmartAiStore(ctx)
             net = OnDeviceDomainNet(store.weightsFile)
-            _settings.value = store.loadSettings()
+            val loadedSettings = store.loadSettings()
+            _settings.value = loadedSettings
             memoryMap.clear()
             memoryMap.putAll(store.loadMemory())
             historyList.clear()
@@ -105,7 +109,7 @@ object SmartAiEngine {
             logsList.addAll(store.loadLogs())
             snapshotsList.clear()
             snapshotsList.addAll(store.loadSnapshots())
-            GgufModelManager.refreshState(ctx)
+            GgufModelManager.configureModel(ctx, loadedSettings.customModelUrl, loadedSettings.customModelName)
             publishLocked()
             initialized = true
         }
@@ -121,6 +125,7 @@ object SmartAiEngine {
         _settings.value = next
         store.saveSettings(next)
         if (prev.enabled != next.enabled) {
+            TunnelManager.setSmartAiEnabled(next.enabled)
             appendLog(
                 AiLogCategory.SYSTEM,
                 "",
@@ -163,6 +168,28 @@ object SmartAiEngine {
     fun deleteModel(context: Context) {
         ensureInitialized(context)
         GgufModelManager.deleteModel(context) { cat, msg, det -> appendLog(cat, "", msg, det) }
+    }
+
+    fun setCustomModel(context: Context, rawUrl: String, customName: String = "", startDownloadNow: Boolean = false): String {
+        ensureInitialized(context)
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isNotEmpty() && !cleanUrl.startsWith("https://", ignoreCase = true) && !cleanUrl.startsWith("http://", ignoreCase = true)) {
+            return "Ссылка должна начинаться с https:// или http://"
+        }
+        updateSettings(context) {
+            it.copy(customModelUrl = cleanUrl, customModelName = customName.trim())
+        }
+        GgufModelManager.configureModel(context, cleanUrl, customName.trim())
+        if (cleanUrl.isEmpty()) {
+            appendLog(AiLogCategory.SYSTEM, "", "Выбрана модель по умолчанию: Qwen3-0.6B-Q4_K_M", "")
+            return "Возвращена модель по умолчанию (Qwen3-0.6B-Q4_K_M)"
+        }
+        appendLog(AiLogCategory.SYSTEM, "", "Настроена своя модель GGUF", cleanUrl)
+        if (startDownloadNow) {
+            GgufModelManager.startDownload(context) { cat, msg, det -> appendLog(cat, "", msg, det) }
+            return "Начата загрузка своей модели…"
+        }
+        return "Ссылка на свою модель сохранена"
     }
 
     // ───────────── Живое наблюдение за DNS-запросами (из AdBlockVpnService) ─────────────
@@ -666,6 +693,98 @@ object SmartAiEngine {
         }
         appendLog(AiLogCategory.LEARNING, domain, "Ручное исправление применено и нейросеть дообучена", "loss=${"%.3f".format(loss)}, шаг #${net.trainingSteps}")
         updated
+    }
+
+    // ───────────── Удаление отдельных решений и чат с нейросетью ─────────────
+
+    fun deleteDomainMemory(context: Context, domain: String) {
+        ensureInitialized(context)
+        val key = domain.trim().lowercase()
+        synchronized(stateLock) {
+            if (memoryMap.remove(key) != null) {
+                store.saveMemory(memoryMap)
+                publishLocked()
+            }
+        }
+        appendLog(AiLogCategory.SYSTEM, key, "Домен удалён из памяти AI", "")
+    }
+
+    fun deleteDecisionHistory(context: Context, decisionId: String) {
+        ensureInitialized(context)
+        synchronized(stateLock) {
+            val removed = historyList.removeAll { it.id == decisionId }
+            if (removed) {
+                store.saveHistory(historyList)
+                publishLocked()
+            }
+        }
+    }
+
+    fun clearChat() {
+        _chatMessages.value = emptyList()
+    }
+
+    suspend fun sendChatMessage(context: Context, rawText: String) {
+        ensureInitialized(context)
+        val text = rawText.trim()
+        if (text.isEmpty()) return
+        val userMsg = AiChatMessage(
+            id = UUID.randomUUID().toString().take(8),
+            timestampMs = System.currentTimeMillis(),
+            fromUser = true,
+            text = text,
+        )
+        _chatMessages.value = _chatMessages.value + userMsg
+        _busy.value = true
+        try {
+            val reply = SmartAiChat.respond(context, text)
+            _chatMessages.value = _chatMessages.value + reply
+        } finally {
+            _busy.value = false
+        }
+    }
+
+    suspend fun confirmChatProposal(context: Context, messageId: String, accept: Boolean): String {
+        ensureInitialized(context)
+        val current = _chatMessages.value
+        val msg = current.firstOrNull { it.id == messageId } ?: return "Сообщение не найдено"
+        val proposal = msg.proposal ?: return "Нет предложенного правила"
+        if (msg.proposalState != AiProposalState.PENDING) return "Уже обработано"
+
+        if (!accept) {
+            _chatMessages.value = current.map {
+                if (it.id == messageId) it.copy(proposalState = AiProposalState.DISMISSED) else it
+            }
+            appendLog(AiLogCategory.SYSTEM, proposal.domain, "Предложение AI отклонено в чате", proposal.summary)
+            return "Правило отклонено"
+        }
+
+        val outcome = when (proposal.kind) {
+            AiProposalKind.DOMAIN_RULE -> {
+                applyManualCorrection(
+                    context = context,
+                    rawDomain = proposal.domain,
+                    region = proposal.region,
+                    contentKind = proposal.contentKind,
+                    route = proposal.route,
+                    adAction = proposal.adAction,
+                    dnsPreset = proposal.dnsPreset,
+                    applyToMrttNow = true,
+                )
+                "Правило добавлено и нейросеть дообучена"
+            }
+            AiProposalKind.DNS_PRESET -> {
+                val settingsStore = SettingsStore(context)
+                val ok = safeApplyDnsPreset(context, settingsStore, proposal.dnsPreset, NetworkDns.current(context))
+                if (ok) "DNS переключён на ${SettingsStore.goDnsDisplay(proposal.dnsPreset).title}"
+                else "DNS не прошёл проверку — выполнен откат"
+            }
+            AiProposalKind.ROLLBACK -> rollbackLastChange(context)
+        }
+        _chatMessages.value = _chatMessages.value.map {
+            if (it.id == messageId) it.copy(proposalState = AiProposalState.APPLIED) else it
+        }
+        return outcome
     }
 
     // ───────────── Память и экспорт логов (TXT / JSON / CSV) ─────────────
