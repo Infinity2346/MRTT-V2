@@ -31,9 +31,9 @@ const (
 	pinnedSweepEveryMS = 5_000
 	pinnedBurstBytes         = 32 * 1024
 	pinnedRefillPerMS        = 128
-	orderedRotateTCPBytes    = 4 * 1024 * 1024
-	orderedRotateQUICBytes   = 1024 * 1024
-	orderedCongestQueue      = 192
+	orderedRotateTCPBytes    = 256 * 1024
+	orderedRotateQUICBytes   = 128 * 1024
+	orderedCongestQueue      = 16
 )
 
 type flowKey struct {

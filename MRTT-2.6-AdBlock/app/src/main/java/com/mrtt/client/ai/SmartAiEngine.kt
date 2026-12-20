@@ -330,42 +330,60 @@ object SmartAiEngine {
                 SmartAiTrafficGuardian.recordDnsOutcome(currentGlobalDns, domain, ok = false, latencyMs = 1500)
             }
 
-            // Для российских сайтов быстро проверяем (900 мс), жив ли сайт напрямую;
-            // если не ответил напрямую — отличаем «мёртвый сайт» от «проблема только напрямую»!
+            // Проверяем реальный доступ к сайту: если сайт не пускает (403/451/обрыв/блок),
+            // Smart AI увидит это и автоматически переключит DNS!
             var directOk = true
             var directMs = 0
             var tunnelOk = true
             var nxDomain = false
-            if (isRussianGuess && !isProtectedForeign && !adSig.isAd && allowAutoApply) {
-                val resolvedIp = runCatching { java.net.InetAddress.getByName(domain).hostAddress }.getOrNull()
-                if (resolvedIp == null) {
-                    nxDomain = true
-                    directOk = false
-                    tunnelOk = false
-                } else {
-                    val quickProbe = runCatching {
-                        val t0 = SystemClock.elapsedRealtime()
-                        java.net.Socket().use { s ->
-                            s.connect(java.net.InetSocketAddress(resolvedIp, 443), 900)
-                        }
-                        (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
-                    }.getOrDefault(-1)
-                    directOk = quickProbe > 0
-                    directMs = if (quickProbe > 0) quickProbe else 2600
-                    if (!directOk) {
-                        // Проверяем через туннель (если активен), чтобы не гонять мёртвый сайт через VPN!
-                        val proxy = TunnelProxy.current()
-                        tunnelOk = if (proxy != null) {
-                            runCatching {
-                                val probe = SmartAiChat.probeWebsite(domain)
-                                probe.reachable && probe.statusCode < 500
-                            }.getOrDefault(false)
-                        } else {
-                            false
+            var httpStatus = 200
+            val shouldProbeAccess = !adSig.isAd && !isMediaGuess && allowAutoApply &&
+                (isGeoAi || isRussianGuess || activeDnsFailed)
+            if (shouldProbeAccess) {
+                if (isGeoAi) {
+                    val probe = SmartAiChat.probeWebsite(domain)
+                    httpStatus = if (probe.reachable) probe.statusCode else 0
+                    directOk = probe.reachable && !probe.viaTunnel && probe.statusCode < 400
+                    tunnelOk = probe.reachable && probe.statusCode < 500
+                    directMs = probe.latencyMs
+                    if (!probe.reachable || probe.statusCode == 403 || probe.statusCode == 451) {
+                        SmartAiTrafficGuardian.recordDnsOutcome(currentGlobalDns, domain, ok = false, latencyMs = 1500)
+                    }
+                } else if (isRussianGuess && !isProtectedForeign) {
+                    val resolvedIp = runCatching { java.net.InetAddress.getByName(domain).hostAddress }.getOrNull()
+                    if (resolvedIp == null) {
+                        nxDomain = true
+                        directOk = false
+                        tunnelOk = false
+                    } else {
+                        val quickProbe = runCatching {
+                            val t0 = SystemClock.elapsedRealtime()
+                            java.net.Socket().use { s ->
+                                s.connect(java.net.InetSocketAddress(resolvedIp, 443), 900)
+                            }
+                            (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
+                        }.getOrDefault(-1)
+                        directOk = quickProbe > 0
+                        directMs = if (quickProbe > 0) quickProbe else 2600
+                        if (!directOk) {
+                            val probe = SmartAiChat.probeWebsite(domain)
+                            httpStatus = if (probe.reachable) probe.statusCode else 0
+                            tunnelOk = probe.reachable && probe.statusCode < 500
                         }
                     }
                 }
             }
+
+            // Если сайт отказал в доступе (403/451/блок) — принудительно ищем ДРУГОЙ рабочий DNS!
+            val siteRefusedAccess = httpStatus == 403 || httpStatus == 451 || (isGeoAi && httpStatus == 0)
+            val effectiveRaced = if (siteRefusedAccess && cfg.smartDnsEnabled) {
+                SmartAiDnsRacer.pickFastestDnsForDomain(
+                    domain = domain,
+                    isRussian = isRussianGuess,
+                    preferUnlockDns = true,
+                    forceRefresh = true,
+                ) ?: raced
+            } else raced
 
             val decision = SmartAiTrafficGuardian.evaluateScenario(
                 SmartAiTrafficGuardian.LiveTrafficSignal(
@@ -378,10 +396,11 @@ object SmartAiEngine {
                     directLatencyMs = directMs,
                     tunnelReachable = tunnelOk,
                     dnsNxDomain = nxDomain,
+                    httpStatus = httpStatus,
                     activeDnsId = currentGlobalDns,
-                    activeDnsFailed = activeDnsFailed,
-                    fastestDnsId = raced?.presetId.orEmpty(),
-                    fastestDnsMs = raced?.latencyMs ?: 0,
+                    activeDnsFailed = activeDnsFailed || siteRefusedAccess,
+                    fastestDnsId = effectiveRaced?.presetId.orEmpty(),
+                    fastestDnsMs = effectiveRaced?.latencyMs ?: 0,
                     inAdAllow = inAdAllow,
                     repeatCount = (existing?.hitCount ?: 0) + 1,
                 )
@@ -639,9 +658,11 @@ object SmartAiEngine {
 
         return try {
             settingsStore.saveGoDns(newPreset)
-            // Пост-проверка после применения: если DNS не прошёл проверку — немедленный откат.
+            // Пост-проверка после применения: если туннель выключен и DNS недоступен — откат.
+            // При активном туннеле (под белыми списками прямой UDP к 1.1.1.1/Xbox может резаться оператором)
+            // не делаем ложный откат рабочего туннельного DNS.
             val verify = GoDnsProbe.checkPreset(newPreset, timeoutMs = 2500, networkDns = networkDns)
-            if (!verify.reachable && _settings.value.autoRollbackEnabled) {
+            if (!verify.reachable && !TunnelManager.running.value && _settings.value.autoRollbackEnabled) {
                 settingsStore.saveGoDns(prevPreset)
                 rollbacksCount++
                 appendLog(
@@ -704,8 +725,9 @@ object SmartAiEngine {
         }
         val prev = runCatching { settingsStore.bypassRoutes.first() }.getOrDefault("")
         val lines = prev.lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-        val hasDomain = lines.any { it.equals(domain, ignoreCase = true) }
-        if ((direct && hasDomain) || (!direct && !hasDomain)) return true
+        val alreadyPresent = lines.any { it.equals(domain, ignoreCase = true) }
+        if (direct && alreadyPresent) return true
+        if (!direct && !alreadyPresent) return true
         if (direct && lines.size >= BypassRoutes.MAX_RULES) return false
 
         pushSnapshot(
@@ -714,14 +736,22 @@ object SmartAiEngine {
                 kind = "routing",
                 previousBypassRoutes = prev,
                 targetDomain = domain,
-                reason = if (direct) "Smart Routing: прямой маршрут для $domain" else "Smart Routing: VPN для $domain",
+                reason = if (direct) "Smart Routing: прямой маршрут для $domain" else "Smart Routing: перевод $domain на VPN",
             )
         )
         return try {
-            val updatedLines = if (direct) lines + domain else lines.filterNot { it.equals(domain, ignoreCase = true) }
-            settingsStore.saveBypassRoutes(updatedLines.joinToString("\n"))
-            val message = if (direct) "Добавлен в прямой маршрут (BypassRoutes)" else "Убран из прямого маршрута (BypassRoutes)"
-            appendLog(AiLogCategory.ROUTING, domain, message, "Снимок предыдущих маршрутов сохранён")
+            if (direct) {
+                lines.add(domain)
+            } else {
+                lines.removeAll { it.equals(domain, ignoreCase = true) }
+            }
+            settingsStore.saveBypassRoutes(lines.joinToString("\n"))
+            appendLog(
+                AiLogCategory.ROUTING,
+                domain,
+                if (direct) "Добавлен в прямой маршрут (BypassRoutes)" else "Удалён из BypassRoutes (переведён на VPN)",
+                "Снимок предыдущих маршрутов сохранён",
+            )
             true
         } catch (e: Exception) {
             if (autoRollback) {

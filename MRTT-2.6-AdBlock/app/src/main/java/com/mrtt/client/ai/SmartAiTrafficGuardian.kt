@@ -444,17 +444,22 @@ internal object SmartAiTrafficGuardian {
             )
         }
 
-        // Сценарий 3: Внезапный отказ текущего DNS -> мгновенный failover
-        if (sig.activeDnsFailed || isDnsDegraded(sig.activeDnsId)) {
+        // Сценарий 3: Внезапный отказ текущего DNS ИЛИ сайт не пускает (403/451) -> мгновенное переключение на ДРУГОЙ DNS
+        if (sig.activeDnsFailed || sig.httpStatus == 403 || sig.httpStatus == 451 || isDnsDegraded(sig.activeDnsId)) {
             val backup = sig.fastestDnsId.takeIf { it.isNotBlank() && it != sig.activeDnsId }
-                ?: if (sig.isRussian) "nsdi" else "cloudflare"
+                ?: when {
+                    sig.isRussian -> if (sig.activeDnsId == "yandex") "nsdi" else "yandex"
+                    sig.activeDnsId == "xbox" -> "comss"
+                    sig.activeDnsId == "cloudflare" -> "xbox"
+                    else -> "xbox"
+                }
             return AdaptiveDecision(
                 scenario = TrafficScenario.DNS_SUDDEN_FAILOVER,
                 route = if (sig.isRussian && sig.directReachable && sig.directLatencyMs <= 2500) AiRouteAction.DIRECT else AiRouteAction.VPN,
                 adAction = AiAdAction.IGNORE,
                 contentKind = AiContentKind.CONTENT,
                 dnsPreset = backup,
-                shouldSwitchGlobalDns = true,
+                shouldSwitchGlobalDns = backup != sig.activeDnsId,
                 shouldBoostTunnel = false,
                 shouldAutoBlockAd = false,
                 skipTunnelWaste = false,
@@ -462,7 +467,7 @@ internal object SmartAiTrafficGuardian {
                 trainTargetAd = 0f,
                 trainTargetMedia = 0f,
                 trainTargetDirect = if (sig.isRussian && sig.directReachable && sig.directLatencyMs <= 2500) 1f else 0f,
-                reason = "DNS «${sig.activeDnsId}» перестал отвечать -> мгновенное переключение на «$backup» (${sig.fastestDnsMs} мс)",
+                reason = "Сайт не пускает / DNS «${sig.activeDnsId}» отказал (HTTP ${sig.httpStatus}) -> автопереключение на «$backup»",
             )
         }
 

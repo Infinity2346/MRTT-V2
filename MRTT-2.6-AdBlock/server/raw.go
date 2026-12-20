@@ -41,7 +41,7 @@ const (
 	downlinkMaxDwellMS     = 100
 	downlinkPrioThreshold  = 128
 	downlinkPrioBuf        = 512
-	downlinkWorkerBuf      = 4096
+	downlinkWorkerBuf      = 2048
 	downlinkOrderedBuf     = downlinkWorkerBuf * 2
 	downlinkPinUDPMax      = 600
 	downlinkPinIdleMS      = 30_000
@@ -49,12 +49,12 @@ const (
 	downlinkPinSweepMS     = 5_000
 	downlinkPinBurstBytes  = 32 * 1024
 	downlinkPinRefillPerMS = 128
-	// Macro-chunk rotation thresholds tuned for sustained 20+ MB/s single-flow
-	// Chrome downloads and 4K YouTube QUIC streams without triggering TCP cwnd
-	// collapse from premature relay switching.
-	downlinkOrderedRotateTCPBytes  = 4 * 1024 * 1024
-	downlinkOrderedRotateQUICBytes = 1024 * 1024
-	downlinkOrderedCongestQueue    = 192
+	// Macro-chunk rotation thresholds for sustained single-flow video/downloads
+	// (especially YouTube HTTP/3 QUIC on UDP/443) so traffic aggregates bandwidth
+	// across all live TURN workers instead of capping at one ~500 KB/s relay.
+	downlinkOrderedRotateTCPBytes  = 256 * 1024
+	downlinkOrderedRotateQUICBytes = 64 * 1024
+	downlinkOrderedCongestQueue    = 16
 )
 
 // downlinkChunkSizeFor зеркалит chunkSizeFor из go_client/dispatcher.go —
