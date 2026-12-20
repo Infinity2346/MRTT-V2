@@ -308,20 +308,42 @@ func extractTLSSNI(p []byte) string {
 	return ""
 }
 
+var smartAIPktSample atomic.Uint64
+
 func observeSmartAITLSSNI(pkt []byte) {
 	if !smartAIEnabled.Load() {
 		return
 	}
-	if sni := extractTLSSNI(pkt); sni != "" {
-		observeSmartAIDomain(sni, false)
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
 		return
 	}
-	if host := extractHTTPHost(pkt); host != "" {
-		observeSmartAIDomain(host, false)
-		return
+	// Fast-path: check TLS ClientHello / HTTP Host only on TCP packets with matching first byte.
+	if pkt[9] == 6 && len(pkt) >= 56 {
+		ipLen := int(pkt[0]&0x0f) * 4
+		if ipLen >= 20 && len(pkt) >= ipLen+20 {
+			tcpLen := int(pkt[ipLen+12]>>4) * 4
+			off := ipLen + tcpLen
+			if tcpLen >= 20 && off+6 < len(pkt) {
+				b0 := pkt[off]
+				if b0 == 0x16 {
+					if sni := extractTLSSNI(pkt); sni != "" {
+						observeSmartAIDomain(sni, false)
+						return
+					}
+				} else if b0 == 'G' || b0 == 'P' || b0 == 'H' {
+					if host := extractHTTPHost(pkt); host != "" {
+						observeSmartAIDomain(host, false)
+						return
+					}
+				}
+			}
+		}
 	}
-	if svc := identifyServiceByIP(pkt); svc != "" {
-		observeSmartAIDomain(svc, false)
+	// Sample IP-prefix fallback 1-in-512 packets so video/download hot path has ~0 overhead.
+	if smartAIPktSample.Add(1)&511 == 0 {
+		if svc := identifyServiceByIP(pkt); svc != "" {
+			observeSmartAIDomain(svc, false)
+		}
 	}
 }
 

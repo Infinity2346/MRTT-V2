@@ -313,7 +313,7 @@ object SmartAiEngine {
             val isMediaGuess = !adSig.isAd && pred.pMedia >= 0.55f
 
             val currentGlobalDns = runCatching { settingsStore.goDnsPreset.first() }.getOrDefault("auto")
-            val raced = if (cfg.smartDnsEnabled) {
+            val raced = if (cfg.smartDnsEnabled && !isMediaGuess) {
                 SmartAiDnsRacer.pickFastestDnsForDomain(
                     domain = domain,
                     isRussian = isRussianGuess,

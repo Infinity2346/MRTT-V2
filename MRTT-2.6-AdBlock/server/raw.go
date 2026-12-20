@@ -41,7 +41,7 @@ const (
 	downlinkMaxDwellMS     = 100
 	downlinkPrioThreshold  = 128
 	downlinkPrioBuf        = 512
-	downlinkWorkerBuf      = 2048
+	downlinkWorkerBuf      = 4096
 	downlinkOrderedBuf     = downlinkWorkerBuf * 2
 	downlinkPinUDPMax      = 600
 	downlinkPinIdleMS      = 30_000
@@ -50,10 +50,10 @@ const (
 	downlinkPinBurstBytes  = 32 * 1024
 	downlinkPinRefillPerMS = 128
 	// Macro-chunk rotation thresholds for sustained single-flow video/downloads
-	// (especially YouTube HTTP/3 QUIC on UDP/443) so traffic aggregates bandwidth
-	// across all live TURN workers instead of capping at one ~500 KB/s relay.
-	downlinkOrderedRotateTCPBytes  = 256 * 1024
-	downlinkOrderedRotateQUICBytes = 64 * 1024
+	// (especially YouTube HTTP/3 QUIC on UDP/443 and Chrome TCP downloads) so
+	// traffic aggressively aggregates bandwidth across all live TURN workers.
+	downlinkOrderedRotateTCPBytes  = 128 * 1024
+	downlinkOrderedRotateQUICBytes = 48 * 1024
 	downlinkOrderedCongestQueue    = 16
 )
 
