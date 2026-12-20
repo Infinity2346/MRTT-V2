@@ -48,6 +48,7 @@ internal object SmartAiChat {
 
     /** Словарь популярных сервисов по русским/английским названиям и основам слов. */
     private val SERVICE_ALIASES: List<Pair<List<String>, String>> = listOf(
+        listOf("ai studio", "aistudio", "аи студио", "студио гугл") to "aistudio.google.com",
         listOf("gemini", "гемини", "джемини") to "gemini.google.com",
         listOf("chatgpt", "чатгпт", "openai") to "chatgpt.com",
         listOf("claude", "клод", "anthropic") to "claude.ai",
@@ -321,9 +322,36 @@ internal object SmartAiChat {
             if (probe.contentType.startsWith("video/") || probe.contentType.startsWith("image/")) {
                 contentKind = AiContentKind.MEDIA
             }
-            var route = if (region == AiRegion.RUSSIAN) AiRouteAction.DIRECT else AiRouteAction.VPN
+
+            // Для РФ-сайтов: сначала напрямую, но если напрямую не отвечает или грузит > 2500 мс — переводим на VPN!
+            val ruSlowDirect = region == AiRegion.RUSSIAN && (!probe.reachable || (!probe.viaTunnel && probe.latencyMs > 2500) || probe.viaTunnel)
+            var route = when {
+                region == AiRegion.RUSSIAN && !ruSlowDirect -> AiRouteAction.DIRECT
+                else -> AiRouteAction.VPN
+            }
             var adAction = analyzed?.adAction ?: AiAdAction.IGNORE
-            var dnsPreset = if (region == AiRegion.RUSSIAN) "yandex" else "cloudflare"
+
+            // Для Gemini / AI Studio проверяем реальную доступность; если 403/блок/таймаут — выбираем Xbox DNS / Comss.
+            val isGeoAi = SmartAiDnsRacer.isGeoAiDomain(domain)
+            val geoBlocked = isGeoAi && (!probe.reachable || probe.statusCode == 403 || probe.statusCode == 451)
+            val racedDns = SmartAiDnsRacer.pickFastestDnsForDomain(
+                domain = domain,
+                isRussian = region == AiRegion.RUSSIAN,
+                preferUnlockDns = isGeoAi || geoBlocked,
+            )
+            var dnsPreset = when {
+                geoBlocked -> racedDns?.presetId ?: "xbox"
+                racedDns != null -> racedDns.presetId
+                region == AiRegion.RUSSIAN -> "yandex"
+                else -> "cloudflare"
+            }
+
+            // Если медиа/картинка/файл грузится долго (> 2500 мс) — оптимизируем туннель
+            val slowMediaHint = if ((contentKind == AiContentKind.MEDIA || lower.contains("картинк") || lower.contains("файл") || lower.contains("долго")) &&
+                (!probe.reachable || probe.latencyMs > 2500)
+            ) {
+                SmartAiEngine.boostTunnelForSlowMedia(context, domain)
+            } else ""
 
             // Учитываем явные пожелания пользователя из сообщения
             val wantsDirect = lower.contains("напрям") || lower.contains("мимо vpn") || lower.contains("без vpn") || lower.contains("direct")
@@ -375,7 +403,16 @@ internal object SmartAiChat {
                 } else {
                     appendLine("• Прямой/туннельный ответ не получен (${probe.error.take(90)})")
                 }
-                appendLine("• Определение: ${region.label} ресурс -> маршрут «${route.label}», DNS «$dnsTitle»")
+                appendLine("• Определение: ${region.label} ресурс -> маршрут «${route.label}», DNS «$dnsTitle»${racedDns?.let { " (${it.latencyMs} мс)" }.orEmpty()}")
+                if (ruSlowDirect) {
+                    appendLine("• РФ-сайт напрямую не ответил или грузился слишком долго (>2500 мс) — переведён на VPN")
+                }
+                if (geoBlocked) {
+                    appendLine("• Обнаружено ограничение доступа к AI-сервису — подобран разблокирующий DNS ($dnsTitle)")
+                }
+                if (slowMediaHint.isNotBlank()) {
+                    appendLine("• $slowMediaHint")
+                }
                 if (adsOnPage.isNotEmpty()) {
                     appendLine("• Найдена реклама/трекеры на странице (${adsOnPage.size}): ${adsOnPage.joinToString(", ")}")
                     append("Нажмите «Добавить это правило», чтобы применить маршрут/DNS и заблокировать найденную рекламу в AdBlock.")
@@ -405,7 +442,49 @@ internal object SmartAiChat {
             )
         }
 
-        // 4. Свободное общение на ЛЮБЫЕ темы через живую локальную GGUF-модель (llama.cpp),
+        // 4. Явные быстрые локальные ответы (точное время/дата, простая математика, ускорение туннеля)
+        if (lower.contains("время") || lower.contains("времени") || lower.contains("который час") ||
+            lower.contains("какой час") || lower.contains("какая дата") || lower.contains("какое число") ||
+            lower.contains("какой сегодня день")
+        ) {
+            val nowFull = SimpleDateFormat("HH:mm:ss, EEEE, dd.MM.yyyy", Locale("ru")).format(Date())
+            return AiChatMessage(
+                id = UUID.randomUUID().toString().take(8),
+                timestampMs = System.currentTimeMillis(),
+                fromUser = false,
+                text = "Сейчас на устройстве: $nowFull.",
+            )
+        }
+        trySimpleMath(trimmed)?.let { mathAnswer ->
+            return AiChatMessage(
+                id = UUID.randomUUID().toString().take(8),
+                timestampMs = System.currentTimeMillis(),
+                fromUser = false,
+                text = mathAnswer,
+            )
+        }
+        if (lower.contains("шутк") || lower.contains("пошут") || lower.contains("анекдот") || lower.contains("рассмеш")) {
+            val llmJoke = queryLocalLlmIfLoaded(trimmed)
+            return AiChatMessage(
+                id = UUID.randomUUID().toString().take(8),
+                timestampMs = System.currentTimeMillis(),
+                fromUser = false,
+                text = llmJoke ?: nextBuiltInJoke(),
+            )
+        }
+        if ((lower.contains("долго груз") || lower.contains("ускор") || lower.contains("медлен")) &&
+            (lower.contains("картинк") || lower.contains("файл") || lower.contains("туннел") || lower.contains("загруз"))
+        ) {
+            val boostMsg = SmartAiEngine.boostTunnelForSlowMedia(context)
+            return AiChatMessage(
+                id = UUID.randomUUID().toString().take(8),
+                timestampMs = System.currentTimeMillis(),
+                fromUser = false,
+                text = boostMsg,
+            )
+        }
+
+        // 5. Свободное общение на ЛЮБЫЕ темы через живую локальную GGUF-модель (llama.cpp),
         //    если она загружена в RAM; иначе — встроенный офлайн-ассистент.
         val llmReply = queryLocalLlmIfLoaded(trimmed)
         return AiChatMessage(
@@ -414,6 +493,38 @@ internal object SmartAiChat {
             fromUser = false,
             text = llmReply ?: answerFreeForm(trimmed, lower),
         )
+    }
+
+    private var jokeIdx = 0
+    private val JOKES = listOf(
+        "— Почему сетевой инженер никогда не теряется?\n— Потому что у него всегда есть маршрут по умолчанию (0.0.0.0/0)!",
+        "Системный администратор звонит провайдеру:\n— У меня DNS упал!\n— Попробуйте перезагрузить роутер.\n— Я не могу, я на нём сижу и держу кабель зубами.",
+        "Программист заходит в кафе и заказывает 1 кофе. Потом думает и говорит:\n— Хотя нет, давайте 256, чтобы в байт ровно влезло.",
+        "— Доктор, у меня сайт не открывается!\n— Это точно DNS.\n— Но я даже телефон не включил!\n— Поверьте, всё равно DNS.",
+        "Нейросеть спрашивает у VPN:\n— Куда мы идём?\n— Туда, где пинг меньше 20 мс и рекламы ноль!",
+        "Почему баннерная реклама такая грустная?\n— Потому что её снова вырезал AdSignatureEngine за 0.01 миллисекунды.",
+    )
+
+    private fun nextBuiltInJoke(): String {
+        val j = JOKES[jokeIdx % JOKES.size]
+        jokeIdx++
+        return j
+    }
+
+    private fun trySimpleMath(raw: String): String? {
+        val m = Regex("""(-?\d+(?:[.,]\d+)?)\s*([+\-*/×÷])\s*(-?\d+(?:[.,]\d+)?)""").find(raw) ?: return null
+        val a = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
+        val op = m.groupValues[2]
+        val b = m.groupValues[3].replace(',', '.').toDoubleOrNull() ?: return null
+        val res = when (op) {
+            "+" -> a + b
+            "-" -> a - b
+            "*", "×" -> a * b
+            "/", "÷" -> if (b == 0.0) return "На ноль делить нельзя." else a / b
+            else -> return null
+        }
+        val formatted = if (res == res.toLong().toDouble()) res.toLong().toString() else "%.4f".format(Locale.US, res).trimEnd('0').trimEnd('.')
+        return "${m.groupValues[1]} $op ${m.groupValues[3]} = $formatted"
     }
 
     private suspend fun queryLocalLlmIfLoaded(userText: String): String? {

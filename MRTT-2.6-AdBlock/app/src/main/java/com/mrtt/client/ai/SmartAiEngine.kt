@@ -205,9 +205,16 @@ object SmartAiEngine {
         if (!_settings.value.enabled) return
         val domain = ListParser.domainFromInput(rawDomain) ?: return
         if (shouldThrottleForBattery(context)) return
+        val adHitNow = AdSignatureEngine.match(domain).isAd
+        // Сразу пропускаем мёртвый сайт в circuit-breaker кэше, чтобы не тратить CPU/DNS/туннель!
+        if (!adHitNow && SmartAiTrafficGuardian.isDomainInDeadCache(domain)) return
+        // Во время активной игровой катки пропускаем неигровые фоновые домены (кроме рекламы), чтобы не красть пинг и CPU!
+        val gameHitNow = GameSignatureEngine.match(domain).isGame
+        if (!adHitNow && !gameHitNow && SmartAiTrafficGuardian.isGameModeActive()) return
         val now = SystemClock.elapsedRealtime()
         val prev = recentLiveSeen[domain]
-        if (prev != null && now - prev < 20_000L) return
+        // Если внезапно появилась реклама — не ждём cooldown, вырезаем мгновенно!
+        if (!adHitNow && prev != null && now - prev < 20_000L) return
         recentLiveSeen[domain] = now
         if (recentLiveSeen.size > 4000) recentLiveSeen.clear()
 
@@ -286,7 +293,12 @@ object SmartAiEngine {
         val confidence: Float
         val signals = pred.signals.toMutableList()
 
-        if (existing != null && existing.userCorrected) {
+        val adSig = AdSignatureEngine.match(domain)
+        if (adSig.signature.isNotBlank()) signals.add(0, adSig.signature)
+
+        var adaptiveDecision: SmartAiTrafficGuardian.AdaptiveDecision? = null
+
+        if (existing != null && existing.userCorrected && !adSig.isAd) {
             region = existing.region
             contentKind = existing.contentKind
             route = existing.route
@@ -295,35 +307,116 @@ object SmartAiEngine {
             confidence = 0.99f
             signals.add(0, "Ручное исправление пользователя в памяти AI")
         } else {
+            val isRussianGuess = pred.pRussian >= 0.58f || inRuLists
+            val isGeoAi = SmartAiDnsRacer.isGeoAiDomain(domain)
+            val isProtectedForeign = PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") } || isGeoAi
+            val isMediaGuess = !adSig.isAd && pred.pMedia >= 0.55f
+
+            val currentGlobalDns = runCatching { settingsStore.goDns.first() }.getOrDefault("auto")
+            val raced = if (cfg.smartDnsEnabled) {
+                SmartAiDnsRacer.pickFastestDnsForDomain(
+                    domain = domain,
+                    isRussian = isRussianGuess,
+                    preferUnlockDns = isGeoAi,
+                )
+            } else null
+
+            val activeDnsFailed = raced != null && raced.presetId != currentGlobalDns &&
+                SmartAiTrafficGuardian.isDnsDegraded(currentGlobalDns)
+            if (raced != null) {
+                SmartAiTrafficGuardian.recordDnsOutcome(raced.presetId, domain, ok = true, latencyMs = raced.latencyMs)
+                signals.add("Быстрый DNS для $domain: ${raced.title} (${raced.latencyMs} мс)")
+            } else if (cfg.smartDnsEnabled) {
+                SmartAiTrafficGuardian.recordDnsOutcome(currentGlobalDns, domain, ok = false, latencyMs = 1500)
+            }
+
+            // Для российских сайтов быстро проверяем (900 мс), жив ли сайт напрямую;
+            // если не ответил напрямую — отличаем «мёртвый сайт» от «проблема только напрямую»!
+            var directOk = true
+            var directMs = 0
+            var tunnelOk = true
+            var nxDomain = false
+            if (isRussianGuess && !isProtectedForeign && !adSig.isAd && allowAutoApply) {
+                val resolvedIp = runCatching { java.net.InetAddress.getByName(domain).hostAddress }.getOrNull()
+                if (resolvedIp == null) {
+                    nxDomain = true
+                    directOk = false
+                    tunnelOk = false
+                } else {
+                    val quickProbe = runCatching {
+                        val t0 = SystemClock.elapsedRealtime()
+                        java.net.Socket().use { s ->
+                            s.connect(java.net.InetSocketAddress(resolvedIp, 443), 900)
+                        }
+                        (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
+                    }.getOrDefault(-1)
+                    directOk = quickProbe > 0
+                    directMs = if (quickProbe > 0) quickProbe else 2600
+                    if (!directOk) {
+                        // Проверяем через туннель (если активен), чтобы не гонять мёртвый сайт через VPN!
+                        val proxy = TunnelProxy.current()
+                        tunnelOk = if (proxy != null) {
+                            runCatching {
+                                val probe = SmartAiChat.probeWebsite(domain)
+                                probe.reachable && probe.statusCode < 500
+                            }.getOrDefault(false)
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+
+            val decision = SmartAiTrafficGuardian.evaluateScenario(
+                SmartAiTrafficGuardian.LiveTrafficSignal(
+                    domain = domain,
+                    isRussian = isRussianGuess,
+                    isProtectedForeign = isProtectedForeign,
+                    isGeoAi = isGeoAi,
+                    isMedia = isMediaGuess,
+                    directReachable = directOk,
+                    directLatencyMs = directMs,
+                    tunnelReachable = tunnelOk,
+                    dnsNxDomain = nxDomain,
+                    activeDnsId = currentGlobalDns,
+                    activeDnsFailed = activeDnsFailed,
+                    fastestDnsId = raced?.presetId.orEmpty(),
+                    fastestDnsMs = raced?.latencyMs ?: 0,
+                    inAdAllow = inAdAllow,
+                    repeatCount = (existing?.hitCount ?: 0) + 1,
+                )
+            )
+            adaptiveDecision = decision
+            signals.add(0, "${decision.scenario.label}: ${decision.reason}")
+
             region = when {
-                pred.pRussian >= 0.58f -> AiRegion.RUSSIAN
-                pred.pRussian <= 0.42f -> AiRegion.FOREIGN
+                isRussianGuess -> AiRegion.RUSSIAN
+                pred.pRussian <= 0.42f || isProtectedForeign -> AiRegion.FOREIGN
                 else -> AiRegion.UNKNOWN
             }
-            contentKind = when {
-                pred.pAdTracker >= 0.62f && pred.pMedia < 0.55f && !inAdAllow -> AiContentKind.AD_TRACKER
-                pred.pMedia >= 0.55f -> AiContentKind.MEDIA
-                else -> AiContentKind.CONTENT
-            }
-            val isProtectedForeign = PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") }
-            route = when {
-                isProtectedForeign -> AiRouteAction.VPN
-                region == AiRegion.RUSSIAN && pred.pDirect >= 0.55f -> AiRouteAction.DIRECT
-                else -> AiRouteAction.VPN
-            }
-            adAction = when {
-                inAdAllow -> AiAdAction.ALLOW
-                contentKind == AiContentKind.AD_TRACKER && cfg.adDetectionEnabled -> AiAdAction.BLOCK
-                contentKind == AiContentKind.MEDIA -> AiAdAction.ALLOW
-                else -> AiAdAction.IGNORE
-            }
-            dnsPreset = recommendDnsForRegion(region)
+            contentKind = decision.contentKind
+            route = decision.route
+            adAction = decision.adAction
+            dnsPreset = decision.dnsPreset
+
             val margin = maxOf(
                 kotlin.math.abs(pred.pRussian - 0.5f),
                 kotlin.math.abs(pred.pAdTracker - 0.5f),
                 kotlin.math.abs(pred.pDirect - 0.5f),
             )
-            confidence = (0.52f + margin * 0.92f).coerceIn(0.50f, 0.98f)
+            confidence = if (adSig.isAd) adSig.confidence else (0.55f + margin * 0.88f).coerceIn(0.55f, 0.98f)
+
+            // Непрерывное online-дообучение нейросети прямо на реальном трафике!
+            if (cfg.selfLearningEnabled) {
+                net.trainOnline(
+                    f = features,
+                    targetRussian = decision.trainTargetRussian,
+                    targetAdTracker = decision.trainTargetAd,
+                    targetMedia = decision.trainTargetMedia,
+                    targetDirect = decision.trainTargetDirect,
+                    learningRate = 0.04f,
+                )
+            }
         }
 
         val reason = buildString {
@@ -340,13 +433,45 @@ object SmartAiEngine {
         var rolledBack = false
         var outcome = "Рекомендация сформирована"
 
-        if (allowAutoApply && cfg.enabled && confidence >= cfg.minAutoApplyConfidence) {
-            if (cfg.adDetectionEnabled && cfg.adDetectionAutoApply && adAction == AiAdAction.BLOCK && !inAdBlock && !inAdAllow) {
+        if (allowAutoApply && cfg.enabled && (confidence >= cfg.minAutoApplyConfidence || adaptiveDecision?.shouldAutoBlockAd == true)) {
+            if (cfg.adDetectionEnabled && (cfg.adDetectionAutoApply || adaptiveDecision?.shouldAutoBlockAd == true) && adAction == AiAdAction.BLOCK && !inAdBlock && !inAdAllow) {
                 val ok = safeApplyAdBlock(adBlock, domain, block = true, cfg.autoRollbackEnabled)
                 if (ok) {
                     applied = true
-                    outcome = "Добавлен в AdBlock MRTT"
+                    outcome = "Реклама вырезана в AdBlock MRTT"
                 }
+            }
+            if (cfg.smartDnsEnabled && adaptiveDecision?.shouldSwitchGlobalDns == true && dnsPreset.isNotBlank()) {
+                val ok = safeApplyDnsPreset(context, settingsStore, dnsPreset, NetworkDns.current(context))
+                if (ok) {
+                    applied = true
+                    outcome = "DNS переключён на ${SettingsStore.goDnsDisplay(dnsPreset).title}"
+                }
+            }
+            if (adaptiveDecision?.scenario == SmartAiTrafficGuardian.TrafficScenario.GAME_DIRECT_LOW_PING && !inBypass) {
+                if (safeApplyDirectRoute(settingsStore, domain, cfg.autoRollbackEnabled, direct = true)) {
+                    applied = true
+                    outcome = "Игра: прямой путь к серверу (минимальный пинг)"
+                }
+            }
+            if ((adaptiveDecision?.scenario == SmartAiTrafficGuardian.TrafficScenario.GAME_BROKEN_DOMAIN_VPN_BYPASS ||
+                adaptiveDecision?.scenario == SmartAiTrafficGuardian.TrafficScenario.GAME_PING_SPIKE_STABILIZE) && inBypass
+            ) {
+                if (safeApplyDirectRoute(settingsStore, domain, cfg.autoRollbackEnabled, direct = false)) {
+                    applied = true
+                    outcome = "Игра: обход через VPN для стабильного пинга"
+                }
+            }
+            if (adaptiveDecision?.scenario == SmartAiTrafficGuardian.TrafficScenario.RU_SLOW_FALLBACK_VPN && inBypass) {
+                if (safeApplyDirectRoute(settingsStore, domain, cfg.autoRollbackEnabled, direct = false)) {
+                    applied = true
+                    outcome = "РФ-сайт тормозит напрямую -> переведён на VPN"
+                }
+            }
+            if (adaptiveDecision?.shouldBoostTunnel == true) {
+                boostTunnelForSlowMedia(context, domain)
+                applied = true
+                outcome = "Туннель ускорен для загрузки медиа/файла"
             }
             if (cfg.smartRoutingEnabled && cfg.smartRoutingAutoApply && route == AiRouteAction.DIRECT && !inBypass &&
                 !PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") }
@@ -570,15 +695,17 @@ object SmartAiEngine {
         settingsStore: SettingsStore,
         domain: String,
         autoRollback: Boolean,
+        direct: Boolean = true,
     ): Boolean {
-        if (PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") }) {
+        if (direct && PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") }) {
             appendLog(AiLogCategory.ROLLBACK, domain, "Заблокировано опасное исключение из VPN", "Защищённый зарубежный сервис")
             return false
         }
         val prev = runCatching { settingsStore.bypassRoutes.first() }.getOrDefault("")
         val lines = prev.lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-        if (lines.any { it.equals(domain, ignoreCase = true) }) return true
-        if (lines.size >= BypassRoutes.MAX_RULES) return false
+        val hasDomain = lines.any { it.equals(domain, ignoreCase = true) }
+        if ((direct && hasDomain) || (!direct && !hasDomain)) return true
+        if (direct && lines.size >= BypassRoutes.MAX_RULES) return false
 
         pushSnapshot(
             AiRollbackSnapshot(
@@ -586,13 +713,14 @@ object SmartAiEngine {
                 kind = "routing",
                 previousBypassRoutes = prev,
                 targetDomain = domain,
-                reason = "Smart Routing: прямой маршрут для $domain",
+                reason = if (direct) "Smart Routing: прямой маршрут для $domain" else "Smart Routing: VPN для $domain",
             )
         )
         return try {
-            lines.add(domain)
-            settingsStore.saveBypassRoutes(lines.joinToString("\n"))
-            appendLog(AiLogCategory.ROUTING, domain, "Добавлен в прямой маршрут (BypassRoutes)", "Снимок предыдущих маршрутов сохранён")
+            val updatedLines = if (direct) lines + domain else lines.filterNot { it.equals(domain, ignoreCase = true) }
+            settingsStore.saveBypassRoutes(updatedLines.joinToString("\n"))
+            val message = if (direct) "Добавлен в прямой маршрут (BypassRoutes)" else "Убран из прямого маршрута (BypassRoutes)"
+            appendLog(AiLogCategory.ROUTING, domain, message, "Снимок предыдущих маршрутов сохранён")
             true
         } catch (e: Exception) {
             if (autoRollback) {
@@ -827,6 +955,32 @@ object SmartAiEngine {
     }
 
     // ───────────── Память и экспорт логов (TXT / JSON / CSV) ─────────────
+
+    fun clearLogs(context: Context) {
+        ensureInitialized(context)
+        synchronized(stateLock) {
+            logsList.clear()
+            store.saveLogs(logsList)
+            _logs.value = emptyList()
+        }
+    }
+
+    /** Ускорение туннеля при долгой загрузке картинок/файлов: выбирает самый быстрый DNS и гарантирует проход медиа. */
+    suspend fun boostTunnelForSlowMedia(context: Context, domain: String = ""): String = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        val best = runSmartDnsBenchmarkAndSelect(context, applyBest = true)
+        if (domain.isNotBlank()) {
+            val adBlock = AdBlock(context.filesDir)
+            runCatching { adBlock.addAllow(domain) }
+        }
+        val msg = if (best != null) {
+            "Туннель оптимизирован для быстрой загрузки медиа/файлов: активен ${best.title} (${best.latencyMs} мс)"
+        } else {
+            "Выполнена проверка туннеля для ускорения загрузки медиа/файлов"
+        }
+        appendLog(AiLogCategory.DNS, domain, msg, "Защита медиа от ложной блокировки + подбор быстрого DNS")
+        msg
+    }
 
     fun clearMemory(context: Context, resetNeuralWeights: Boolean = false) {
         ensureInitialized(context)

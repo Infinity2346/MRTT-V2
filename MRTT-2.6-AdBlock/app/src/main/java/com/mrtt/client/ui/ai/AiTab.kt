@@ -1,6 +1,8 @@
 package com.mrtt.client.ui
 
 import android.widget.Toast
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +59,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,9 +77,11 @@ import com.mrtt.client.AiLogCategory
 import com.mrtt.client.AiModelPhase
 import com.mrtt.client.AiProposalState
 import com.mrtt.client.AiRegion
+import com.mrtt.client.AiResourceMonitor
 import com.mrtt.client.AiRouteAction
 import com.mrtt.client.SettingsStore
 import com.mrtt.client.SmartAiEngine
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -111,6 +120,15 @@ fun AiTab() {
     var showCustomModelDialog by remember { mutableStateOf(false) }
 
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    var resSnap by remember {
+        mutableStateOf(AiResourceMonitor.sample(modelStatus.ramUsageMb, settings.maxRamMb, settings.cpuThreads))
+    }
+    LaunchedEffect(modelStatus.ramUsageMb, settings.maxRamMb, settings.cpuThreads) {
+        while (true) {
+            resSnap = AiResourceMonitor.sample(modelStatus.ramUsageMb, settings.maxRamMb, settings.cpuThreads)
+            delay(1500L)
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -265,10 +283,34 @@ fun AiTab() {
                     }
                 }
 
-                // 4. Dashboard со статистикой работы AI
+                // 4. Dashboard со статистикой работы AI + круговые индикаторы RAM / CPU в реальном времени
                 item(key = "dashboard") {
-                    AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Dashboard Smart AI", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    AppSectionCard(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Dashboard Smart AI (Live)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AiCircularGauge(
+                                progress = resSnap.ramRatio,
+                                centerValue = "${resSnap.ramUsedMb} МБ",
+                                label = "RAM / ${resSnap.ramLimitMb}",
+                                accent = MaterialTheme.colorScheme.primary,
+                            )
+                            AiCircularGauge(
+                                progress = (resSnap.cpuPercent / 100f).coerceIn(0f, 1f),
+                                centerValue = "${resSnap.cpuPercent.toInt()}%",
+                                label = "CPU (${resSnap.cpuThreads} пот.)",
+                                accent = MaterialTheme.colorScheme.tertiary,
+                            )
+                            AiCircularGauge(
+                                progress = stats.avgConfidence.coerceIn(0f, 1f),
+                                centerValue = "${(stats.avgConfidence * 100).toInt()}%",
+                                label = "Уверенность",
+                                accent = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             AiStatPill("В памяти", "${stats.memorizedDomains}", Modifier.weight(1f))
                             AiStatPill("Решений", "${stats.totalAnalyzed}", Modifier.weight(1f))
@@ -815,7 +857,23 @@ fun AiTab() {
                 // 9 & 10. Подробные логи с поиском, фильтрами и экспортом в TXT, JSON, CSV
                 item(key = "logs_controls") {
                     AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Подробные логи AI", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Подробные логи AI", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            if (logs.isNotEmpty()) {
+                                TextButton(onClick = {
+                                    SmartAiEngine.clearLogs(context)
+                                    Toast.makeText(context, "Логи AI очищены", Toast.LENGTH_SHORT).show()
+                                }) {
+                                    Icon(Icons.Filled.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Очистить")
+                                }
+                            }
+                        }
                         OutlinedTextField(
                             value = logSearch,
                             onValueChange = { logSearch = it },
@@ -1129,6 +1187,65 @@ fun AiTab() {
                     TextButton(onClick = { showCustomModelDialog = false }) { Text("Отмена") }
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun AiCircularGauge(
+    progress: Float,
+    centerValue: String,
+    label: String,
+    accent: Color,
+) {
+    val animated by animateFloatAsState(targetValue = progress.coerceIn(0f, 1f), label = "ai_gauge")
+    val trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier.size(78.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val strokeWidth = 7.dp.toPx()
+                val pad = strokeWidth / 2f
+                val arcSize = Size(size.width - strokeWidth, size.height - strokeWidth)
+                val topLeft = Offset(pad, pad)
+                drawArc(
+                    color = trackColor,
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = strokeWidth, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = accent,
+                    startAngle = -90f,
+                    sweepAngle = (animated * 360f).coerceAtLeast(if (animated > 0f) 6f else 0f),
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = strokeWidth, cap = StrokeCap.Round),
+                )
+            }
+            Text(
+                centerValue,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

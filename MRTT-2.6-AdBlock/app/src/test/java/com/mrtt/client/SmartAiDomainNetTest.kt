@@ -121,4 +121,16 @@ class SmartAiDomainNetTest {
             bad.delete()
         }
     }
+
+    @Test
+    fun adSignatureEngineDetectsPureAdsAndProtectsMedia() {
+        val yandexAd = AdSignatureEngine.match("an.yandex.ru")
+        assertTrue(yandexAd.isAd && yandexAd.confidence >= 0.95f)
+        val doubleclick = AdSignatureEngine.match("pagead2.doubleclick.net")
+        assertTrue(doubleclick.isAd && doubleclick.confidence >= 0.95f)
+        val ytVideo = AdSignatureEngine.match("rr3---sn.googlevideo.com")
+        assertTrue(!ytVideo.isAd)
+        val yaStatic = AdSignatureEngine.match("yastatic.net")
+        assertTrue(!yaStatic.isAd)
+    }
 }
