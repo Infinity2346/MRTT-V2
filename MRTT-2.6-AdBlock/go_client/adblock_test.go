@@ -206,3 +206,34 @@ func TestAdFilterDisabledSkipsOwnerLookup(t *testing.T) {
 		t.Fatal("expected disabled filter to return false without blocking")
 	}
 }
+
+func TestExtractTLSSNI(t *testing.T) {
+	host := "gemini.google.com"
+	// Build minimal TLS ClientHello with SNI extension
+	sniEntry := append([]byte{0x00, 0x00, byte(len(host))}, []byte(host)...)
+	sniList := append([]byte{0x00, byte(len(sniEntry))}, sniEntry...)
+	sniExt := append([]byte{0x00, 0x00, 0x00, byte(len(sniList))}, sniList...)
+	exts := append([]byte{0x00, byte(len(sniExt))}, sniExt...)
+
+	body := make([]byte, 0, 128)
+	body = append(body, 0x03, 0x03)       // TLS 1.2
+	body = append(body, make([]byte, 32)...) // random
+	body = append(body, 0x00)             // session id len = 0
+	body = append(body, 0x00, 0x02, 0x13, 0x01) // 1 cipher suite
+	body = append(body, 0x01, 0x00)       // compression null
+	body = append(body, exts...)
+
+	hs := append([]byte{0x01, 0x00, byte(len(body) >> 8), byte(len(body))}, body...)
+	rec := append([]byte{0x16, 0x03, 0x01, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+
+	ip := make([]byte, 20)
+	ip[0] = 0x45
+	ip[9] = 6 // TCP
+	tcp := make([]byte, 20)
+	tcp[12] = 0x50 // 20-byte TCP header
+	pkt := append(append(ip, tcp...), rec...)
+
+	if got := extractTLSSNI(pkt); got != host {
+		t.Fatalf("extractTLSSNI() = %q, want %q", got, host)
+	}
+}

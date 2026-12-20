@@ -384,9 +384,10 @@ fun AiTab() {
             }
 
             4 -> {
-                // Чат с нейросетью: команды, реальный заход на сайты и подтверждение правил
+                // Чат с нейросетью: сообщения идут сверху вниз (сначала ваш вопрос, снизу ответ AI),
+                // поле ввода находится внизу чата.
                 item(key = "chat_header") {
-                    AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -395,7 +396,7 @@ fun AiTab() {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Чат с MRTT Smart AI", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    "Пишите команды: AI зайдёт на сайт, проверит его и предложит добавить правило с подтверждением.",
+                                    "Пишите в свободной форме: AI понимает обычные вопросы, названия сайтов (Gemini, Озон, Ютуб…) и ищет рекламу на страницах.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -409,9 +410,9 @@ fun AiTab() {
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             listOf(
-                                "Зайди на gosuslugi.ru и проверь",
-                                "Сделай чтобы youtube.com шёл через VPN",
-                                "Заблокируй рекламу an.yandex.ru",
+                                "Как тебя зовут?",
+                                "Зайди на сайт Gemini",
+                                "Проверь Озон",
                                 "Проверь лучший DNS",
                                 "Статистика",
                             ).forEach { prompt ->
@@ -424,34 +425,6 @@ fun AiTab() {
                                 )
                             }
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = chatInput,
-                                onValueChange = { chatInput = it },
-                                modifier = Modifier.weight(1f),
-                                singleLine = true,
-                                placeholder = { Text("Напишите команду или сайт…") },
-                                shape = RoundedCornerShape(14.dp),
-                            )
-                            Button(
-                                enabled = chatInput.isNotBlank() && !busy,
-                                onClick = {
-                                    val msg = chatInput.trim()
-                                    chatInput = ""
-                                    scope.launch { SmartAiEngine.sendChatMessage(context, msg) }
-                                },
-                            ) {
-                                if (busy) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                } else {
-                                    Icon(Icons.Filled.Send, contentDescription = "Отправить", modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        }
                     }
                 }
 
@@ -459,14 +432,14 @@ fun AiTab() {
                     item(key = "chat_empty") {
                         AppSectionCard {
                             Text(
-                                "Напишите команду выше или нажмите на быструю подсказку. Например: «Зайди на ozon.ru и сделай напрямую» — AI проверит сайт и покажет кнопку «Добавить это правило».",
+                                "Напишите что угодно ниже — например «Как тебя зовут?», «Зайди на сайт Gemini» или «Сделай Озон напрямую». Ваши сообщения будут сверху, а ответы AI — под ними.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
                 } else {
-                    items(chatMessages.asReversed(), key = { "chat_${it.id}" }) { msg ->
+                    items(chatMessages, key = { "chat_${it.id}" }) { msg ->
                         AppSectionCard(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -537,6 +510,43 @@ fun AiTab() {
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Поле ввода внизу чата (чат растёт вниз)
+                item(key = "chat_input_bottom") {
+                    AppSectionCard(
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = chatInput,
+                                onValueChange = { chatInput = it },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                placeholder = { Text("Напишите сообщение или сайт…") },
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            Button(
+                                enabled = chatInput.isNotBlank() && !busy,
+                                onClick = {
+                                    val msg = chatInput.trim()
+                                    chatInput = ""
+                                    scope.launch { SmartAiEngine.sendChatMessage(context, msg) }
+                                },
+                            ) {
+                                if (busy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Filled.Send, contentDescription = "Отправить", modifier = Modifier.size(18.dp))
                                 }
                             }
                         }

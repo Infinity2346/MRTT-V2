@@ -364,6 +364,7 @@ data class AiProposedAction(
     val route: AiRouteAction = AiRouteAction.VPN,
     val adAction: AiAdAction = AiAdAction.IGNORE,
     val dnsPreset: String = "auto",
+    val extraBlockDomains: List<String> = emptyList(),
 )
 
 /** Сообщение во встроенном чате с MRTT Smart AI. */

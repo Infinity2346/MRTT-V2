@@ -771,7 +771,17 @@ object SmartAiEngine {
                     dnsPreset = proposal.dnsPreset,
                     applyToMrttNow = true,
                 )
-                "Правило добавлено и нейросеть дообучена"
+                var blockedAds = 0
+                if (proposal.extraBlockDomains.isNotEmpty()) {
+                    val adBlock = AdBlock(context.filesDir)
+                    for (adDom in proposal.extraBlockDomains) {
+                        if (runCatching { adBlock.addCustom(adDom) }.isSuccess) {
+                            blockedAds++
+                        }
+                    }
+                }
+                if (blockedAds > 0) "Правило добавлено, заблокировано рекламных доменов: $blockedAds"
+                else "Правило добавлено и нейросеть дообучена"
             }
             AiProposalKind.DNS_PRESET -> {
                 val settingsStore = SettingsStore(context)

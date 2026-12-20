@@ -204,6 +204,119 @@ func observeSmartAIDNS(pkt []byte, blocked bool) {
 	fmt.Printf("MRTT_AI_DNS|%s|%s\n", domain, flag)
 }
 
+func observeSmartAIDomain(domain string, blocked bool) {
+	if !smartAIEnabled.Load() || domain == "" {
+		return
+	}
+	now := time.Now()
+	smartAIDedup.mu.Lock()
+	if prev, ok := smartAIDedup.seen[domain]; ok && now.Sub(prev) < 30*time.Second {
+		smartAIDedup.mu.Unlock()
+		return
+	}
+	if len(smartAIDedup.seen) > 2048 {
+		clear(smartAIDedup.seen)
+	}
+	smartAIDedup.seen[domain] = now
+	smartAIDedup.mu.Unlock()
+
+	flag := "0"
+	if blocked {
+		flag = "1"
+	}
+	fmt.Printf("MRTT_AI_DNS|%s|%s\n", domain, flag)
+}
+
+// extractTLSSNI extracts the plaintext SNI hostname from an IPv4/TCP TLS ClientHello packet
+// so Smart AI observes visited HTTPS websites even when apps use DoH, DoT, or cached DNS.
+func extractTLSSNI(p []byte) string {
+	if len(p) < 60 || p[0]>>4 != 4 || p[9] != 6 {
+		return ""
+	}
+	ipLen := int(p[0]&0x0f) * 4
+	if ipLen < 20 || len(p) < ipLen+20 {
+		return ""
+	}
+	tcpLen := int(p[ipLen+12]>>4) * 4
+	if tcpLen < 20 || len(p) < ipLen+tcpLen+43 {
+		return ""
+	}
+	data := p[ipLen+tcpLen:]
+	// TLS record: Handshake (0x16), major version 0x03, Handshake type ClientHello (0x01).
+	if data[0] != 0x16 || data[1] != 0x03 || data[5] != 0x01 {
+		return ""
+	}
+	// Skip record header (5) + handshake header (4) + client version (2) + random (32) = 43.
+	pos := 43
+	if pos >= len(data) {
+		return ""
+	}
+	// Session ID
+	sidLen := int(data[pos])
+	pos += 1 + sidLen
+	if pos+2 > len(data) {
+		return ""
+	}
+	// Cipher Suites
+	csLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+	pos += 2 + csLen
+	if pos+1 > len(data) {
+		return ""
+	}
+	// Compression Methods
+	cmLen := int(data[pos])
+	pos += 1 + cmLen
+	if pos+2 > len(data) {
+		return ""
+	}
+	// Extensions
+	extTotal := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+	pos += 2
+	extEnd := pos + extTotal
+	if extEnd > len(data) {
+		extEnd = len(data)
+	}
+	for pos+4 <= extEnd {
+		extType := binary.BigEndian.Uint16(data[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > extEnd {
+			break
+		}
+		if extType == 0x0000 && extLen >= 5 { // server_name
+			listLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+			sPos := pos + 2
+			sEnd := min(pos+2+listLen, pos+extLen)
+			for sPos+3 <= sEnd {
+				nameType := data[sPos]
+				nameLen := int(binary.BigEndian.Uint16(data[sPos+1 : sPos+3]))
+				sPos += 3
+				if sPos+nameLen > sEnd {
+					break
+				}
+				if nameType == 0x00 && nameLen > 0 && nameLen <= 253 {
+					host := strings.ToLower(string(data[sPos : sPos+nameLen]))
+					if strings.Contains(host, ".") {
+						return host
+					}
+				}
+				sPos += nameLen
+			}
+		}
+		pos += extLen
+	}
+	return ""
+}
+
+func observeSmartAITLSSNI(pkt []byte) {
+	if !smartAIEnabled.Load() {
+		return
+	}
+	if sni := extractTLSSNI(pkt); sni != "" {
+		observeSmartAIDomain(sni, false)
+	}
+}
+
 func (f *AdFilter) refresh() bool {
 	if f.disabled.Load() {
 		return false

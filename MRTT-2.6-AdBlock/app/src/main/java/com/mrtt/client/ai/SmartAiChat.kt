@@ -8,23 +8,81 @@ import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.Proxy
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
  * Локальный диалоговый движок MRTT Smart AI:
- * - понимает команды на русском и английском;
- * - умеет реально заходить на сайты (через активный MRTT VPN или напрямую)
- *   и анализировать HTTP-статус, <title>, редиректы, задержку и тип контента;
- * - формирует структурированные предложения правил ([AiProposedAction]) с
- *   подтверждением пользователя («Добавить это правило» / «Отклонить»).
+ * - понимает свободные формулировки на русском и английском (включая названия
+ *   сервисов без доменной зоны вроде «Gemini», «Ютуб», «Озон», «Госуслуги»);
+ * - реально заходит на сайты (напрямую или через активный MRTT VPN), проверяет
+ *   статус, заголовок, русскоязычность и сканирует HTML на встроенные рекламные
+ *   и трекерные домены (не трогая видео/картинки);
+ * - выбирает российский DNS для РФ-сайтов и глобальный DNS для зарубежных;
+ * - формирует предложение правила с кнопками «Добавить это правило» / «Отклонить».
  */
 internal object SmartAiChat {
     private val URL_OR_DOMAIN_REGEX = Regex(
         """(?:https?://)?([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)(?:/[^\s]*)?"""
     )
+    private val EMBEDDED_URL_REGEX = Regex("""https?://([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?:/|["'\s])""")
     private val TITLE_REGEX = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val CYRILLIC_REGEX = Regex("""[А-Яа-яЁё]{3,}""")
+
+    private val AD_HOST_MARKERS = listOf(
+        "an.yandex", "mc.yandex", "doubleclick", "googlesyndication", "googleadservices",
+        "googletagmanager", "adservice", "adserver", "adsystem", "adnxs", "adriver",
+        "criteo", "taboola", "outbrain", "top-fwz1.mail.ru", "target.my.com",
+        "mytracker", "appmetrica", "appsflyer", "adjust.com", "ads.", "ad.", "banner",
+        "tracker", "pixel.", "counter.", "telemetry", "rtb.", "ssp.", "dsp.",
+    )
+
+    private val MEDIA_PROTECT_MARKERS = listOf(
+        "googlevideo", "ytimg", "ggpht", "yastatic", "avatars", "mds.yandex",
+        "vkuservideo", "vkuseraudio", "vkuserlive", "wbstatic", "ozonusercontent",
+        "twimg", "fbcdn", "cdninstagram", "static.", "cdn.", "img.", "images.", "video.",
+    )
+
+    /** Словарь популярных сервисов по русским/английским названиям и основам слов. */
+    private val SERVICE_ALIASES: List<Pair<List<String>, String>> = listOf(
+        listOf("gemini", "гемини", "джемини") to "gemini.google.com",
+        listOf("chatgpt", "чатгпт", "openai") to "chatgpt.com",
+        listOf("claude", "клод", "anthropic") to "claude.ai",
+        listOf("youtube", "ютуб", "ютюб") to "youtube.com",
+        listOf("telegram", "телеграм", "телега") to "telegram.org",
+        listOf("instagram", "инстаграм", "инста") to "instagram.com",
+        listOf("facebook", "фейсбук") to "facebook.com",
+        listOf("twitter", "твиттер") to "x.com",
+        listOf("discord", "дискорд") to "discord.com",
+        listOf("tiktok", "тикток") to "tiktok.com",
+        listOf("twitch", "твич") to "twitch.tv",
+        listOf("reddit", "реддит") to "reddit.com",
+        listOf("github", "гитхаб") to "github.com",
+        listOf("spotify", "спотифай") to "spotify.com",
+        listOf("netflix", "нетфликс") to "netflix.com",
+        listOf("google", "гугл") to "google.com",
+        listOf("госуслуг", "gosuslugi") to "gosuslugi.ru",
+        listOf("озон", "ozon") to "ozon.ru",
+        listOf("вайлдберриз", "wildberries", "валдберис") to "wildberries.ru",
+        listOf("авито", "avito") to "avito.ru",
+        listOf("вконтакте", "вк ", " vk") to "vk.com",
+        listOf("яндекс", "yandex") to "ya.ru",
+        listOf("сбербанк", "сбер", "sberbank") to "sberbank.ru",
+        listOf("тинькофф", "т-банк", "тбанк", "tbank") to "tbank.ru",
+        listOf("альфабанк", "альфа-банк", "alfabank") to "alfabank.ru",
+        listOf("втб", "vtb") to "vtb.ru",
+        listOf("кинопоиск", "kinopoisk") to "kinopoisk.ru",
+        listOf("рутуб", "rutube") to "rutube.ru",
+        listOf("дзен", "dzen") to "dzen.ru",
+        listOf("мейл", "mail.ru") to "mail.ru",
+        listOf("мтс", "mts") to "mts.ru",
+        listOf("мегафон", "megafon") to "megafon.ru",
+        listOf("билайн", "beeline") to "beeline.ru",
+        listOf("4pda", "4пда") to "4pda.to",
+    )
 
     data class SiteProbe(
         val reachable: Boolean,
@@ -35,13 +93,15 @@ internal object SmartAiChat {
         val title: String = "",
         val contentType: String = "",
         val hasRussianText: Boolean = false,
+        val foundAdDomains: List<String> = emptyList(),
         val error: String = "",
     ) {
         fun shortSummary(): String = if (reachable) {
             buildString {
                 append("HTTP $statusCode · ${latencyMs} мс")
                 append(if (viaTunnel) " (через MRTT)" else " (напрямую)")
-                if (title.isNotBlank()) append(" · «${title.take(60)}»")
+                if (title.isNotBlank()) append(" · «${title.take(50)}»")
+                if (foundAdDomains.isNotEmpty()) append(" · реклама: ${foundAdDomains.size}")
             }
         } else {
             "Недоступен: ${error.take(90)}"
@@ -70,7 +130,6 @@ internal object SmartAiChat {
 
     suspend fun probeWebsite(domain: String): SiteProbe = withContext(Dispatchers.IO) {
         val proxy = TunnelProxy.current()
-        // Сначала пробуем напрямую, если не вышло и есть активный туннель — через MRTT.
         val direct = runSingleProbe(domain, null)
         if (direct.reachable || proxy == null) return@withContext direct
         val tunneled = runSingleProbe(domain, proxy)
@@ -93,13 +152,14 @@ internal object SmartAiChat {
                     val elapsed = (SystemClock.elapsedRealtime() - started).toInt().coerceAtLeast(1)
                     val contentType = resp.header("Content-Type").orEmpty()
                     val snippet = resp.body?.source()?.let { src ->
-                        src.request(24_576L)
-                        src.buffer.clone().readUtf8(minOf(src.buffer.size, 24_576L))
+                        src.request(49_152L)
+                        src.buffer.clone().readUtf8(minOf(src.buffer.size, 49_152L))
                     }.orEmpty()
                     val rawTitle = TITLE_REGEX.find(snippet)?.groupValues?.getOrNull(1).orEmpty()
                         .replace(Regex("\\s+"), " ")
                         .trim()
-                    val hasRu = CYRILLIC_REGEX.containsMatchIn(rawTitle) || CYRILLIC_REGEX.containsMatchIn(snippet.take(4000))
+                    val hasRu = CYRILLIC_REGEX.containsMatchIn(rawTitle) || CYRILLIC_REGEX.containsMatchIn(snippet.take(6000))
+                    val adDomains = scanHtmlForAdDomains(snippet, domain)
                     return SiteProbe(
                         reachable = true,
                         statusCode = resp.code,
@@ -109,6 +169,7 @@ internal object SmartAiChat {
                         title = rawTitle,
                         contentType = contentType.substringBefore(';'),
                         hasRussianText = hasRu,
+                        foundAdDomains = adDomains,
                     )
                 }
             } catch (e: Exception) {
@@ -118,10 +179,28 @@ internal object SmartAiChat {
         return SiteProbe(reachable = false, viaTunnel = proxy != null, error = lastError)
     }
 
-    private fun extractDomain(text: String): String? {
+    private fun scanHtmlForAdDomains(html: String, mainDomain: String): List<String> {
+        val found = LinkedHashSet<String>()
+        for (m in EMBEDDED_URL_REGEX.findAll(html)) {
+            val host = m.groupValues[1].trim().lowercase().trimEnd('.')
+            if (host == mainDomain || host.length < 4) continue
+            if (MEDIA_PROTECT_MARKERS.any { host.contains(it) }) continue
+            if (AD_HOST_MARKERS.any { host.contains(it) }) {
+                ListParser.domainFromInput(host)?.let { found.add(it) }
+                if (found.size >= 8) break
+            }
+        }
+        return found.toList()
+    }
+
+    private fun extractDomainOrService(text: String): String? {
         for (match in URL_OR_DOMAIN_REGEX.findAll(text)) {
             val candidate = ListParser.domainFromInput(match.groupValues[1])
             if (candidate != null) return candidate
+        }
+        val padded = " ${text.lowercase()} "
+        for ((aliases, domain) in SERVICE_ALIASES) {
+            if (aliases.any { padded.contains(it) }) return domain
         }
         return null
     }
@@ -133,7 +212,7 @@ internal object SmartAiChat {
             "doh-google" to listOf("doh google", "doh-google"),
             "doh-adguard" to listOf("doh adguard", "doh-adguard"),
             "cloudflare" to listOf("cloudflare", "1.1.1.1", "клаудфлер"),
-            "yandex" to listOf("yandex", "яндекс", "77.88.8.8"),
+            "yandex" to listOf("yandex", "яндекс", "77.88.8.8", "российский dns", "российский днс"),
             "google" to listOf("google", "8.8.8.8", "гугл"),
             "adguard" to listOf("adguard", "адгард"),
             "nsdi" to listOf("nsdi", "нсди"),
@@ -150,43 +229,23 @@ internal object SmartAiChat {
     suspend fun respond(context: Context, userText: String): AiChatMessage {
         val trimmed = userText.trim()
         val lower = trimmed.lowercase()
-        val domain = extractDomain(trimmed)
+        val domain = extractDomainOrService(trimmed)
 
-        // 1. Запрос отката
+        // 1. Откат настроек
         if (lower.contains("откат") || lower.contains("верни настройк") || lower.contains("rollback")) {
-            val proposal = AiProposedAction(
-                kind = AiProposalKind.ROLLBACK,
-                summary = "Восстановить предыдущие настройки MRTT из последнего снимка отката",
-            )
             return AiChatMessage(
                 id = UUID.randomUUID().toString().take(8),
                 timestampMs = System.currentTimeMillis(),
                 fromUser = false,
-                text = "Могу откатить последнее применённое изменение AI и вернуть предыдущие настройки MRTT. Подтвердите действие ниже.",
-                proposal = proposal,
+                text = "Готов откатить последнее изменение AI и вернуть предыдущие настройки MRTT. Подтвердите ниже.",
+                proposal = AiProposedAction(
+                    kind = AiProposalKind.ROLLBACK,
+                    summary = "Восстановить предыдущие настройки MRTT из последнего снимка",
+                ),
             )
         }
 
-        // 2. Статистика / помощь
-        if (domain == null && (lower.contains("статист") || lower.contains("статус") || lower.contains("помощ") || lower.contains("help") || lower.contains("что умеешь"))) {
-            val st = SmartAiEngine.stats.value
-            val reply = buildString {
-                appendLine("Текущая статистика MRTT Smart AI:")
-                appendLine("• В памяти: ${st.memorizedDomains} сайтов (РФ: ${st.russianCount}, Заруб.: ${st.foreignCount})")
-                appendLine("• Маршруты: Напрямую ${st.directRoutesCount} / VPN ${st.vpnRoutesCount}")
-                appendLine("• Реклама: ${st.adsDetectedCount}, Медиа защищено: ${st.mediaProtectedCount}, Шагов обучения: ${st.trainingStepsCount}")
-                appendLine()
-                append("Напишите, например:\n• «Зайди на gosuslugi.ru и проверь»\n• «Сделай чтобы ozon.ru шёл напрямую»\n• «Пусти youtube.com через VPN»\n• «Заблокируй рекламу an.yandex.ru»\n• «Проверь лучший DNS»")
-            }
-            return AiChatMessage(
-                id = UUID.randomUUID().toString().take(8),
-                timestampMs = System.currentTimeMillis(),
-                fromUser = false,
-                text = reply,
-            )
-        }
-
-        // 3. Проверка / смена DNS (без конкретного домена)
+        // 2. Проверка / переключение DNS (без конкретного сайта)
         if (domain == null && (lower.contains("dns") || lower.contains("днс"))) {
             val requestedPreset = detectDnsPresetInText(lower)
             if (requestedPreset != null && (lower.contains("постав") || lower.contains("выбер") || lower.contains("сделай") || lower.contains("переключ") || lower.contains("исправ"))) {
@@ -195,7 +254,7 @@ internal object SmartAiChat {
                     id = UUID.randomUUID().toString().take(8),
                     timestampMs = System.currentTimeMillis(),
                     fromUser = false,
-                    text = "Подготовил переключение DNS MRTT на «$title» (перед применением выполню проверку доступности через GoDnsProbe и сохраню снимок для автоотката).",
+                    text = "Могу переключить DNS MRTT на «$title» с обязательной проверкой через GoDnsProbe и автооткатом при ошибке.",
                     proposal = AiProposedAction(
                         kind = AiProposalKind.DNS_PRESET,
                         summary = "Переключить DNS MRTT на $title",
@@ -209,14 +268,14 @@ internal object SmartAiChat {
                     id = UUID.randomUUID().toString().take(8),
                     timestampMs = System.currentTimeMillis(),
                     fromUser = false,
-                    text = "Проверил DNS-пресеты MRTT, но ни один сейчас не ответил. Текущий DNS оставлен без изменений.",
+                    text = "Проверил DNS-пресеты MRTT, но сейчас ни один не ответил. Текущие настройки DNS сохранены.",
                 )
             }
             return AiChatMessage(
                 id = UUID.randomUUID().toString().take(8),
                 timestampMs = System.currentTimeMillis(),
                 fromUser = false,
-                text = "Проверил доступные DNS MRTT. Лучший результат показал «${best.title}» (${best.latencyMs} мс, рейтинг ${best.score.toInt()}). Хотите применить его?",
+                text = "Протестировал DNS MRTT — быстрее и стабильнее всех ответил «${best.title}» (${best.latencyMs} мс, рейтинг ${best.score.toInt()}). Применить его?",
                 proposal = AiProposedAction(
                     kind = AiProposalKind.DNS_PRESET,
                     summary = "Применить лучший DNS: ${best.title} (${best.latencyMs} мс)",
@@ -225,36 +284,47 @@ internal object SmartAiChat {
             )
         }
 
-        // 4. Работа с конкретным сайтом / доменом: реальный заход на сайт + анализ + предложение правила
+        // 3. Любое упоминание сайта/сервиса (даже просто «зайди на сайт Gemini» или «озон»):
+        //    заходим на сайт, определяем РФ/зарубежный, выбираем РФ/глобальный DNS и ищем рекламу на странице!
         if (domain != null) {
-            val shouldVisit = lower.contains("зайд") || lower.contains("открой") || lower.contains("посмотр") ||
-                lower.contains("провер") || lower.contains("анализ") || lower.contains("что за") ||
-                (!lower.contains("заблок") && !lower.contains("разреш"))
-            val probe = if (shouldVisit) probeWebsite(domain) else null
+            val probe = probeWebsite(domain)
             val analyzed = SmartAiEngine.analyzeDomain(context, domain, allowAutoApply = false)
 
             var region = analyzed?.region ?: AiRegion.UNKNOWN
-            if (probe != null && probe.hasRussianText && region == AiRegion.UNKNOWN) {
-                region = AiRegion.RUSSIAN
+            if (region == AiRegion.UNKNOWN) {
+                region = if (RuDomainLists.isStrictlyRussianDomain(domain) || probe.hasRussianText && domain.endsWith(".ru")) {
+                    AiRegion.RUSSIAN
+                } else {
+                    AiRegion.FOREIGN
+                }
             }
             var contentKind = analyzed?.contentKind ?: AiContentKind.CONTENT
-            if (probe != null && (probe.contentType.startsWith("video/") || probe.contentType.startsWith("image/"))) {
+            if (probe.contentType.startsWith("video/") || probe.contentType.startsWith("image/")) {
                 contentKind = AiContentKind.MEDIA
             }
-            var route = analyzed?.route ?: AiRouteAction.VPN
+            var route = if (region == AiRegion.RUSSIAN) AiRouteAction.DIRECT else AiRouteAction.VPN
             var adAction = analyzed?.adAction ?: AiAdAction.IGNORE
-            var dnsPreset = analyzed?.dnsPreset ?: "auto"
+            var dnsPreset = if (region == AiRegion.RUSSIAN) "yandex" else "cloudflare"
 
-            // Применяем явные пожелания пользователя из команды:
+            // Учитываем явные пожелания пользователя из сообщения
             val wantsDirect = lower.contains("напрям") || lower.contains("мимо vpn") || lower.contains("без vpn") || lower.contains("direct")
-            val wantsVpn = lower.contains("через vpn") || lower.contains("в vpn") || lower.contains("через впн") || lower.contains("vpn") && !wantsDirect
-            val wantsBlock = lower.contains("заблок") || lower.contains("блокир") || lower.contains("убери реклам") || lower.contains("в adblock")
-            val wantsAllow = lower.contains("разреш") || lower.contains("не блок") || lower.contains("исключен") || lower.contains("белый список")
-            val wantsRu = lower.contains("российск") || lower.contains("рф")
+            val wantsVpn = lower.contains("через vpn") || lower.contains("в vpn") || lower.contains("через впн")
+            val wantsBlock = lower.contains("заблок") || lower.contains("блокир") || lower.contains("убери реклам")
+            val wantsAllow = lower.contains("разреш") || lower.contains("не блок") || lower.contains("исключен")
+            val wantsRu = lower.contains("российск") || lower.contains(" рф")
             val wantsForeign = lower.contains("зарубеж") || lower.contains("иностран")
-            val wantsMedia = lower.contains("видео") || lower.contains("картин") || lower.contains("медиа")
             val requestedDns = detectDnsPresetInText(lower)
 
+            if (wantsRu) {
+                region = AiRegion.RUSSIAN
+                route = AiRouteAction.DIRECT
+                dnsPreset = "yandex"
+            }
+            if (wantsForeign) {
+                region = AiRegion.FOREIGN
+                route = AiRouteAction.VPN
+                dnsPreset = "cloudflare"
+            }
             if (wantsDirect) route = AiRouteAction.DIRECT
             if (wantsVpn) route = AiRouteAction.VPN
             if (wantsBlock) {
@@ -265,34 +335,35 @@ internal object SmartAiChat {
                 adAction = AiAdAction.ALLOW
                 if (contentKind == AiContentKind.AD_TRACKER) contentKind = AiContentKind.CONTENT
             }
-            if (wantsRu) region = AiRegion.RUSSIAN
-            if (wantsForeign) region = AiRegion.FOREIGN
-            if (wantsMedia) {
-                contentKind = AiContentKind.MEDIA
-                if (!wantsBlock) adAction = AiAdAction.ALLOW
-            }
             if (requestedDns != null) dnsPreset = requestedDns
 
             val dnsTitle = SettingsStore.goDnsDisplay(dnsPreset).title
-            val summary = "$domain -> ${route.label}, ${region.label}, AdBlock: ${adAction.label}, DNS: $dnsTitle"
+            val adsOnPage = probe.foundAdDomains
+            val summary = buildString {
+                append("$domain -> ${route.label}, ${region.label}, DNS: $dnsTitle")
+                if (adAction != AiAdAction.IGNORE) append(", AdBlock: ${adAction.label}")
+                if (adsOnPage.isNotEmpty()) append(" + блок ${adsOnPage.size} рекл. доменов")
+            }
+
             val reply = buildString {
-                if (probe != null) {
-                    appendLine("Проверил сайт $domain:")
-                    if (probe.reachable) {
-                        appendLine("• Ответ: HTTP ${probe.statusCode} за ${probe.latencyMs} мс (${if (probe.viaTunnel) "через MRTT VPN" else "напрямую"})")
-                        if (probe.title.isNotBlank()) appendLine("• Заголовок: «${probe.title.take(80)}»")
-                        if (probe.finalHost.isNotBlank() && !probe.finalHost.equals(domain, ignoreCase = true)) {
-                            appendLine("• Редирект на: ${probe.finalHost}")
-                        }
-                        if (probe.hasRussianText) appendLine("• Обнаружен русскоязычный контент")
-                    } else {
-                        appendLine("• Сайт не ответил (${probe.error.take(100)})")
+                appendLine("Зашёл на $domain и проверил его:")
+                if (probe.reachable) {
+                    appendLine("• Доступность: HTTP ${probe.statusCode} за ${probe.latencyMs} мс (${if (probe.viaTunnel) "через MRTT VPN" else "напрямую"})")
+                    if (probe.title.isNotBlank()) appendLine("• Заголовок: «${probe.title.take(80)}»")
+                    if (probe.finalHost.isNotBlank() && !probe.finalHost.equals(domain, ignoreCase = true)) {
+                        appendLine("• Редирект: ${probe.finalHost}")
                     }
+                } else {
+                    appendLine("• Прямой/туннельный ответ не получен (${probe.error.take(90)})")
                 }
-                appendLine("Подготовлено правило для $domain:")
-                appendLine("• Регион: ${region.label} · Контент: ${contentKind.label}")
-                appendLine("• Маршрут: ${route.label} · AdBlock: ${adAction.label}")
-                append("• DNS: $dnsTitle. Нажмите «Добавить это правило», чтобы применить и дообучить нейросеть.")
+                appendLine("• Определение: ${region.label} ресурс -> маршрут «${route.label}», DNS «$dnsTitle»")
+                if (adsOnPage.isNotEmpty()) {
+                    appendLine("• Найдена реклама/трекеры на странице (${adsOnPage.size}): ${adsOnPage.joinToString(", ")}")
+                    append("Нажмите «Добавить это правило», чтобы применить маршрут/DNS и заблокировать найденную рекламу в AdBlock.")
+                } else {
+                    appendLine("• Встроенных рекламных доменов на главной странице не обнаружено (видео и медиа защищены).")
+                    append("Нажмите «Добавить это правило», чтобы закрепить настройки для $domain и дообучить нейросеть.")
+                }
             }
 
             return AiChatMessage(
@@ -300,7 +371,7 @@ internal object SmartAiChat {
                 timestampMs = System.currentTimeMillis(),
                 fromUser = false,
                 text = reply,
-                siteSummary = probe?.shortSummary().orEmpty(),
+                siteSummary = probe.shortSummary(),
                 proposal = AiProposedAction(
                     kind = AiProposalKind.DOMAIN_RULE,
                     summary = summary,
@@ -310,79 +381,67 @@ internal object SmartAiChat {
                     route = route,
                     adAction = adAction,
                     dnsPreset = dnsPreset,
+                    extraBlockDomains = adsOnPage,
                 ),
             )
         }
 
-        // 5. Свободное общение и ответы на вопросы пользователя с учётом живого состояния MRTT
-        val freeReply = answerConversationalQuestion(trimmed, lower)
+        // 4. Свободное общение на любые темы и вопросы
         return AiChatMessage(
             id = UUID.randomUUID().toString().take(8),
             timestampMs = System.currentTimeMillis(),
             fromUser = false,
-            text = freeReply,
+            text = answerFreeForm(trimmed, lower),
         )
     }
 
-    private fun answerConversationalQuestion(original: String, lower: String): String {
+    private fun answerFreeForm(original: String, lower: String): String {
         val st = SmartAiEngine.stats.value
         val model = SmartAiEngine.modelStatus.value
         val vpnOn = TunnelManager.running.value
         val cfg = SmartAiEngine.settings.value
+        val nowTime = SimpleDateFormat("HH:mm, dd.MM.yyyy", Locale.getDefault()).format(Date())
 
         return when {
-            lower.matches(Regex("^(привет|здравствуй|хай|ку|hello|hi|добрый день|доброе утро|добрый вечер)[!.,?\\s]*$")) ||
-                lower.startsWith("привет ") -> {
-                "Привет! Я MRTT Smart AI (${model.modelId}, статус: ${model.phase.label}). " +
-                    "VPN сейчас ${if (vpnOn) "подключён" else "выключен"}, в моей памяти ${st.memorizedDomains} сайтов. " +
-                    "Спрашивай что угодно или напиши сайт/команду — могу зайти на сайт, проверить DNS или настроить маршрут."
-            }
-            lower.contains("как дела") || lower.contains("как ты") -> {
-                "Всё отлично, работаю локально прямо на телефоне! Проанализировано ${st.totalAnalyzed} решений, " +
-                    "шагов дообучения: ${st.trainingStepsCount}. Чем помочь?"
-            }
-            lower.contains("кто ты") || lower.contains("что ты") -> {
-                "Я встроенный локальный AI-помощник MRTT. Работаю без облака прямо на устройстве: " +
-                    "анализирую домены и сайты, отличаю российские ресурсы от зарубежных и рекламу от видео/картинок, " +
-                    "выбираю лучший DNS из списка MRTT, настраиваю обход VPN и учусь на твоих исправлениях."
-            }
-            lower.contains("бел") && lower.contains("спис") -> {
-                "При белых списках провайдер режет прямые подключения к зарубежным IP, но пропускает звонки VK/MAX и Яндекс Диск. " +
-                    "В MRTT для этого работают VK Teams / MAX TURN, Яндекс Маяк и автоматический переход панели сервера и SSH через активный туннель MRTT. " +
-                    "Для DNS при белых списках лучше всего использовать «Авто DNS (умный)», «Яндекс» или «НСДИ (РФ)» — напиши «проверь лучший DNS», чтобы протестировать прямо сейчас."
-            }
-            lower.contains("маяк") || lower.contains("яндекс диск") -> {
-                "Яндекс Маяк хранит зашифрованный AES-256-GCM пул стартовых TURN-кредов на Яндекс Диске, который открыт при белых списках. " +
-                    "Сервер обновляет файл каждые 2 минуты параллельно, а клиент кэширует и повторяет скачивание при сбоях, чтобы подключение срабатывало быстро."
-            }
-            lower.contains("модел") || lower.contains("qwen") || lower.contains("gguf") -> {
-                "Сейчас выбрана модель ${model.modelId} (${model.phase.label}, RAM: ${model.ramUsageMb} МБ / лимит ${cfg.maxRamMb} МБ). " +
-                    "По умолчанию используется компактная Qwen3-0.6B-Q4_K_M (~378 МБ), но во вкладке «Обзор» можно нажать «Своя модель (ссылка)» и указать прямую ссылку на любой другой GGUF-файл."
-            }
-            lower.contains("реклам") || lower.contains("adblock") || lower.contains("видео") -> {
-                "Ad Detection в Smart AI использует списки AdBlock MRTT как дополнительный сигнал, но дополнительно проверяет структуру домена: " +
-                    "рекламные/трекерные домены (an.yandex.ru, doubleclick и т.п.) предлагает блокировать, а видео- и медиа-CDN (googlevideo, ytimg, vkuservideo) защищает от ложной блокировки. " +
-                    "Если нужно настроить конкретный сайт — просто напиши, например: «заблокируй рекламу ads.example.com» или «разреши media.example.com»."
-            }
-            lower.contains("маршрут") || lower.contains("напрям") || lower.contains("обход") || lower.contains("bypass") -> {
-                "Smart Routing направляет российские сайты напрямую (через BypassRoutes MRTT), а зарубежные и заблокированные ресурсы (YouTube, Telegram, Discord, OpenAI и др.) — строго через VPN. " +
-                    "Критичные зарубежные домены защищены от случайного исключения из VPN. Напиши «сделай чтобы <сайт> шёл напрямую» или «через VPN», и я предложу правило с подтверждением."
-            }
-            lower.contains("батар") || lower.contains("ram") || lower.contains("памят") || lower.contains("cpu") -> {
-                "Сейчас заданы лимиты: RAM ${cfg.maxRamMb} МБ, потоков CPU: ${cfg.cpuThreads}, экономия батареи: ${if (cfg.batterySaverMode) "вкл" else "выкл"}. " +
-                    "При режиме энергосбережения или заряде <= 15% фоновый анализ автоматически ставится на паузу. Все параметры можно изменить во вкладке «Настройки»."
-            }
-            lower.contains("спасиб") || lower.contains("круто") || lower.contains("супер") -> {
-                "Всегда рад помочь! Если понадобится проверить сайт, подобрать DNS или настроить правило — просто напиши сюда."
-            }
-            else -> {
-                "Понял тебя («${original.take(80)}»). Сейчас VPN ${if (vpnOn) "активен" else "выключен"}, " +
-                    "модель ${model.modelId} (${model.phase.label}), в памяти ${st.memorizedDomains} доменов.\n\n" +
-                    "Ты можешь:\n" +
-                    "• спросить про DNS, маршрутизацию, белые списки, рекламу, Яндекс Маяк или модели;\n" +
-                    "• написать «Зайди на <сайт> и проверь» — я открою его и разберу;\n" +
-                    "• написать «Сделай чтобы <сайт> шёл напрямую / через VPN / заблокируй рекламу» — я предложу правило с кнопкой подтверждения."
-            }
+            lower.contains("как тебя зовут") || lower.contains("твоё имя") || lower.contains("твое имя") ->
+                "Меня зовут MRTT Smart AI! Я твой локальный нейросетевой помощник внутри MRTT (активная модель: ${model.modelId})."
+            lower.contains("кто ты") || lower.contains("что ты такое") || lower.contains("расскажи о себе") ->
+                "Я локальный AI-помощник прямо на твоём телефоне (без облака). Умею заходить на сайты, определять российские и зарубежные ресурсы, " +
+                    "искать и блокировать рекламу без поломки видео, подбирать лучший DNS и настраивать маршруты MRTT."
+            lower.matches(Regex("^(привет|здравствуй|хай|ку|hello|hi|салют|йоу|добрый день|доброе утро|добрый вечер)[!.,?\\s]*$")) ||
+                lower.startsWith("привет ") ->
+                "Привет! Рад пообщаться. Сейчас VPN ${if (vpnOn) "включён" else "выключен"}, в памяти ${st.memorizedDomains} сайтов. О чём поговорим или какой сайт проверить?"
+            lower.contains("как дела") || lower.contains("как ты") || lower.contains("как настроение") ->
+                "Отлично! Работаю локально на устройстве, всё под контролем (в памяти ${st.memorizedDomains} сайтов, шагов обучения: ${st.trainingStepsCount}). Как у тебя?"
+            lower.contains("сколько времени") || lower.contains("который час") || lower.contains("какая дата") || lower.contains("какой день") ->
+                "Сейчас на устройстве $nowTime."
+            lower.contains("статист") || lower.contains("статус") || lower.contains("сколько сайтов") ->
+                "Статистика MRTT Smart AI:\n" +
+                    "• В памяти: ${st.memorizedDomains} сайтов (РФ: ${st.russianCount}, Зарубеж.: ${st.foreignCount})\n" +
+                    "• Маршруты: Напрямую ${st.directRoutesCount} / VPN ${st.vpnRoutesCount}\n" +
+                    "• Реклама: ${st.adsDetectedCount}, Медиа защищено: ${st.mediaProtectedCount}, Обучение: шаг #${st.trainingStepsCount}"
+            lower.contains("бел") && lower.contains("спис") ->
+                "При белых списках оператор режет прямые соединения до зарубежных IP. В MRTT для обхода работают VK Teams / MAX TURN, Яндекс Маяк и автоматический проброс панели/SSH через туннель. Для DNS в этом режиме лучше «Авто DNS (умный)» или «Яндекс»."
+            lower.contains("маяк") ->
+                "Яндекс Маяк хранит зашифрованный AES-256-GCM пул стартовых TURN-кредов на Яндекс Диске, который доступен при белых списках."
+            lower.contains("модел") || lower.contains("qwen") || lower.contains("gguf") ->
+                "Сейчас настроена модель ${model.modelId} (${model.phase.label}, RAM: ${model.ramUsageMb} / ${cfg.maxRamMb} МБ). Во вкладке «Обзор» можно добавить любую свою GGUF-модель по ссылке."
+            lower.contains("реклам") || lower.contains("adblock") ->
+                "Я отличаю рекламные/трекерные домены от видео и картинок, а если написать мне название любого сайта (например, «Озон» или «Яндекс»), я зайду на него, найду встроенные рекламные домены и предложу заблокировать их в один тап."
+            lower.contains("маршрут") || lower.contains("напрям") || lower.contains("vpn") || lower.contains("впн") ->
+                "Российские сайты я направляю напрямую с российским DNS (Яндекс), а зарубежные (Gemini, YouTube, Telegram и т.п.) — через VPN с Cloudflare DNS. Просто напиши название сайта, и я всё настрою."
+            lower.contains("батар") || lower.contains("ram") || lower.contains("cpu") ->
+                "Лимиты сейчас: RAM ${cfg.maxRamMb} МБ, CPU ${cfg.cpuThreads} пот., экономия батареи: ${if (cfg.batterySaverMode) "вкл" else "выкл"}."
+            lower.contains("спасиб") || lower.contains("круто") || lower.contains("супер") || lower.contains("молодец") ->
+                "Пожалуйста! Всегда на связи — пиши, если нужно что-то проверить или настроить."
+            lower.contains("помощ") || lower.contains("help") || lower.contains("что умеешь") || lower.contains("команд") ->
+                "Пиши в абсолютно любой форме! Например:\n" +
+                    "• «Зайди на сайт Gemini» или просто «озон»\n" +
+                    "• «Сделай чтобы ютуб шёл через VPN»\n" +
+                    "• «Проверь лучший DNS»\n" +
+                    "• «Как тебя зовут?» / «Статистика» / «Откати последнее изменение»"
+            else ->
+                "Я тебя понял («${original.take(90)}»). Если хочешь, чтобы я проверил конкретный сайт или настроил для него маршрут, DNS и блокировку рекламы — просто упомяни его название (например, «Gemini», «Озон», «YouTube» или любой домен), и я сразу зайду туда, всё проверю и предложу правило!"
         }
     }
 }

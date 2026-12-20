@@ -372,6 +372,8 @@ func (d *Dispatcher) readLoop() {
 			if (adBlocked || appDNSEnabled.Load()) && d.handlePerAppDNS(buf[:n], filter, adBlocked, adEnd) {
 				continue
 			}
+		} else if d.tunFile != nil && n > 60 {
+			observeSmartAITLSSNI(buf[:n])
 		}
 
 		// Прямой выход для приложений «Только AdBlock» (см. direct_exit.go):
