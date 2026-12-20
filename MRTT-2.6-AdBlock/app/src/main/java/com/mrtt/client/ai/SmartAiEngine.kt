@@ -1,0 +1,795 @@
+package com.mrtt.client
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.PowerManager
+import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Координатор MRTT Smart AI.
+ *
+ * Интегрируется с уже существующими компонентами MRTT без дублирования:
+ * - DNS: [SettingsStore.DNS_PRESETS], [SettingsStore.saveGoDns], [GoDnsProbe], [NetworkDns]
+ * - Маршрутизация: [RuDomainLists], [BypassRoutes], [SettingsStore.bypassRoutes]
+ * - Блокировка рекламы: [AdBlock], [DnsRules], живые DNS-запросы из [AdBlockVpnService]
+ *
+ * Гарантии безопасности:
+ * - При `settings.enabled == false` ничего не делает и не влияет на MRTT.
+ * - Перед любым изменением DNS / маршрутов / AdBlock сохраняется снимок отката.
+ * - Перед переключением DNS новый пресет обязательно проверяется через [GoDnsProbe];
+ *   при ошибке или потере доступности выполняется автоматический откат.
+ */
+object SmartAiEngine {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val liveAnalysisSemaphore = Semaphore(2)
+    private val recentLiveSeen = ConcurrentHashMap<String, Long>()
+    private val stateLock = Any()
+
+    @Volatile private var initialized = false
+    @Volatile private var appContext: Context? = null
+    private lateinit var store: SmartAiStore
+    private lateinit var net: OnDeviceDomainNet
+
+    private val memoryMap = LinkedHashMap<String, AiDomainMemory>()
+    private val historyList = mutableListOf<AiDecisionRecord>()
+    private val logsList = mutableListOf<AiLogEntry>()
+    private val snapshotsList = mutableListOf<AiRollbackSnapshot>()
+
+    private val _settings = MutableStateFlow(SmartAiSettings())
+    val settings: StateFlow<SmartAiSettings> = _settings.asStateFlow()
+
+    private val _memory = MutableStateFlow<List<AiDomainMemory>>(emptyList())
+    val memory: StateFlow<List<AiDomainMemory>> = _memory.asStateFlow()
+
+    private val _history = MutableStateFlow<List<AiDecisionRecord>>(emptyList())
+    val history: StateFlow<List<AiDecisionRecord>> = _history.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<AiLogEntry>>(emptyList())
+    val logs: StateFlow<List<AiLogEntry>> = _logs.asStateFlow()
+
+    private val _dnsBenchmark = MutableStateFlow<List<AiDnsProbeScore>>(emptyList())
+    val dnsBenchmark: StateFlow<List<AiDnsProbeScore>> = _dnsBenchmark.asStateFlow()
+
+    private val _stats = MutableStateFlow(SmartAiStats())
+    val stats: StateFlow<SmartAiStats> = _stats.asStateFlow()
+
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    val modelStatus: StateFlow<AiModelStatus> = GgufModelManager.status
+
+    @Volatile private var dnsSwitchesCount = 0
+    @Volatile private var rollbacksCount = 0
+    @Volatile private var lastSelectedDns = ""
+    @Volatile private var lastDnsReason = ""
+
+    private val PROTECTED_NEVER_BYPASS = setOf(
+        "telegram.org", "t.me", "youtube.com", "youtu.be", "googlevideo.com",
+        "ytimg.com", "instagram.com", "facebook.com", "x.com", "twitter.com",
+        "discord.com", "openai.com", "chatgpt.com", "cloudflare.com", "google.com",
+    )
+
+    fun ensureInitialized(context: Context) {
+        if (initialized) return
+        synchronized(stateLock) {
+            if (initialized) return
+            val ctx = context.applicationContext
+            appContext = ctx
+            store = SmartAiStore(ctx)
+            net = OnDeviceDomainNet(store.weightsFile)
+            _settings.value = store.loadSettings()
+            memoryMap.clear()
+            memoryMap.putAll(store.loadMemory())
+            historyList.clear()
+            historyList.addAll(store.loadHistory())
+            logsList.clear()
+            logsList.addAll(store.loadLogs())
+            snapshotsList.clear()
+            snapshotsList.addAll(store.loadSnapshots())
+            GgufModelManager.refreshState(ctx)
+            publishLocked()
+            initialized = true
+        }
+    }
+
+    fun isEnabled(): Boolean = _settings.value.enabled
+
+    fun updateSettings(context: Context, transform: (SmartAiSettings) -> SmartAiSettings) {
+        ensureInitialized(context)
+        val prev = _settings.value
+        val next = transform(prev)
+        if (next == prev) return
+        _settings.value = next
+        store.saveSettings(next)
+        if (prev.enabled != next.enabled) {
+            appendLog(
+                AiLogCategory.SYSTEM,
+                "",
+                if (next.enabled) "MRTT Smart AI включён" else "MRTT Smart AI выключен (обычный режим MRTT)",
+                "Smart DNS=${next.smartDnsEnabled}, Smart Routing=${next.smartRoutingEnabled}, Ad Detection=${next.adDetectionEnabled}",
+            )
+            if (!next.enabled) {
+                GgufModelManager.unload()
+            }
+        }
+        recomputeStats()
+    }
+
+    // ───────────── Управление моделью Qwen3 0.6B GGUF ─────────────
+
+    fun downloadModel(context: Context) {
+        ensureInitialized(context)
+        GgufModelManager.startDownload(context) { cat, msg, det -> appendLog(cat, "", msg, det) }
+    }
+
+    fun stopModelDownload(context: Context) {
+        ensureInitialized(context)
+        GgufModelManager.stopOrCancel()
+        appendLog(AiLogCategory.SYSTEM, "", "Загрузка/работа модели остановлена", "")
+    }
+
+    fun loadModel(context: Context) {
+        ensureInitialized(context)
+        val cfg = _settings.value
+        scope.launch {
+            GgufModelManager.loadModel(context, cfg.maxRamMb) { cat, msg, det -> appendLog(cat, "", msg, det) }
+        }
+    }
+
+    fun unloadModel(context: Context) {
+        ensureInitialized(context)
+        GgufModelManager.unload { cat, msg, det -> appendLog(cat, "", msg, det) }
+    }
+
+    fun deleteModel(context: Context) {
+        ensureInitialized(context)
+        GgufModelManager.deleteModel(context) { cat, msg, det -> appendLog(cat, "", msg, det) }
+    }
+
+    // ───────────── Живое наблюдение за DNS-запросами (из AdBlockVpnService) ─────────────
+
+    fun observeLiveDomain(context: Context, rawDomain: String, blockedByExistingFilter: Boolean) {
+        if (!_settings.value.enabled) return
+        val domain = ListParser.domainFromInput(rawDomain) ?: return
+        if (shouldThrottleForBattery(context)) return
+        val now = SystemClock.elapsedRealtime()
+        val prev = recentLiveSeen[domain]
+        if (prev != null && now - prev < 60_000L) return
+        recentLiveSeen[domain] = now
+        if (recentLiveSeen.size > 4000) recentLiveSeen.clear()
+
+        scope.launch {
+            if (!liveAnalysisSemaphore.tryAcquire()) return@launch
+            try {
+                analyzeDomain(
+                    context = context,
+                    rawInput = domain,
+                    allowAutoApply = true,
+                    observedBlocked = blockedByExistingFilter,
+                )
+            } finally {
+                liveAnalysisSemaphore.release()
+            }
+        }
+    }
+
+    // ───────────── Анализ домена / сайта и принятие решения ─────────────
+
+    suspend fun analyzeDomain(
+        context: Context,
+        rawInput: String,
+        allowAutoApply: Boolean = false,
+        observedBlocked: Boolean? = null,
+    ): AiDecisionRecord? = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        val cfg = _settings.value
+        val domain = ListParser.domainFromInput(rawInput) ?: return@withContext null
+
+        val adBlock = AdBlock(context.filesDir)
+        val settingsStore = SettingsStore(context)
+        val currentBypass = runCatching { settingsStore.bypassRoutes.first() }.getOrDefault("")
+        val bypassSet = currentBypass.lines().map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+
+        val inRuLists = RuDomainLists.isStrictlyRussianDomain(domain)
+        val adVerdict = runCatching { adBlock.verdict(domain) }.getOrNull()
+        val inAdBlock = observedBlocked ?: (adVerdict?.blocked == true)
+        val inAdAllow = adVerdict?.allowed == true
+        val inBypass = domain in bypassSet
+
+        val features = OnDeviceDomainNet.Features(
+            domain = domain,
+            inRuLists = inRuLists,
+            inAdBlockLists = inAdBlock,
+            inAdBlockAllow = inAdAllow,
+            inBypassRoutes = inBypass,
+        )
+        val pred = net.predict(features)
+        val existing = synchronized(stateLock) { memoryMap[domain] }
+
+        // Если пользователь ранее вручную исправил этот домен — уважаем его выбор и подкрепляем память.
+        val region: AiRegion
+        val contentKind: AiContentKind
+        val route: AiRouteAction
+        val adAction: AiAdAction
+        val dnsPreset: String
+        val confidence: Float
+        val signals = pred.signals.toMutableList()
+
+        if (existing != null && existing.userCorrected) {
+            region = existing.region
+            contentKind = existing.contentKind
+            route = existing.route
+            adAction = existing.adAction
+            dnsPreset = existing.preferredDnsPreset
+            confidence = 0.99f
+            signals.add(0, "Ручное исправление пользователя в памяти AI")
+        } else {
+            region = when {
+                pred.pRussian >= 0.58f -> AiRegion.RUSSIAN
+                pred.pRussian <= 0.42f -> AiRegion.FOREIGN
+                else -> AiRegion.UNKNOWN
+            }
+            contentKind = when {
+                pred.pAdTracker >= 0.62f && pred.pMedia < 0.55f && !inAdAllow -> AiContentKind.AD_TRACKER
+                pred.pMedia >= 0.55f -> AiContentKind.MEDIA
+                else -> AiContentKind.CONTENT
+            }
+            val isProtectedForeign = PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") }
+            route = when {
+                isProtectedForeign -> AiRouteAction.VPN
+                region == AiRegion.RUSSIAN && pred.pDirect >= 0.55f -> AiRouteAction.DIRECT
+                else -> AiRouteAction.VPN
+            }
+            adAction = when {
+                inAdAllow -> AiAdAction.ALLOW
+                contentKind == AiContentKind.AD_TRACKER && cfg.adDetectionEnabled -> AiAdAction.BLOCK
+                contentKind == AiContentKind.MEDIA -> AiAdAction.ALLOW
+                else -> AiAdAction.IGNORE
+            }
+            dnsPreset = recommendDnsForRegion(region)
+            val margin = maxOf(
+                kotlin.math.abs(pred.pRussian - 0.5f),
+                kotlin.math.abs(pred.pAdTracker - 0.5f),
+                kotlin.math.abs(pred.pDirect - 0.5f),
+            )
+            confidence = (0.52f + margin * 0.92f).coerceIn(0.50f, 0.98f)
+        }
+
+        val reason = buildString {
+            append("${region.label}, ${contentKind.label} -> ${route.label}")
+            if (adAction == AiAdAction.BLOCK) append(", AdBlock: Блокировать")
+            else if (contentKind == AiContentKind.MEDIA) append(", медиа защищено от ложной блокировки")
+            append("; DNS: ${SettingsStore.goDnsDisplay(dnsPreset).title}")
+            if (signals.isNotEmpty()) {
+                append(" (${signals.take(3).joinToString("; ")})")
+            }
+        }
+
+        var applied = false
+        var rolledBack = false
+        var outcome = "Рекомендация сформирована"
+
+        if (allowAutoApply && cfg.enabled && confidence >= cfg.minAutoApplyConfidence) {
+            if (cfg.adDetectionEnabled && cfg.adDetectionAutoApply && adAction == AiAdAction.BLOCK && !inAdBlock && !inAdAllow) {
+                val ok = safeApplyAdBlock(adBlock, domain, block = true, cfg.autoRollbackEnabled)
+                if (ok) {
+                    applied = true
+                    outcome = "Добавлен в AdBlock MRTT"
+                }
+            }
+            if (cfg.smartRoutingEnabled && cfg.smartRoutingAutoApply && route == AiRouteAction.DIRECT && !inBypass &&
+                !PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") }
+            ) {
+                val ok = safeApplyDirectRoute(settingsStore, domain, cfg.autoRollbackEnabled)
+                if (ok) {
+                    applied = true
+                    outcome = "Добавлен в прямой маршрут (BypassRoutes)"
+                } else if (cfg.autoRollbackEnabled) {
+                    rolledBack = true
+                    outcome = "Откат небезопасного маршрута"
+                }
+            }
+        }
+
+        // Самостоятельное обучение: подкрепляем веса нейросети по уверенному/подтверждённому результату.
+        if (cfg.selfLearningEnabled && !rolledBack && (existing?.userCorrected != true) && confidence >= 0.78f) {
+            net.trainOnline(
+                f = features,
+                targetRussian = if (region == AiRegion.RUSSIAN) 1f else 0f,
+                targetAdTracker = if (contentKind == AiContentKind.AD_TRACKER) 1f else 0f,
+                targetMedia = if (contentKind == AiContentKind.MEDIA) 1f else 0f,
+                targetDirect = if (route == AiRouteAction.DIRECT) 1f else 0f,
+                learningRate = cfg.learningRate * 0.35f,
+                epochs = 1,
+            )
+        }
+
+        val updatedMemory = AiDomainMemory(
+            domain = domain,
+            region = region,
+            contentKind = contentKind,
+            route = route,
+            adAction = adAction,
+            preferredDnsPreset = dnsPreset,
+            confidence = confidence,
+            reason = reason,
+            signals = signals,
+            hitCount = (existing?.hitCount ?: 0) + 1,
+            successCount = (existing?.successCount ?: 0) + if (!rolledBack) 1 else 0,
+            failureCount = (existing?.failureCount ?: 0) + if (rolledBack) 1 else 0,
+            avgLatencyMs = existing?.avgLatencyMs ?: 0,
+            userCorrected = existing?.userCorrected == true,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        val record = AiDecisionRecord(
+            id = UUID.randomUUID().toString().take(8),
+            timestampMs = System.currentTimeMillis(),
+            domain = domain,
+            region = region,
+            contentKind = contentKind,
+            route = route,
+            adAction = adAction,
+            dnsPreset = dnsPreset,
+            confidence = confidence,
+            applied = applied,
+            rolledBack = rolledBack,
+            userCorrected = existing?.userCorrected == true,
+            reason = reason,
+            signals = signals,
+            outcome = outcome,
+        )
+
+        synchronized(stateLock) {
+            memoryMap[domain] = updatedMemory
+            historyList.add(0, record)
+            if (historyList.size > 500) historyList.subList(500, historyList.size).clear()
+            store.saveMemory(memoryMap)
+            store.saveHistory(historyList)
+            publishLocked()
+        }
+
+        val cat = when {
+            rolledBack -> AiLogCategory.ROLLBACK
+            adAction == AiAdAction.BLOCK -> AiLogCategory.ADBLOCK
+            else -> AiLogCategory.ROUTING
+        }
+        appendLog(cat, domain, "${route.label} · ${region.label} · ${contentKind.label} (${(confidence * 100).toInt()}%)", reason)
+        record
+    }
+
+    // ───────────── Smart DNS: бенчмарк существующих DNS-пресетов MRTT + безопасный выбор + откат ─────────────
+
+    suspend fun runSmartDnsBenchmarkAndSelect(
+        context: Context,
+        applyBest: Boolean = _settings.value.smartDnsAutoApply,
+    ): AiDnsProbeScore? = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        if (_busy.value) return@withContext null
+        _busy.value = true
+        try {
+            val settingsStore = SettingsStore(context)
+            val networkDns = NetworkDns.current(context)
+            val candidateIds = listOf(
+                "auto", "operator", "yandex", "nsdi", "cloudflare", "google",
+                "adguard", "doh-yandex", "doh-cloudflare", "doh-google",
+            )
+            val scores = coroutineScope {
+                candidateIds.map { id ->
+                    async {
+                        val started = SystemClock.elapsedRealtime()
+                        val res = GoDnsProbe.checkPreset(id, timeoutMs = 2000, networkDns = networkDns)
+                        val elapsed = (SystemClock.elapsedRealtime() - started).toInt().coerceAtLeast(1)
+                        val latencyPenalty = (elapsed / 25f).coerceAtMost(60f)
+                        val bonus = when {
+                            id == "auto" -> 12f
+                            id.startsWith("doh-") -> 8f
+                            id == "yandex" || id == "nsdi" -> 6f
+                            else -> 0f
+                        }
+                        val score = if (res.reachable) (100f - latencyPenalty + bonus).coerceIn(1f, 120f) else 0f
+                        AiDnsProbeScore(
+                            presetId = id,
+                            title = SettingsStore.goDnsDisplay(id).title,
+                            reachable = res.reachable,
+                            latencyMs = elapsed,
+                            score = score,
+                            detail = res.statusText,
+                        )
+                    }
+                }.awaitAll()
+            }.sortedByDescending { it.score }
+
+            _dnsBenchmark.value = scores
+            val best = scores.firstOrNull { it.reachable }
+            if (best == null) {
+                appendLog(AiLogCategory.DNS, "", "Ни один из проверенных DNS-пресетов не ответил", "Текущий DNS оставлен без изменений")
+                return@withContext null
+            }
+            lastSelectedDns = best.presetId
+            lastDnsReason = "Выбран ${best.title}: доступен (${best.latencyMs} мс, рейтинг ${best.score.toInt()})"
+            appendLog(AiLogCategory.DNS, "", lastDnsReason, best.detail)
+
+            if (applyBest && _settings.value.smartDnsEnabled) {
+                safeApplyDnsPreset(context, settingsStore, best.presetId, networkDns)
+            }
+            recomputeStats()
+            best
+        } finally {
+            _busy.value = false
+        }
+    }
+
+    private suspend fun safeApplyDnsPreset(
+        context: Context,
+        settingsStore: SettingsStore,
+        newPreset: String,
+        networkDns: List<String>,
+    ): Boolean {
+        val prevPreset = runCatching { settingsStore.goDnsPreset.first() }.getOrDefault("operator")
+        if (prevPreset == newPreset) return true
+
+        val snapshot = AiRollbackSnapshot(
+            timestampMs = System.currentTimeMillis(),
+            kind = "dns",
+            previousGoDnsPreset = prevPreset,
+            reason = "Smart DNS: $prevPreset -> $newPreset",
+        )
+        pushSnapshot(snapshot)
+
+        return try {
+            settingsStore.saveGoDns(newPreset)
+            // Пост-проверка после применения: если DNS не прошёл проверку — немедленный откат.
+            val verify = GoDnsProbe.checkPreset(newPreset, timeoutMs = 2500, networkDns = networkDns)
+            if (!verify.reachable && _settings.value.autoRollbackEnabled) {
+                settingsStore.saveGoDns(prevPreset)
+                rollbacksCount++
+                appendLog(
+                    AiLogCategory.ROLLBACK,
+                    "",
+                    "Автооткат DNS: $newPreset -> $prevPreset",
+                    "Проверка после применения не прошла (${verify.statusText})",
+                )
+                recomputeStats()
+                false
+            } else {
+                dnsSwitchesCount++
+                appendLog(
+                    AiLogCategory.DNS,
+                    "",
+                    "Применён DNS-пресет: ${SettingsStore.goDnsDisplay(newPreset).title}",
+                    "Предыдущий ($prevPreset) сохранён в снимке отката",
+                )
+                recomputeStats()
+                true
+            }
+        } catch (e: Exception) {
+            if (_settings.value.autoRollbackEnabled) {
+                runCatching { settingsStore.saveGoDns(prevPreset) }
+                rollbacksCount++
+                appendLog(AiLogCategory.ROLLBACK, "", "Автооткат DNS после ошибки", e.message.orEmpty())
+                recomputeStats()
+            }
+            false
+        }
+    }
+
+    private fun safeApplyAdBlock(adBlock: AdBlock, domain: String, block: Boolean, autoRollback: Boolean): Boolean {
+        return try {
+            if (block) {
+                adBlock.addCustom(domain)
+                appendLog(AiLogCategory.ADBLOCK, domain, "Добавлен в AdBlock MRTT", "Автоматическое применение AI")
+            } else {
+                adBlock.addAllow(domain)
+                appendLog(AiLogCategory.ADBLOCK, domain, "Добавлен в исключения AdBlock MRTT", "Защита от ложного срабатывания")
+            }
+            true
+        } catch (e: Exception) {
+            if (autoRollback) {
+                runCatching { if (block) adBlock.removeCustom(domain) else adBlock.removeAllow(domain) }
+            }
+            false
+        }
+    }
+
+    private suspend fun safeApplyDirectRoute(
+        settingsStore: SettingsStore,
+        domain: String,
+        autoRollback: Boolean,
+    ): Boolean {
+        if (PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") }) {
+            appendLog(AiLogCategory.ROLLBACK, domain, "Заблокировано опасное исключение из VPN", "Защищённый зарубежный сервис")
+            return false
+        }
+        val prev = runCatching { settingsStore.bypassRoutes.first() }.getOrDefault("")
+        val lines = prev.lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        if (lines.any { it.equals(domain, ignoreCase = true) }) return true
+        if (lines.size >= BypassRoutes.MAX_RULES) return false
+
+        pushSnapshot(
+            AiRollbackSnapshot(
+                timestampMs = System.currentTimeMillis(),
+                kind = "routing",
+                previousBypassRoutes = prev,
+                targetDomain = domain,
+                reason = "Smart Routing: прямой маршрут для $domain",
+            )
+        )
+        return try {
+            lines.add(domain)
+            settingsStore.saveBypassRoutes(lines.joinToString("\n"))
+            appendLog(AiLogCategory.ROUTING, domain, "Добавлен в прямой маршрут (BypassRoutes)", "Снимок предыдущих маршрутов сохранён")
+            true
+        } catch (e: Exception) {
+            if (autoRollback) {
+                runCatching { settingsStore.saveBypassRoutes(prev) }
+                rollbacksCount++
+                appendLog(AiLogCategory.ROLLBACK, domain, "Автооткат BypassRoutes после ошибки", e.message.orEmpty())
+                recomputeStats()
+            }
+            false
+        }
+    }
+
+    /** Ручной откат последнего сохранённого изменения AI. */
+    suspend fun rollbackLastChange(context: Context): String = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        val snap = synchronized(stateLock) {
+            if (snapshotsList.isEmpty()) return@withContext "Нет сохранённых снимков для отката"
+            snapshotsList.removeAt(0).also { store.saveSnapshots(snapshotsList) }
+        }
+        val settingsStore = SettingsStore(context)
+        when (snap.kind) {
+            "dns" -> if (snap.previousGoDnsPreset.isNotBlank()) {
+                settingsStore.saveGoDns(snap.previousGoDnsPreset)
+            }
+            "routing" -> settingsStore.saveBypassRoutes(snap.previousBypassRoutes)
+        }
+        rollbacksCount++
+        appendLog(AiLogCategory.ROLLBACK, snap.targetDomain, "Восстановлены предыдущие настройки (${snap.kind})", snap.reason)
+        recomputeStats()
+        "Откат выполнен: ${snap.reason}"
+    }
+
+    // ───────────── Ручное исправление решения пользователем + немедленное дообучение нейросети ─────────────
+
+    suspend fun applyManualCorrection(
+        context: Context,
+        rawDomain: String,
+        region: AiRegion,
+        contentKind: AiContentKind,
+        route: AiRouteAction,
+        adAction: AiAdAction,
+        dnsPreset: String,
+        applyToMrttNow: Boolean = true,
+    ): AiDomainMemory? = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        val domain = ListParser.domainFromInput(rawDomain) ?: return@withContext null
+        val settingsStore = SettingsStore(context)
+        val adBlock = AdBlock(context.filesDir)
+
+        val currentBypass = runCatching { settingsStore.bypassRoutes.first() }.getOrDefault("")
+        val features = OnDeviceDomainNet.Features(
+            domain = domain,
+            inRuLists = RuDomainLists.isStrictlyRussianDomain(domain),
+            inAdBlockLists = runCatching { adBlock.verdict(domain).blocked }.getOrDefault(false),
+            inAdBlockAllow = runCatching { adBlock.verdict(domain).allowed }.getOrDefault(false),
+            inBypassRoutes = currentBypass.lines().any { it.trim().equals(domain, ignoreCase = true) },
+        )
+
+        val loss = net.trainOnline(
+            f = features,
+            targetRussian = if (region == AiRegion.RUSSIAN) 1f else 0f,
+            targetAdTracker = if (contentKind == AiContentKind.AD_TRACKER || adAction == AiAdAction.BLOCK) 1f else 0f,
+            targetMedia = if (contentKind == AiContentKind.MEDIA) 1f else 0f,
+            targetDirect = if (route == AiRouteAction.DIRECT) 1f else 0f,
+            learningRate = _settings.value.learningRate,
+            epochs = 5,
+        )
+
+        if (applyToMrttNow) {
+            when (adAction) {
+                AiAdAction.BLOCK -> runCatching { adBlock.addCustom(domain) }
+                AiAdAction.ALLOW -> runCatching { adBlock.addAllow(domain) }
+                AiAdAction.IGNORE -> Unit
+            }
+            if (route == AiRouteAction.DIRECT) {
+                safeApplyDirectRoute(settingsStore, domain, _settings.value.autoRollbackEnabled)
+            } else {
+                // Убираем домен из BypassRoutes, если пользователь перевёл его на VPN.
+                val filtered = currentBypass.lines().map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.equals(domain, ignoreCase = true) }
+                if (filtered.size != currentBypass.lines().count { it.isNotBlank() }) {
+                    settingsStore.saveBypassRoutes(filtered.joinToString("\n"))
+                }
+            }
+        }
+
+        val reason = "Исправлено вручную: ${region.label}, ${contentKind.label}, ${route.label}, AdBlock=${adAction.label}, DNS=${SettingsStore.goDnsDisplay(dnsPreset).title}"
+        val existing = synchronized(stateLock) { memoryMap[domain] }
+        val updated = AiDomainMemory(
+            domain = domain,
+            region = region,
+            contentKind = contentKind,
+            route = route,
+            adAction = adAction,
+            preferredDnsPreset = dnsPreset,
+            confidence = 1.0f,
+            reason = reason,
+            signals = listOf("Подтверждено пользователем", "Веса нейросети дообучены (loss=${"%.3f".format(loss)})"),
+            hitCount = (existing?.hitCount ?: 0) + 1,
+            successCount = (existing?.successCount ?: 0) + 1,
+            failureCount = existing?.failureCount ?: 0,
+            userCorrected = true,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        val record = AiDecisionRecord(
+            id = UUID.randomUUID().toString().take(8),
+            timestampMs = System.currentTimeMillis(),
+            domain = domain,
+            region = region,
+            contentKind = contentKind,
+            route = route,
+            adAction = adAction,
+            dnsPreset = dnsPreset,
+            confidence = 1.0f,
+            applied = applyToMrttNow,
+            userCorrected = true,
+            reason = reason,
+            signals = updated.signals,
+            outcome = "Обучено по ручному исправлению",
+        )
+        synchronized(stateLock) {
+            memoryMap[domain] = updated
+            historyList.add(0, record)
+            store.saveMemory(memoryMap)
+            store.saveHistory(historyList)
+            publishLocked()
+        }
+        appendLog(AiLogCategory.LEARNING, domain, "Ручное исправление применено и нейросеть дообучена", "loss=${"%.3f".format(loss)}, шаг #${net.trainingSteps}")
+        updated
+    }
+
+    // ───────────── Память и экспорт логов (TXT / JSON / CSV) ─────────────
+
+    fun clearMemory(context: Context, resetNeuralWeights: Boolean = false) {
+        ensureInitialized(context)
+        synchronized(stateLock) {
+            memoryMap.clear()
+            historyList.clear()
+            store.clearMemoryAndHistory()
+            if (resetNeuralWeights) net.resetWeights()
+            publishLocked()
+        }
+        appendLog(
+            AiLogCategory.LEARNING,
+            "",
+            if (resetNeuralWeights) "Память и веса нейросети сброшены" else "Память сайтов и история решений очищены",
+            "",
+        )
+    }
+
+    fun exportLogsAndShareIntent(context: Context, format: String): Pair<File, Intent> {
+        ensureInitialized(context)
+        val snapshot = synchronized(stateLock) { logsList.toList() }
+        val file = store.exportLogs(snapshot, format)
+        val mime = when (format.lowercase()) {
+            "json" -> "application/json"
+            "csv" -> "text/csv"
+            else -> "text/plain"
+        }
+        appendLog(AiLogCategory.SYSTEM, "", "Экспорт логов AI (${format.uppercase()})", file.name)
+        return file to store.buildShareIntent(file, mime, "Логи MRTT Smart AI (${format.uppercase()})")
+    }
+
+    fun exportMemoryAndShareIntent(context: Context): Pair<File, Intent> {
+        ensureInitialized(context)
+        val (mem, hist) = synchronized(stateLock) { memoryMap.values.toList() to historyList.toList() }
+        val file = store.exportMemory(mem, hist, _settings.value, net.trainingSteps)
+        appendLog(AiLogCategory.SYSTEM, "", "Экспорт памяти AI (JSON)", "${mem.size} доменов -> ${file.name}")
+        return file to store.buildShareIntent(file, "application/json", "Память MRTT Smart AI")
+    }
+
+    // ───────────── Вспомогательные методы ─────────────
+
+    private fun recommendDnsForRegion(region: AiRegion): String {
+        val bench = _dnsBenchmark.value.filter { it.reachable }
+        if (bench.isNotEmpty()) {
+            val preferred = when (region) {
+                AiRegion.RUSSIAN -> bench.firstOrNull { it.presetId in setOf("yandex", "nsdi", "doh-yandex", "auto") }
+                AiRegion.FOREIGN -> bench.firstOrNull { it.presetId in setOf("cloudflare", "doh-cloudflare", "google", "doh-google", "auto") }
+                AiRegion.UNKNOWN -> bench.firstOrNull()
+            }
+            if (preferred != null) return preferred.presetId
+        }
+        return when (region) {
+            AiRegion.RUSSIAN -> "yandex"
+            AiRegion.FOREIGN -> "cloudflare"
+            AiRegion.UNKNOWN -> "auto"
+        }
+    }
+
+    private fun shouldThrottleForBattery(context: Context): Boolean {
+        if (!_settings.value.batterySaverMode) return false
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm?.isPowerSaveMode == true) return true
+        val batteryIntent = runCatching {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull() ?: return false
+        val level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        val plugged = batteryIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+        return !plugged && level in 0..15 && (level * 100 / scale) <= 15
+    }
+
+    private fun pushSnapshot(snapshot: AiRollbackSnapshot) {
+        synchronized(stateLock) {
+            snapshotsList.add(0, snapshot)
+            if (snapshotsList.size > 30) snapshotsList.subList(30, snapshotsList.size).clear()
+            store.saveSnapshots(snapshotsList)
+        }
+    }
+
+    private fun appendLog(category: AiLogCategory, domain: String, message: String, details: String) {
+        val entry = AiLogEntry(
+            timestampMs = System.currentTimeMillis(),
+            category = category,
+            domain = domain,
+            message = message,
+            details = details,
+        )
+        synchronized(stateLock) {
+            logsList.add(0, entry)
+            if (logsList.size > 1500) logsList.subList(1500, logsList.size).clear()
+            store.saveLogs(logsList)
+            _logs.value = logsList.toList()
+        }
+    }
+
+    private fun recomputeStats() {
+        synchronized(stateLock) { publishLocked() }
+    }
+
+    private fun publishLocked() {
+        val memList = memoryMap.values.sortedByDescending { it.updatedAtMs }
+        _memory.value = memList
+        _history.value = historyList.toList()
+        _logs.value = logsList.toList()
+        val avgConf = if (memList.isEmpty()) 0f else memList.map { it.confidence }.average().toFloat()
+        _stats.value = SmartAiStats(
+            totalAnalyzed = historyList.size,
+            memorizedDomains = memList.size,
+            russianCount = memList.count { it.region == AiRegion.RUSSIAN },
+            foreignCount = memList.count { it.region == AiRegion.FOREIGN },
+            directRoutesCount = memList.count { it.route == AiRouteAction.DIRECT },
+            vpnRoutesCount = memList.count { it.route == AiRouteAction.VPN },
+            adsDetectedCount = memList.count { it.contentKind == AiContentKind.AD_TRACKER },
+            mediaProtectedCount = memList.count { it.contentKind == AiContentKind.MEDIA },
+            dnsSwitchesCount = dnsSwitchesCount,
+            rollbacksCount = rollbacksCount,
+            manualCorrectionsCount = memList.count { it.userCorrected },
+            trainingStepsCount = if (::net.isInitialized) net.trainingSteps else 0,
+            avgConfidence = avgConf,
+            lastSelectedDns = lastSelectedDns,
+            lastDnsReason = lastDnsReason,
+        )
+    }
+}

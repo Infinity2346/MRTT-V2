@@ -245,7 +245,11 @@ class AdBlockVpnService : VpnService() {
                 }
                 val query = parseQuery(buf, n) ?: continue
                 val domain = questionDomain(query.dns)
-                if (domain != null && rules.matches(domain)) {
+                val blockedByRules = domain != null && rules.matches(domain)
+                if (domain != null) {
+                    SmartAiEngine.observeLiveDomain(applicationContext, domain, blockedByRules)
+                }
+                if (blockedByRules) {
                     blocked.value = blocked.value + 1
                     val reply = nxdomain(query.dns)
                     synchronized(output) { output.write(buildPacket(query, reply)) }

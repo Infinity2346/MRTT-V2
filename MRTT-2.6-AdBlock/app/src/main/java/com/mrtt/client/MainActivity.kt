@@ -37,6 +37,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import kotlinx.coroutines.launch
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.FilterList
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.FilterList
@@ -86,6 +88,7 @@ import com.mrtt.client.ui.MrttQuickSettings
 import com.mrtt.client.ui.ServersTab
 import com.mrtt.client.ui.ExceptionsTab
 import com.mrtt.client.ui.AdBlockTab
+import com.mrtt.client.ui.AiTab
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
@@ -308,6 +311,7 @@ private val navItems = listOf(
     NavItem(4, "Логи", Icons.Filled.Terminal, Icons.Outlined.Terminal),
     NavItem(3, "Маршрут", Icons.Filled.FilterList, Icons.Outlined.FilterList),
     NavItem(6, "AdBlock", Icons.Filled.Block, Icons.Outlined.Block),
+    NavItem(7, "AI", Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome),
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -572,7 +576,7 @@ fun MainScreen(
         ) { padding ->
             // Прокручиваемые списки просвечивают сквозь стеклянную панель навигации;
             // экраны с закреплёнными нижними элементами сохраняют фиксированный нижний отступ.
-            val bleedBehindNavBar = selectedTab == 2 || selectedTab == 5 || selectedTab == 6
+            val bleedBehindNavBar = selectedTab == 2 || selectedTab == 5 || selectedTab == 6 || selectedTab == 7
             CompositionLocalProvider(LocalNavBarBottomReserve provides navOverlayReserve) {
                 Box(
                     modifier = Modifier
@@ -611,6 +615,7 @@ fun MainScreen(
                             3 -> ExceptionsTab(openAppsRequest = openAppsRequest)
                             4 -> LogsTab()
                             6 -> AdBlockTab()
+                            7 -> AiTab()
                         }
                     }
                 }
