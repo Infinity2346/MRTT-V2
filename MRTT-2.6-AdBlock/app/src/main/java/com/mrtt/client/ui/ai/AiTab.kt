@@ -70,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.AiAdAction
+import com.mrtt.client.AiApiProviderConfig
 import com.mrtt.client.AiContentKind
 import com.mrtt.client.AiDecisionRecord
 import com.mrtt.client.AiDomainMemory
@@ -80,6 +81,7 @@ import com.mrtt.client.AiRegion
 import com.mrtt.client.AiResourceMonitor
 import com.mrtt.client.AiRouteAction
 import com.mrtt.client.SettingsStore
+import com.mrtt.client.SmartAiApiClient
 import com.mrtt.client.SmartAiEngine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -103,6 +105,14 @@ fun AiTab() {
     val logs by SmartAiEngine.logs.collectAsStateWithLifecycle()
     val dnsBenchmark by SmartAiEngine.dnsBenchmark.collectAsStateWithLifecycle()
     val busy by SmartAiEngine.busy.collectAsStateWithLifecycle()
+    val apiProviders by SmartAiEngine.apiProviders.collectAsStateWithLifecycle()
+    var selectedApiPresetId by rememberSaveable { mutableStateOf("") }
+    var showJsonImport by rememberSaveable { mutableStateOf(false) }
+    var apiNameInput by rememberSaveable { mutableStateOf("") }
+    var apiUrlInput by rememberSaveable { mutableStateOf("") }
+    var apiKeyInput by rememberSaveable { mutableStateOf("") }
+    var apiModelInput by rememberSaveable { mutableStateOf("") }
+    var apiJsonInput by rememberSaveable { mutableStateOf("") }
     val chatMessages by SmartAiEngine.chatMessages.collectAsStateWithLifecycle()
 
     var section by rememberSaveable { mutableIntStateOf(0) } // 0=Обзор, 4=Чат, 1=Решения, 2=Настройки, 3=Логи
@@ -283,6 +293,222 @@ fun AiTab() {
                     }
                 }
 
+                // 3b. Облачные API-провайдеры (NVIDIA NIM, OpenMinds, Китай: DeepSeek/Qwen/GLM/Kimi/SiliconFlow, Свой)
+                item(key = "api_providers_card") {
+                    val activeApi = apiProviders.firstOrNull { it.id == settings.activeApiProviderId }
+                    AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Облачные API нейросети", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    if (activeApi != null) "Активен API: ${activeApi.name} · ${activeApi.model}"
+                                    else "Сейчас активна: Локальная модель (GGUF)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            if (activeApi != null) {
+                                TextButton(onClick = { SmartAiEngine.selectApiProvider(context, "") }) {
+                                    Text("На локальную")
+                                }
+                            }
+                        }
+
+                        // Кнопки выбора пресетов (NVIDIA, OpenMinds, китайские API, Свой, Импорт JSON)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = showJsonImport,
+                                onClick = {
+                                    showJsonImport = !showJsonImport
+                                    if (showJsonImport) selectedApiPresetId = ""
+                                },
+                                label = { Text("Импорт JSON") },
+                            )
+                            SmartAiApiClient.PRESETS.forEach { preset ->
+                                FilterChip(
+                                    selected = selectedApiPresetId == preset.id,
+                                    onClick = {
+                                        showJsonImport = false
+                                        if (selectedApiPresetId == preset.id) {
+                                            selectedApiPresetId = ""
+                                        } else {
+                                            selectedApiPresetId = preset.id
+                                            apiNameInput = preset.title
+                                            apiUrlInput = preset.baseUrl
+                                            apiModelInput = preset.defaultModels.firstOrNull().orEmpty()
+                                            apiKeyInput = ""
+                                        }
+                                    },
+                                    label = { Text(preset.title) },
+                                )
+                            }
+                        }
+
+                        // Вставка JSON-конфига (OpenCode / OpenMinds / OpenAI JSON)
+                        if (showJsonImport) {
+                            OutlinedTextField(
+                                value = apiJsonInput,
+                                onValueChange = { apiJsonInput = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                maxLines = 6,
+                                label = { Text("Вставьте JSON конфиг провайдера") },
+                                placeholder = { Text("{\"provider\":{\"openai\":{\"options\":{\"baseURL\":...,\"apiKey\":...}}}}") },
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    enabled = apiJsonInput.isNotBlank(),
+                                    onClick = {
+                                        val parsed = SmartAiApiClient.parseConfigJson(apiJsonInput)
+                                        if (parsed != null) {
+                                            SmartAiEngine.addOrUpdateApiProvider(context, parsed, selectNow = true)
+                                            apiJsonInput = ""
+                                            showJsonImport = false
+                                            Toast.makeText(context, "Импортирован ${parsed.name} (${parsed.availableModels.size} моделей)", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "Не удалось разобрать JSON (нужны baseURL и apiKey)", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                ) { Text("Импортировать и выбрать") }
+                                OutlinedButton(onClick = { showJsonImport = false }) { Text("Отмена") }
+                            }
+                        }
+
+                        // Форма добавления выбранного пресета (Имя + Ключ + Base URL + Модель)
+                        val activePreset = SmartAiApiClient.PRESETS.firstOrNull { it.id == selectedApiPresetId }
+                        if (activePreset != null) {
+                            OutlinedTextField(
+                                value = apiNameInput,
+                                onValueChange = { apiNameInput = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("Имя провайдера") },
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            OutlinedTextField(
+                                value = apiKeyInput,
+                                onValueChange = { apiKeyInput = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("API ключ (sk-... / nvapi-...)") },
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            OutlinedTextField(
+                                value = apiUrlInput,
+                                onValueChange = { apiUrlInput = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("Base URL") },
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            OutlinedTextField(
+                                value = apiModelInput,
+                                onValueChange = { apiModelInput = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("Модель") },
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            if (activePreset.defaultModels.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    activePreset.defaultModels.forEach { m ->
+                                        FilterChip(
+                                            selected = apiModelInput == m,
+                                            onClick = { apiModelInput = m },
+                                            label = { Text(m, maxLines = 1) },
+                                        )
+                                    }
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    enabled = apiNameInput.isNotBlank() && apiKeyInput.isNotBlank() && apiUrlInput.isNotBlank() && apiModelInput.isNotBlank(),
+                                    onClick = {
+                                        val cfg = AiApiProviderConfig(
+                                            name = apiNameInput.trim(),
+                                            presetId = activePreset.id,
+                                            baseUrl = apiUrlInput.trim().trimEnd('/'),
+                                            apiKey = apiKeyInput.trim(),
+                                            model = apiModelInput.trim(),
+                                            availableModels = (listOf(apiModelInput.trim()) + activePreset.defaultModels).distinct(),
+                                        )
+                                        SmartAiEngine.addOrUpdateApiProvider(context, cfg, selectNow = true)
+                                        selectedApiPresetId = ""
+                                        apiKeyInput = ""
+                                        Toast.makeText(context, "API «${cfg.name}» добавлен и выбран", Toast.LENGTH_SHORT).show()
+                                    },
+                                ) { Text("Сохранить и выбрать") }
+                                OutlinedButton(onClick = { selectedApiPresetId = "" }) { Text("Отмена") }
+                            }
+                        }
+
+                        // Список сохранённых API-провайдеров
+                        if (apiProviders.isNotEmpty()) {
+                            HorizontalDivider()
+                            apiProviders.forEach { prov ->
+                                val isSelected = prov.id == settings.activeApiProviderId
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                "${prov.name}${if (isSelected) " (активен)" else ""}",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                "${prov.model} · ${prov.baseUrl}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (!isSelected) {
+                                            TextButton(onClick = { SmartAiEngine.selectApiProvider(context, prov.id) }) {
+                                                Text("Выбрать")
+                                            }
+                                        }
+                                        IconButton(onClick = { SmartAiEngine.deleteApiProvider(context, prov.id) }) {
+                                            Icon(Icons.Filled.DeleteOutline, contentDescription = "Удалить API", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    if (isSelected && prov.availableModels.size > 1) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            prov.availableModels.forEach { m ->
+                                                FilterChip(
+                                                    selected = prov.model == m,
+                                                    onClick = {
+                                                        SmartAiEngine.addOrUpdateApiProvider(context, prov.copy(model = m), selectNow = true)
+                                                    },
+                                                    label = { Text(m, maxLines = 1) },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 4. Dashboard со статистикой работы AI + круговые индикаторы RAM / CPU в реальном времени
                 item(key = "dashboard") {
                     AppSectionCard(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -445,6 +671,26 @@ fun AiTab() {
                             }
                             if (chatMessages.isNotEmpty()) {
                                 TextButton(onClick = { SmartAiEngine.clearChat() }) { Text("Очистить") }
+                            }
+                        }
+                        // Быстрый переключатель движка прямо в чате: Локальная GGUF или любой добавленный API
+                        if (apiProviders.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = settings.activeApiProviderId.isBlank(),
+                                    onClick = { SmartAiEngine.selectApiProvider(context, "") },
+                                    label = { Text("Локальная GGUF") },
+                                )
+                                apiProviders.forEach { prov ->
+                                    FilterChip(
+                                        selected = settings.activeApiProviderId == prov.id,
+                                        onClick = { SmartAiEngine.selectApiProvider(context, prov.id) },
+                                        label = { Text("${prov.name} (${prov.model})", maxLines = 1) },
+                                    )
+                                }
                             }
                         }
                         Row(

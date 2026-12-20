@@ -7,6 +7,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import java.net.Proxy
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -31,6 +32,8 @@ internal object SmartAiChat {
     private val EMBEDDED_URL_REGEX = Regex("""https?://([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?:/|["'\s])""")
     private val TITLE_REGEX = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val CYRILLIC_REGEX = Regex("""[А-Яа-яЁё]{3,}""")
+    private val ACTION_TAG_REGEX = Regex("""\[\[MRTT_ACTION:(\{.*?\})\]\]""", RegexOption.DOT_MATCHES_ALL)
+    private val WORKERS_NUM_REGEX = Regex("""\b(\d{1,3})\b""")
 
     private val AD_HOST_MARKERS = listOf(
         "an.yandex", "mc.yandex", "doubleclick", "googlesyndication", "googleadservices",
@@ -296,7 +299,45 @@ internal object SmartAiChat {
             )
         }
 
-        // 2. Откат настроек
+        // 2. Изменение числа воркеров MRTT («поставь 25 воркеров»)
+        if (lower.contains("воркер") || lower.contains("поток")) {
+            val n = WORKERS_NUM_REGEX.find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (n != null && n in 1..100) {
+                return AiChatMessage(
+                    id = UUID.randomUUID().toString().take(8),
+                    timestampMs = System.currentTimeMillis(),
+                    fromUser = false,
+                    text = "Готов изменить число параллельных TURN-воркеров MRTT на $n (сохраню предыдущее значение для отката). Подтвердите ниже.",
+                    proposal = AiProposedAction(
+                        kind = AiProposalKind.WORKERS_COUNT,
+                        summary = "Установить $n параллельных воркеров MRTT",
+                        intParam = n,
+                    ),
+                )
+            }
+        }
+
+        // 2b. Включение / выключение AdBlock MRTT
+        if (domain == null && (lower.contains("adblock") || lower.contains("адблок") || lower.contains("блокировщик реклам"))) {
+            val turnOn = lower.contains("включ") || lower.contains("активир")
+            val turnOff = lower.contains("выключ") || lower.contains("отключ")
+            if (turnOn || turnOff) {
+                val target = turnOn && !turnOff
+                return AiChatMessage(
+                    id = UUID.randomUUID().toString().take(8),
+                    timestampMs = System.currentTimeMillis(),
+                    fromUser = false,
+                    text = "Могу ${if (target) "включить" else "выключить"} главный фильтр AdBlock MRTT (предыдущее состояние сохранится для отката).",
+                    proposal = AiProposedAction(
+                        kind = AiProposalKind.ADBLOCK_TOGGLE,
+                        summary = "${if (target) "Включить" else "Выключить"} AdBlock MRTT",
+                        boolParam = target,
+                    ),
+                )
+            }
+        }
+
+        // 3. Откат настроек
         if (lower.contains("откат") || lower.contains("верни настройк") || lower.contains("rollback")) {
             return AiChatMessage(
                 id = UUID.randomUUID().toString().take(8),
@@ -467,10 +508,11 @@ internal object SmartAiChat {
                 }
             }
 
-            val llmSiteReply = if (LocalLlamaServer.isRunning()) {
-                queryLocalLlmIfLoaded(
+            val llmSiteReply = if (hasActiveBrain()) {
+                queryActiveBrain(
                     userText = trimmed,
                     extraFacts = "Факты реальной проверки $domain:\n$reply",
+                    onPartial = onStreamPartial,
                 )
             } else null
 
@@ -494,14 +536,14 @@ internal object SmartAiChat {
             )
         }
 
-        // 4. Если загружена живая локальная нейросеть (Qwen3 / custom GGUF) — отдаём ВСЕ свободные вопросы,
-        //    шутки, просьбы и общение напрямую в LLM (с точным текущим временем и состоянием MRTT в контексте)!
-        if (LocalLlamaServer.isRunning()) {
+        // 4. Если выбран облачный API-провайдер (NVIDIA / OpenMinds / Китай / др.) ИЛИ загружена локальная GGUF —
+        //    отдаём ВСЕ свободные вопросы, просьбы и управление приложением напрямую в живую нейросеть!
+        if (hasActiveBrain()) {
             if ((lower.contains("долго груз") || lower.contains("ускор") || lower.contains("медлен")) &&
                 (lower.contains("картинк") || lower.contains("файл") || lower.contains("туннел") || lower.contains("загруз"))
             ) {
                 val boostMsg = SmartAiEngine.boostTunnelForSlowMedia(context)
-                val llmBoost = queryLocalLlmIfLoaded(trimmed, extraFacts = boostMsg)
+                val llmBoost = queryActiveBrain(trimmed, extraFacts = boostMsg, onPartial = onStreamPartial)
                 return AiChatMessage(
                     id = UUID.randomUUID().toString().take(8),
                     timestampMs = System.currentTimeMillis(),
@@ -509,13 +551,15 @@ internal object SmartAiChat {
                     text = llmBoost ?: boostMsg,
                 )
             }
-            val llmReply = queryLocalLlmIfLoaded(trimmed, onPartial = onStreamPartial)
-            if (llmReply != null) {
+            val llmRaw = queryActiveBrain(trimmed, onPartial = onStreamPartial)
+            if (llmRaw != null) {
+                val (cleanText, parsedProposal) = extractActionProposal(llmRaw)
                 return AiChatMessage(
                     id = UUID.randomUUID().toString().take(8),
                     timestampMs = System.currentTimeMillis(),
                     fromUser = false,
-                    text = llmReply,
+                    text = cleanText.ifBlank { llmRaw },
+                    proposal = parsedProposal,
                 )
             }
         }
@@ -542,7 +586,7 @@ internal object SmartAiChat {
             )
         }
         if (lower.contains("шутк") || lower.contains("пошут") || lower.contains("анекдот") || lower.contains("рассмеш")) {
-            val llmJoke = queryLocalLlmIfLoaded(trimmed)
+            val llmJoke = queryActiveBrain(trimmed)
             return AiChatMessage(
                 id = UUID.randomUUID().toString().take(8),
                 timestampMs = System.currentTimeMillis(),
@@ -564,7 +608,7 @@ internal object SmartAiChat {
 
         // 5. Свободное общение на ЛЮБЫЕ темы через живую локальную GGUF-модель (llama.cpp),
         //    если она загружена в RAM; иначе — встроенный офлайн-ассистент.
-        val llmReply = queryLocalLlmIfLoaded(trimmed)
+        val llmReply = queryActiveBrain(trimmed)
         return AiChatMessage(
             id = UUID.randomUUID().toString().take(8),
             timestampMs = System.currentTimeMillis(),
@@ -605,29 +649,103 @@ internal object SmartAiChat {
         return "${m.groupValues[1]} $op ${m.groupValues[3]} = $formatted"
     }
 
-    private suspend fun queryLocalLlmIfLoaded(
+    private fun hasActiveBrain(): Boolean =
+        SmartAiEngine.activeApiProvider() != null || LocalLlamaServer.isRunning()
+
+    private fun extractActionProposal(rawText: String): Pair<String, AiProposedAction?> {
+        val m = ACTION_TAG_REGEX.find(rawText) ?: return rawText to null
+        val clean = rawText.replace(m.value, "").trim()
+        val proposal = runCatching {
+            val o = JSONObject(m.groupValues[1])
+            val kindStr = o.optString("kind").uppercase()
+            val summary = o.optString("summary").ifBlank { "Применить предложенное действие MRTT" }
+            when (kindStr) {
+                "DNS_PRESET" -> AiProposedAction(
+                    kind = AiProposalKind.DNS_PRESET,
+                    summary = summary,
+                    dnsPreset = o.optString("dns_preset", "auto"),
+                )
+                "WORKERS_COUNT" -> AiProposedAction(
+                    kind = AiProposalKind.WORKERS_COUNT,
+                    summary = summary,
+                    intParam = o.optInt("workers", 20).coerceIn(1, 100),
+                )
+                "ADBLOCK_TOGGLE" -> AiProposedAction(
+                    kind = AiProposalKind.ADBLOCK_TOGGLE,
+                    summary = summary,
+                    boolParam = o.optBoolean("enabled", true),
+                )
+                "BOOST_TUNNEL" -> AiProposedAction(
+                    kind = AiProposalKind.BOOST_TUNNEL,
+                    summary = summary,
+                    domain = o.optString("domain", ""),
+                )
+                "ROLLBACK" -> AiProposedAction(
+                    kind = AiProposalKind.ROLLBACK,
+                    summary = summary,
+                )
+                "DOMAIN_RULE" -> {
+                    val dom = ListParser.domainFromInput(o.optString("domain")) ?: return@runCatching null
+                    val route = if (o.optString("route").equals("DIRECT", true)) AiRouteAction.DIRECT else AiRouteAction.VPN
+                    val ad = when (o.optString("ad_action").uppercase()) {
+                        "BLOCK" -> AiAdAction.BLOCK
+                        "ALLOW" -> AiAdAction.ALLOW
+                        else -> AiAdAction.IGNORE
+                    }
+                    AiProposedAction(
+                        kind = AiProposalKind.DOMAIN_RULE,
+                        summary = summary,
+                        domain = dom,
+                        region = if (route == AiRouteAction.DIRECT) AiRegion.RUSSIAN else AiRegion.FOREIGN,
+                        route = route,
+                        adAction = ad,
+                        dnsPreset = o.optString("dns_preset", "auto"),
+                    )
+                }
+                else -> null
+            }
+        }.getOrNull()
+        return clean to proposal
+    }
+
+    private suspend fun queryActiveBrain(
         userText: String,
         extraFacts: String = "",
         onPartial: (String) -> Unit = {},
     ): String? {
-        if (!LocalLlamaServer.isRunning()) return null
+        val apiProvider = SmartAiEngine.activeApiProvider()
+        if (apiProvider == null && !LocalLlamaServer.isRunning()) return null
         val st = SmartAiEngine.stats.value
         val vpnOn = TunnelManager.running.value
         val nowFull = SimpleDateFormat("HH:mm:ss, EEEE, dd.MM.yyyy", Locale("ru")).format(Date())
         val systemPrompt = buildString {
-            append("Ты MRTT Smart AI — живой, умный, дружелюбный локальный ИИ-помощник прямо на Android-телефоне пользователя. ")
-            append("Общайся естественно, без шаблонных заготовок, на русском языке, отвечай на ЛЮБЫЕ вопросы (житейские, шутки, учёба, программирование, сайты, игры, VPN, DNS, AdBlock). ")
+            append("Ты MRTT Smart AI — живой, умный ИИ-помощник внутри Android-приложения MRTT VPN. ")
+            append("Общайся естественно, без шаблонов, на русском языке, отвечай на ЛЮБЫЕ вопросы. ")
             append("Точное время сейчас: $nowFull. ")
-            append("Состояние MRTT: VPN ${if (vpnOn) "включён" else "выключен"}, в памяти ${st.memorizedDomains} сайтов, шагов обучения ${st.trainingStepsCount}.")
+            append("Состояние MRTT: VPN ${if (vpnOn) "включён" else "выключен"}, в памяти ${st.memorizedDomains} сайтов, шагов обучения ${st.trainingStepsCount}. ")
+            append("Если пользователь просит изменить настройку в приложении MRTT (DNS, маршрут сайта, число воркеров, включить/выключить AdBlock, ускорить туннель или откатить изменение), ")
+            append("в самом конце ответа добавь ровно один тег для кнопки подтверждения (пользователь сможет принять, отклонить или потом откатить): ")
+            append("[[MRTT_ACTION:{\"kind\":\"DNS_PRESET\",\"dns_preset\":\"xbox\",\"summary\":\"Переключить DNS на Xbox DNS\"}]] ")
+            append("или kind=WORKERS_COUNT (workers:1..100), kind=ADBLOCK_TOGGLE (enabled:true/false), kind=DOMAIN_RULE (domain,route:DIRECT|VPN,ad_action:BLOCK|ALLOW|IGNORE,dns_preset), kind=BOOST_TUNNEL, kind=ROLLBACK.")
             if (extraFacts.isNotBlank()) {
                 append("\nОбязательно опирайся на эти реальные данные проверки:\n$extraFacts")
             }
         }
         val history = SmartAiEngine.chatMessages.value
-            .takeLast(4)
+            .filter { it.text != "…" }
+            .takeLast(if (apiProvider != null) 8 else 4)
             .map { (if (it.fromUser) "user" else "assistant") to it.text }
             .ifEmpty { listOf("user" to userText) }
-        return LocalLlamaServer.chatStream(systemPrompt, history, maxTokens = 192, onPartial = onPartial)
+
+        if (apiProvider != null) {
+            val res = SmartAiApiClient.chatStream(apiProvider, systemPrompt, history) { partial ->
+                onPartial(ACTION_TAG_REGEX.replace(partial, "").trim())
+            }
+            return res.getOrElse { err -> "Ошибка API (${apiProvider.name}): ${err.message}" }
+        }
+        return LocalLlamaServer.chatStream(systemPrompt, history, maxTokens = 192) { partial ->
+            onPartial(ACTION_TAG_REGEX.replace(partial, "").trim())
+        }
     }
 
     private fun answerFreeForm(original: String, lower: String): String {

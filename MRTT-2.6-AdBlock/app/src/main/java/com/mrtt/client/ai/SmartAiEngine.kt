@@ -60,6 +60,7 @@ object SmartAiEngine {
     private val historyList = mutableListOf<AiDecisionRecord>()
     private val logsList = mutableListOf<AiLogEntry>()
     private val snapshotsList = mutableListOf<AiRollbackSnapshot>()
+    private val apiProvidersList = mutableListOf<AiApiProviderConfig>()
 
     private val _settings = MutableStateFlow(SmartAiSettings())
     val settings: StateFlow<SmartAiSettings> = _settings.asStateFlow()
@@ -84,6 +85,9 @@ object SmartAiEngine {
 
     private val _chatMessages = MutableStateFlow<List<AiChatMessage>>(emptyList())
     val chatMessages: StateFlow<List<AiChatMessage>> = _chatMessages.asStateFlow()
+
+    private val _apiProviders = MutableStateFlow<List<AiApiProviderConfig>>(emptyList())
+    val apiProviders: StateFlow<List<AiApiProviderConfig>> = _apiProviders.asStateFlow()
 
     val modelStatus: StateFlow<AiModelStatus> = GgufModelManager.status
 
@@ -116,6 +120,9 @@ object SmartAiEngine {
             logsList.addAll(store.loadLogs())
             snapshotsList.clear()
             snapshotsList.addAll(store.loadSnapshots())
+            apiProvidersList.clear()
+            apiProvidersList.addAll(store.loadApiProviders())
+            _apiProviders.value = apiProvidersList.toList()
             GgufModelManager.configureModel(ctx, loadedSettings.customModelUrl, loadedSettings.customModelName)
             publishLocked()
             initialized = true
@@ -123,6 +130,50 @@ object SmartAiEngine {
     }
 
     fun isEnabled(): Boolean = _settings.value.enabled
+
+    fun activeApiProvider(): AiApiProviderConfig? {
+        val id = _settings.value.activeApiProviderId
+        if (id.isBlank()) return null
+        return _apiProviders.value.firstOrNull { it.id == id }
+    }
+
+    fun addOrUpdateApiProvider(
+        context: Context,
+        config: AiApiProviderConfig,
+        selectNow: Boolean = true,
+    ) {
+        ensureInitialized(context)
+        synchronized(stateLock) {
+            val idx = apiProvidersList.indexOfFirst { it.id == config.id }
+            if (idx >= 0) apiProvidersList[idx] = config else apiProvidersList.add(0, config)
+            store.saveApiProviders(apiProvidersList)
+            _apiProviders.value = apiProvidersList.toList()
+        }
+        if (selectNow) {
+            updateSettings(context) { it.copy(activeApiProviderId = config.id) }
+        }
+        appendLog(AiLogCategory.SYSTEM, "", "Сохранён API-провайдер: ${config.name}", "Модель: ${config.model}")
+    }
+
+    fun deleteApiProvider(context: Context, providerId: String) {
+        ensureInitialized(context)
+        synchronized(stateLock) {
+            apiProvidersList.removeAll { it.id == providerId }
+            store.saveApiProviders(apiProvidersList)
+            _apiProviders.value = apiProvidersList.toList()
+        }
+        if (_settings.value.activeApiProviderId == providerId) {
+            updateSettings(context) { it.copy(activeApiProviderId = "") }
+        }
+        appendLog(AiLogCategory.SYSTEM, "", "Удалён API-провайдер", providerId)
+    }
+
+    fun selectApiProvider(context: Context, providerIdOrEmptyForLocal: String) {
+        ensureInitialized(context)
+        updateSettings(context) { it.copy(activeApiProviderId = providerIdOrEmptyForLocal.trim()) }
+        val label = activeApiProvider()?.let { "${it.name} (${it.model})" } ?: "Локальная модель (GGUF)"
+        appendLog(AiLogCategory.SYSTEM, "", "Выбран движок чата AI: $label", "")
+    }
 
     fun updateSettings(context: Context, transform: (SmartAiSettings) -> SmartAiSettings) {
         ensureInitialized(context)
@@ -776,6 +827,12 @@ object SmartAiEngine {
                 settingsStore.saveGoDns(snap.previousGoDnsPreset)
             }
             "routing" -> settingsStore.saveBypassRoutes(snap.previousBypassRoutes)
+            "workers" -> if (snap.previousWorkers > 0) {
+                settingsStore.saveTransportWorkers("default", "vk", snap.previousWorkers)
+            }
+            "adblock" -> if (snap.previousAdBlockMaster >= 0) {
+                AdBlock(context.filesDir).change(enabled = snap.previousAdBlockMaster == 1)
+            }
         }
         rollbacksCount++
         appendLog(AiLogCategory.ROLLBACK, snap.targetDomain, "Восстановлены предыдущие настройки (${snap.kind})", snap.reason)
@@ -1005,6 +1062,38 @@ object SmartAiEngine {
                 if (ok) "DNS переключён на ${SettingsStore.goDnsDisplay(proposal.dnsPreset).title}"
                 else "DNS не прошёл проверку — выполнен откат"
             }
+            AiProposalKind.WORKERS_COUNT -> {
+                val settingsStore = SettingsStore(context.applicationContext)
+                val prev = runCatching { settingsStore.workersPerHash.first() }.getOrDefault(9)
+                val target = proposal.intParam.coerceIn(1, 100)
+                pushSnapshot(
+                    AiRollbackSnapshot(
+                        timestampMs = System.currentTimeMillis(),
+                        kind = "workers",
+                        previousWorkers = prev,
+                        reason = "Воркеры: $prev -> $target",
+                    )
+                )
+                settingsStore.saveTransportWorkers("default", "vk", target)
+                appendLog(AiLogCategory.SYSTEM, "", "Изменено число воркеров MRTT: $prev -> $target", "Можно откатить")
+                "Установлено воркеров: $target (переподключите туннель для применения)"
+            }
+            AiProposalKind.ADBLOCK_TOGGLE -> {
+                val adBlock = AdBlock(context.filesDir)
+                val prevOn = adBlock.status().enabled
+                pushSnapshot(
+                    AiRollbackSnapshot(
+                        timestampMs = System.currentTimeMillis(),
+                        kind = "adblock",
+                        previousAdBlockMaster = if (prevOn) 1 else 0,
+                        reason = "AdBlock: ${if (prevOn) "вкл" else "выкл"} -> ${if (proposal.boolParam) "вкл" else "выкл"}",
+                    )
+                )
+                adBlock.change(enabled = proposal.boolParam)
+                appendLog(AiLogCategory.ADBLOCK, "", "AdBlock MRTT ${if (proposal.boolParam) "включён" else "выключен"} через AI", "Можно откатить")
+                "AdBlock MRTT ${if (proposal.boolParam) "включён" else "выключен"}"
+            }
+            AiProposalKind.BOOST_TUNNEL -> boostTunnelForSlowMedia(context, proposal.domain)
             AiProposalKind.ROLLBACK -> rollbackLastChange(context)
         }
         _chatMessages.value = _chatMessages.value.map {

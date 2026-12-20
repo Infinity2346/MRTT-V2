@@ -94,6 +94,7 @@ data class SmartAiSettings(
     val batterySaverMode: Boolean = false,
     val customModelUrl: String = "",
     val customModelName: String = "",
+    val activeApiProviderId: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("enabled", enabled)
@@ -112,6 +113,7 @@ data class SmartAiSettings(
         .put("battery_saver_mode", batterySaverMode)
         .put("custom_model_url", customModelUrl)
         .put("custom_model_name", customModelName)
+        .put("active_api_provider_id", activeApiProviderId)
 
     companion object {
         fun fromJson(o: JSONObject?): SmartAiSettings {
@@ -133,6 +135,7 @@ data class SmartAiSettings(
                 batterySaverMode = o.optBoolean("battery_saver_mode", false),
                 customModelUrl = o.optString("custom_model_url", ""),
                 customModelName = o.optString("custom_model_name", ""),
+                activeApiProviderId = o.optString("active_api_provider_id", ""),
             )
         }
     }
@@ -290,6 +293,8 @@ data class AiRollbackSnapshot(
     val kind: String, // "dns" | "routing" | "adblock"
     val previousGoDnsPreset: String = "",
     val previousBypassRoutes: String = "",
+    val previousWorkers: Int = -1,
+    val previousAdBlockMaster: Int = -1,
     val targetDomain: String = "",
     val reason: String = "",
 ) {
@@ -298,6 +303,8 @@ data class AiRollbackSnapshot(
         .put("kind", kind)
         .put("previous_go_dns_preset", previousGoDnsPreset)
         .put("previous_bypass_routes", previousBypassRoutes)
+        .put("previous_workers", previousWorkers)
+        .put("previous_adblock_master", previousAdBlockMaster)
         .put("target_domain", targetDomain)
         .put("reason", reason)
 
@@ -307,6 +314,8 @@ data class AiRollbackSnapshot(
             kind = o.optString("kind", ""),
             previousGoDnsPreset = o.optString("previous_go_dns_preset", ""),
             previousBypassRoutes = o.optString("previous_bypass_routes", ""),
+            previousWorkers = o.optInt("previous_workers", -1),
+            previousAdBlockMaster = o.optInt("previous_adblock_master", -1),
             targetDomain = o.optString("target_domain", ""),
             reason = o.optString("reason", ""),
         )
@@ -345,6 +354,9 @@ data class SmartAiStats(
 enum class AiProposalKind {
     DOMAIN_RULE,
     DNS_PRESET,
+    WORKERS_COUNT,
+    ADBLOCK_TOGGLE,
+    BOOST_TUNNEL,
     ROLLBACK,
 }
 
@@ -365,6 +377,8 @@ data class AiProposedAction(
     val adAction: AiAdAction = AiAdAction.IGNORE,
     val dnsPreset: String = "auto",
     val extraBlockDomains: List<String> = emptyList(),
+    val intParam: Int = 0,
+    val boolParam: Boolean = false,
 )
 
 /** Сообщение во встроенном чате с MRTT Smart AI. */

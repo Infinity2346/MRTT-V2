@@ -494,4 +494,30 @@ class SmartAiScenariosTest {
             weights.delete()
         }
     }
+
+    @Test
+    fun apiJsonImportParsesOpenCodeProviderConfig() {
+        val sample = """
+            {
+              "provider": {
+                "openai": {
+                  "options": {
+                    "baseURL": "https://openminds.one/v1",
+                    "apiKey": "sk-test-demo-key"
+                  },
+                  "models": {
+                    "gpt-6": {"name": "GPT-6"},
+                    "gpt-6-astra": {"name": "GPT-6 Astra"}
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val parsed = SmartAiApiClient.parseConfigJson(sample)
+        assertTrue(parsed != null)
+        assertEquals("https://openminds.one/v1", parsed!!.baseUrl)
+        assertEquals("sk-test-demo-key", parsed.apiKey)
+        assertEquals(2, parsed.availableModels.size)
+        assertEquals("gpt-6", parsed.model)
+    }
 }

@@ -29,6 +29,7 @@ internal class SmartAiStore(context: Context) {
     private val historyFile = File(rootDir, "history.bin")
     private val logsFile = File(rootDir, "logs.bin")
     private val snapshotsFile = File(rootDir, "snapshots.bin")
+    private val apiProvidersFile = File(rootDir, "api_providers.bin")
     val weightsFile = File(rootDir, "domain_net_weights.bin")
 
     private val legacySettingsFile = File(rootDir, "settings.json")
@@ -144,6 +145,26 @@ internal class SmartAiStore(context: Context) {
         for (item in list.take(MAX_SNAPSHOTS)) arr.put(item.toJson())
         writeBinAtomic(snapshotsFile, arr.toString())
         if (legacySnapshotsFile.isFile) runCatching { legacySnapshotsFile.delete() }
+    }
+
+    fun loadApiProviders(): MutableList<AiApiProviderConfig> = synchronized(lock) {
+        val out = mutableListOf<AiApiProviderConfig>()
+        if (!apiProvidersFile.isFile) return out
+        val raw = readCompressedBin(apiProvidersFile) ?: return out
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val cfg = AiApiProviderConfig.fromJson(arr.getJSONObject(i))
+                if (cfg.baseUrl.isNotBlank()) out.add(cfg)
+            }
+        }
+        out
+    }
+
+    fun saveApiProviders(list: List<AiApiProviderConfig>) = synchronized(lock) {
+        val arr = JSONArray()
+        for (item in list) arr.put(item.toJson())
+        writeBinAtomic(apiProvidersFile, arr.toString())
     }
 
     fun clearMemoryAndHistory() = synchronized(lock) {
