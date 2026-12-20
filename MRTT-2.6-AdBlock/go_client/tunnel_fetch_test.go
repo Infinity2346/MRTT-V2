@@ -172,6 +172,20 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 	if err != nil || resp.StatusCode != 200 || string(body) != "routed" {
 		t.Fatalf("unexpected tunneled CONNECT response: status=%d body=%q err=%v", resp.StatusCode, string(body), err)
 	}
+
+	// Verify JSch ProxyHTTP wire format (HTTP/1.0 CONNECT without Host header).
+	jschConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jschConn.Close()
+	jschConn.SetDeadline(deadline)
+	_, _ = fmt.Fprintf(jschConn, "CONNECT 10.77.0.1:8080 HTTP/1.0\r\nProxy-Authorization: Basic %s\r\n\r\n", creds)
+	jbr := bufio.NewReader(jschConn)
+	jStatus, err := jbr.ReadString('\n')
+	if err != nil || !strings.Contains(jStatus, "200") {
+		t.Fatalf("expected 200 for HTTP/1.0 JSch CONNECT, got %q (%v)", jStatus, err)
+	}
 }
 
 func TestDispatcherCountsPacketReadFromTUN(t *testing.T) {

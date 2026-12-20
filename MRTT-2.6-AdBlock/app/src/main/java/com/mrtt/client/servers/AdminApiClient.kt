@@ -67,10 +67,16 @@ object AdminApiClient {
     internal fun pinnedClient(host: String, port: Int, pin: String): OkHttpClient =
         pinnedClient(host, port, pin, null)
 
-    private fun pinnedClient(host: String, port: Int, pin: String, proxy: TunnelProxyConfig?): OkHttpClient {
+    private fun pinnedClient(
+        host: String,
+        port: Int,
+        pin: String,
+        proxy: TunnelProxyConfig?,
+        timeoutSec: Long = if (proxy != null) 12L else 8L,
+    ): OkHttpClient {
         require(pin.startsWith("sha256/")) { "Сертификат сервера не сохранён. Обновите ссылку или сервер." }
         val baseKey = "${endpointKey(host, port)}|$pin"
-        val proxyKey = proxy?.cacheKey ?: "direct"
+        val proxyKey = "${proxy?.cacheKey ?: "direct"}|$timeoutSec"
         clients[baseKey]?.let { (cachedProxyKey, cachedClient) ->
             if (cachedProxyKey == proxyKey) return cachedClient
         }
@@ -94,7 +100,6 @@ object AdminApiClient {
         }
         val sslContext = SSLContext.getInstance("TLS")
         sslContext.init(null, arrayOf(trustManager), null)
-        val timeoutSec = if (proxy != null) 12L else 8L
         val builder = OkHttpClient.Builder()
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier { name, _ -> name.equals(host.removeSurrounding("[", "]"), ignoreCase = true) }
@@ -127,30 +132,28 @@ object AdminApiClient {
     ): Result<T> {
         val pin = pins[endpointKey(host, port)].orEmpty()
         val proxy = TunnelProxy.current()
-        if (proxy != null) {
-            try {
-                return pinnedClient(host, port, pin, proxy).newCall(request).execute().use(parse)
-            } catch (e: Exception) {
-                if (e is SSLException || e !is IOException) {
-                    return Result.Failure(e.readableMessage())
-                }
-                if (e is ConnectException) TunnelProxy.invalidate()
-                // Fallback на прямое подключение: полезно для старых серверов без
-                // разрешения INPUT с mrttraw0, когда белые списки не активны.
+        // Сначала пробуем напрямую (без туннеля): на обычной сети это мгновенно
+        // и работает даже со старыми серверами. Если прямое подключение не прошло
+        // (например, при белых списках) и туннель MRTT активен — идём через туннель.
+        val directTimeout = if (proxy != null) 4L else 8L
+        return try {
+            pinnedClient(host, port, pin, null, directTimeout).newCall(request).execute().use(parse)
+        } catch (directError: Exception) {
+            if (directError is SSLException || directError !is IOException) {
+                return Result.Failure(directError.readableMessage())
+            }
+            if (proxy != null) {
                 return try {
-                    pinnedClient(host, port, pin, null).newCall(request).execute().use(parse)
-                } catch (directError: Exception) {
-                    Result.Failure(directError.readableMessage())
+                    pinnedClient(host, port, pin, proxy, 12L).newCall(request).execute().use(parse)
+                } catch (tunnelError: Exception) {
+                    if (tunnelError is ConnectException) TunnelProxy.invalidate()
+                    Result.Failure("${directError.readableMessage()} | через MRTT: ${tunnelError.readableMessage()}")
                 }
             }
-        }
-        return try {
-            pinnedClient(host, port, pin, null).newCall(request).execute().use(parse)
-        } catch (e: Exception) {
-            val hint = if ((e is ConnectException || e is SocketTimeoutException) && !TunnelManager.running.value) {
+            val hint = if ((directError is ConnectException || directError is SocketTimeoutException) && !TunnelManager.running.value) {
                 " (при белых списках сначала подключитесь к MRTT)"
             } else ""
-            Result.Failure(e.readableMessage() + hint)
+            Result.Failure(directError.readableMessage() + hint)
         }
     }
 

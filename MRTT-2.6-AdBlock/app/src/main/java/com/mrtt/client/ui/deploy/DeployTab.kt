@@ -394,22 +394,22 @@ private class SSHClient(private val session: Session, private val pass: String) 
     }
 }
 
-private fun shouldFallbackSshDirect(error: Exception): Boolean {
+private fun shouldFallbackSshViaTunnel(error: Exception): Boolean {
     if (error.cause is java.io.IOException) return true
     val msg = error.message.orEmpty().lowercase()
-    return msg.contains("proxyhttp") ||
-        msg.contains("proxysocks") ||
-        msg.contains("timeout") ||
+    return msg.contains("timeout") ||
         msg.contains("connect") ||
         msg.contains("socket") ||
-        msg.contains("ioexception")
+        msg.contains("ioexception") ||
+        msg.contains("econnrefused") ||
+        msg.contains("enetunreach") ||
+        msg.contains("ehostunreach")
 }
 
 private fun createSSHSession(context: Context, host: String, user: String, port: Int, auth: SshAuth): Session {
     val authMode = if (auth.usesKey) "SSH-ключ" else "пароль"
     val tunnelProxy = TunnelProxy.current()
-    val viaLabel = if (tunnelProxy != null) ", через MRTT" else ""
-    TunnelManager.addDeployLog("SSH $user@$host:$port ($authMode$viaLabel)…")
+    TunnelManager.addDeployLog("SSH $user@$host:$port ($authMode)…")
     try {
         val jsch = JSch().apply { hostKeyRepository = com.mrtt.client.DeployHostKeys(context) }
         if (auth.usesKey) {
@@ -417,7 +417,7 @@ private fun createSSHSession(context: Context, host: String, user: String, port:
             val passphraseBytes = auth.keyPassphrase.takeIf { it.isNotBlank() }?.toByteArray(Charsets.UTF_8)
             jsch.addIdentity("deploy-key", keyBytes, null, passphraseBytes)
         }
-        fun openSession(proxyConfig: TunnelProxyConfig?): Session {
+        fun openSession(proxyConfig: TunnelProxyConfig?, connectTimeoutMs: Int): Session {
             val session = jsch.getSession(user, host, port)
             if (!auth.usesKey) {
                 session.setPassword(auth.password)
@@ -441,7 +441,7 @@ private fun createSSHSession(context: Context, host: String, user: String, port:
                 put("StrictHostKeyChecking", "yes")
                 put("ServerAliveInterval", "10")
                 put("ServerAliveCountMax", "6")
-                put("ConnectTimeout", "15000")
+                put("ConnectTimeout", connectTimeoutMs.toString())
                 put(
                     "PreferredAuthentications",
                     if (auth.usesKey) "publickey" else "password,keyboard-interactive,publickey"
@@ -449,20 +449,25 @@ private fun createSSHSession(context: Context, host: String, user: String, port:
                 // Старые серверы принимают RSA-ключ только с подписью ssh-rsa.
                 put("PubkeyAcceptedAlgorithms", JSch.getConfig("PubkeyAcceptedAlgorithms") + ",ssh-rsa")
             })
-            session.connect(20000)
+            session.connect(connectTimeoutMs)
             return session
         }
-        val session = if (tunnelProxy != null) {
+        // Сначала пробуем напрямую (без туннеля); если не зашло (белые списки)
+        // и туннель MRTT активен — автоматически переходим на подключение через MRTT.
+        val directTimeoutMs = if (tunnelProxy != null) 5000 else 20000
+        val session = try {
+            openSession(null, directTimeoutMs)
+        } catch (directError: Exception) {
+            if (tunnelProxy == null || !shouldFallbackSshViaTunnel(directError)) throw directError
+            TunnelManager.addDeployLog("SSH напрямую не удалось, пробую через MRTT…")
             try {
-                openSession(tunnelProxy)
-            } catch (e: Exception) {
-                if (!shouldFallbackSshDirect(e)) throw e
+                openSession(tunnelProxy, 20000)
+            } catch (tunnelError: Exception) {
                 TunnelProxy.invalidate()
-                TunnelManager.addDeployLog("SSH через MRTT не удалось, пробую напрямую…")
-                openSession(null)
+                val tMsg = tunnelError.message?.take(160) ?: tunnelError.javaClass.simpleName
+                TunnelManager.addDeployLog("SSH через MRTT не удалось: $tMsg")
+                throw tunnelError
             }
-        } else {
-            openSession(null)
         }
         TunnelManager.addDeployLog("SSH подключено")
         return session
