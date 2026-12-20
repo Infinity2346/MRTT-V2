@@ -24,7 +24,7 @@ type dlReorderSlot struct {
 // dlReorderBuffer reassembles out-of-order TCP/QUIC downlink packets striped
 // across multiple TURN workers by mrtt-server (0xF1 || uint32 seq || IP packet).
 // In-order packets are emitted with zero added latency; lost packets are skipped
-// after dlReorderMaxWait (40ms) or dlReorderMaxAhead (96 packets) so TCP never stalls.
+// after dlReorderMaxWait (25ms) or dlReorderMaxAhead (512 packets) so TCP never stalls.
 type dlReorderBuffer struct {
 	inited   bool
 	nextSeq  uint32

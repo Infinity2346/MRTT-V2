@@ -251,14 +251,15 @@ func TestRawDownlinkSequencedStriping(t *testing.T) {
 	if len(workers[0].sendCh) != 10 || len(workers[1].sendCh) != 10 {
 		t.Fatalf("expected 10/10 even striping across workers, got %d/%d", len(workers[0].sendCh), len(workers[1].sendCh))
 	}
-	// Verify 0xF1 magic and monotonic sequence numbers
-	first := <-workers[0].sendCh
-	second := <-workers[1].sendCh
-	if first[0] != 0xF1 || second[0] != 0xF1 {
-		t.Fatalf("expected 0xF1 reorder magic, got %#x and %#x", first[0], second[0])
-	}
-	if binary.BigEndian.Uint32(first[1:5]) != 0 || binary.BigEndian.Uint32(second[1:5]) != 1 {
-		t.Fatalf("expected seq 0 and 1, got %d and %d",
-			binary.BigEndian.Uint32(first[1:5]), binary.BigEndian.Uint32(second[1:5]))
+	// Verify 0xF1 magic, monotonic sequence numbers, and buffer ownership.
+	for i := 0; i < 20; i++ {
+		framed := <-workers[i%2].sendCh
+		if len(framed) != 5+1300 || framed[0] != 0xF1 {
+			t.Fatalf("packet %d has invalid frame length/magic: len=%d magic=%#x", i, len(framed), framed[0])
+		}
+		if got := binary.BigEndian.Uint32(framed[1:5]); got != uint32(i) {
+			t.Fatalf("packet %d has sequence %d", i, got)
+		}
+		putBuf2048(framed)
 	}
 }
