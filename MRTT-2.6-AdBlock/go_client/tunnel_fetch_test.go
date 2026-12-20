@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -106,6 +108,69 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 	ms, parseErr := strconv.ParseInt(numeric, 10, 64)
 	if err != nil || !found || parseErr != nil || ms < 1 {
 		t.Fatalf("active HTTP ping command returned %q: %v", line, err)
+	}
+
+	proxyQuery, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyQuery.Close()
+	proxyQuery.SetDeadline(deadline)
+	if err := json.NewEncoder(proxyQuery).Encode(map[string]any{"Proxy": true}); err != nil {
+		t.Fatal(err)
+	}
+	var proxyReply tunnelFetchHeader
+	if err := json.NewDecoder(bufio.NewReader(proxyQuery)).Decode(&proxyReply); err != nil {
+		t.Fatal(err)
+	}
+	if proxyReply.Code != 200 || proxyReply.Port <= 0 || proxyReply.Token == "" {
+		t.Fatalf("unexpected proxy query reply: %+v", proxyReply)
+	}
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", proxyReply.Port)
+	unauthConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unauthConn.Close()
+	unauthConn.SetDeadline(deadline)
+	_, _ = io.WriteString(unauthConn, "CONNECT 10.77.0.1:8080 HTTP/1.1\r\nHost: 10.77.0.1:8080\r\n\r\n")
+	unauthStatus, err := bufio.NewReader(unauthConn).ReadString('\n')
+	if err != nil || !strings.Contains(unauthStatus, "407") {
+		t.Fatalf("expected 407 for unauthenticated CONNECT, got %q (%v)", unauthStatus, err)
+	}
+
+	authConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authConn.Close()
+	authConn.SetDeadline(deadline)
+	creds := base64.StdEncoding.EncodeToString([]byte("mrtt:" + proxyReply.Token))
+	_, _ = fmt.Fprintf(authConn, "CONNECT 10.77.0.1:8080 HTTP/1.1\r\nHost: 10.77.0.1:8080\r\nProxy-Authorization: Basic %s\r\n\r\n", creds)
+	br := bufio.NewReader(authConn)
+	connectStatus, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(connectStatus, "200") {
+		t.Fatalf("expected 200 for authenticated CONNECT, got %q (%v)", connectStatus, err)
+	}
+	for {
+		hdr, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr == "\r\n" {
+			break
+		}
+	}
+	_, _ = io.WriteString(authConn, "GET / HTTP/1.1\r\nHost: 10.77.0.1:8080\r\nConnection: close\r\n\r\n")
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != 200 || string(body) != "routed" {
+		t.Fatalf("unexpected tunneled CONNECT response: status=%d body=%q err=%v", resp.StatusCode, string(body), err)
 	}
 }
 

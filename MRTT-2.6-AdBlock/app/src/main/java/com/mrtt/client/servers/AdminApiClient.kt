@@ -3,19 +3,26 @@ package com.mrtt.client
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Credentials
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.X509TrustManager
 
 object AdminApiClient {
@@ -49,7 +56,7 @@ object AdminApiClient {
     }
 
     private val pins = ConcurrentHashMap<Pair<String, Int>, String>()
-    private val clients = ConcurrentHashMap<String, OkHttpClient>()
+    private val clients = ConcurrentHashMap<String, Pair<String, OkHttpClient>>()
 
     private fun endpointKey(host: String, port: Int) = host.trim().removeSurrounding("[", "]").lowercase() to port
 
@@ -57,41 +64,93 @@ object AdminApiClient {
         pins[endpointKey(host, port)] = certPin.trim()
     }
 
-    private fun clientForHost(host: String, port: Int): OkHttpClient =
-        pinnedClient(host, port, pins[endpointKey(host, port)].orEmpty())
+    internal fun pinnedClient(host: String, port: Int, pin: String): OkHttpClient =
+        pinnedClient(host, port, pin, null)
 
-    internal fun pinnedClient(host: String, port: Int, pin: String): OkHttpClient {
+    private fun pinnedClient(host: String, port: Int, pin: String, proxy: TunnelProxyConfig?): OkHttpClient {
         require(pin.startsWith("sha256/")) { "Сертификат сервера не сохранён. Обновите ссылку или сервер." }
-        val cacheKey = "${endpointKey(host, port)}|$pin"
-        return clients.getOrPut(cacheKey) {
-            val expected = Base64.decode(pin.removePrefix("sha256/"), Base64.DEFAULT)
-            require(expected.size == 32)
-            val trustManager = object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                    throw CertificateException("Client certificates are not accepted")
-                }
-
-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                    val certificate = chain?.firstOrNull() ?: throw CertificateException("Server certificate is missing")
-                    certificate.checkValidity()
-                    val actual = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
-                    if (!MessageDigest.isEqual(expected, actual)) {
-                        throw CertificateException("Server certificate does not match saved fingerprint")
-                    }
-                }
-
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        val baseKey = "${endpointKey(host, port)}|$pin"
+        val proxyKey = proxy?.cacheKey ?: "direct"
+        clients[baseKey]?.let { (cachedProxyKey, cachedClient) ->
+            if (cachedProxyKey == proxyKey) return cachedClient
+        }
+        val expected = Base64.decode(pin.removePrefix("sha256/"), Base64.DEFAULT)
+        require(expected.size == 32)
+        val trustManager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                throw CertificateException("Client certificates are not accepted")
             }
-            val sslContext = SSLContext.getInstance("TLS")
-            sslContext.init(null, arrayOf(trustManager), null)
-            OkHttpClient.Builder()
-                .sslSocketFactory(sslContext.socketFactory, trustManager)
-                .hostnameVerifier { name, _ -> name.equals(host.removeSurrounding("[", "]"), ignoreCase = true) }
-                .followRedirects(false)
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(8, TimeUnit.SECONDS)
-                .writeTimeout(8, TimeUnit.SECONDS)
-                .build()
+
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                val certificate = chain?.firstOrNull() ?: throw CertificateException("Server certificate is missing")
+                certificate.checkValidity()
+                val actual = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+                if (!MessageDigest.isEqual(expected, actual)) {
+                    throw CertificateException("Server certificate does not match saved fingerprint")
+                }
+            }
+
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        val sslContext = SSLContext.getInstance("TLS")
+        sslContext.init(null, arrayOf(trustManager), null)
+        val timeoutSec = if (proxy != null) 12L else 8L
+        val builder = OkHttpClient.Builder()
+            .sslSocketFactory(sslContext.socketFactory, trustManager)
+            .hostnameVerifier { name, _ -> name.equals(host.removeSurrounding("[", "]"), ignoreCase = true) }
+            .followRedirects(false)
+            .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+            .readTimeout(timeoutSec, TimeUnit.SECONDS)
+            .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+        if (proxy != null) {
+            builder.proxy(proxy.toJavaProxy())
+            if (proxy.type == Proxy.Type.HTTP && !proxy.password.isNullOrEmpty()) {
+                val credential = Credentials.basic(proxy.username.orEmpty(), proxy.password)
+                builder.proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) null
+                    else response.request.newBuilder()
+                        .header("Proxy-Authorization", credential)
+                        .build()
+                }
+            }
+        }
+        val client = builder.build()
+        clients[baseKey] = proxyKey to client
+        return client
+    }
+
+    private inline fun <T> executeCall(
+        host: String,
+        port: Int,
+        request: Request,
+        parse: (Response) -> Result<T>,
+    ): Result<T> {
+        val pin = pins[endpointKey(host, port)].orEmpty()
+        val proxy = TunnelProxy.current()
+        if (proxy != null) {
+            try {
+                return pinnedClient(host, port, pin, proxy).newCall(request).execute().use(parse)
+            } catch (e: Exception) {
+                if (e is SSLException || e !is IOException) {
+                    return Result.Failure(e.readableMessage())
+                }
+                if (e is ConnectException) TunnelProxy.invalidate()
+                // Fallback на прямое подключение: полезно для старых серверов без
+                // разрешения INPUT с mrttraw0, когда белые списки не активны.
+                return try {
+                    pinnedClient(host, port, pin, null).newCall(request).execute().use(parse)
+                } catch (directError: Exception) {
+                    Result.Failure(directError.readableMessage())
+                }
+            }
+        }
+        return try {
+            pinnedClient(host, port, pin, null).newCall(request).execute().use(parse)
+        } catch (e: Exception) {
+            val hint = if ((e is ConnectException || e is SocketTimeoutException) && !TunnelManager.running.value) {
+                " (при белых списках сначала подключитесь к MRTT)"
+            } else ""
+            Result.Failure(e.readableMessage() + hint)
         }
     }
 
@@ -158,23 +217,20 @@ object AdminApiClient {
 
     suspend fun listPasswords(host: String, port: Int, adminPassword: String): Result<List<AdminPassword>> =
         withContext(Dispatchers.IO) {
-            try {
-                val request = Request.Builder()
-                    .url("${baseUrl(host, port)}/admin/passwords")
-                    .authorize(adminPassword)
-                    .get()
-                    .build()
-                clientForHost(host, port).newCall(request).execute().use { resp ->
-                    val text = resp.body?.string()
-                    if (!resp.isSuccessful) {
-                        return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
-                    }
+            val request = Request.Builder()
+                .url("${baseUrl(host, port)}/admin/passwords")
+                .authorize(adminPassword)
+                .get()
+                .build()
+            executeCall(host, port, request) { resp ->
+                val text = resp.body?.string()
+                if (!resp.isSuccessful) {
+                    Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
+                } else {
                     val arr: JSONArray = JSONObject(text ?: "{}").optJSONArray("passwords") ?: JSONArray()
                     val list = (0 until arr.length()).map { parsePassword(arr.getJSONObject(it)) }
                     Result.Success(list)
                 }
-            } catch (e: Exception) {
-                Result.Failure(e.readableMessage())
             }
         }
 
@@ -187,26 +243,23 @@ object AdminApiClient {
         maxDevices: Int,
         label: String = "",
     ): Result<AdminPassword> = withContext(Dispatchers.IO) {
-        try {
-            val formBuilder = FormBody.Builder()
-                .add("vk_hash", vkHash)
-                .add("days", days.toString())
-                .add("max_devices", maxDevices.toString())
-            if (label.isNotBlank()) formBuilder.add("label", label)
-            val request = Request.Builder()
-                .url("${baseUrl(host, port)}/admin/passwords")
-                .authorize(adminPassword)
-                .post(formBuilder.build())
-                .build()
-            clientForHost(host, port).newCall(request).execute().use { resp ->
-                val text = resp.body?.string()
-                if (!resp.isSuccessful) {
-                    return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
-                }
+        val formBuilder = FormBody.Builder()
+            .add("vk_hash", vkHash)
+            .add("days", days.toString())
+            .add("max_devices", maxDevices.toString())
+        if (label.isNotBlank()) formBuilder.add("label", label)
+        val request = Request.Builder()
+            .url("${baseUrl(host, port)}/admin/passwords")
+            .authorize(adminPassword)
+            .post(formBuilder.build())
+            .build()
+        executeCall(host, port, request) { resp ->
+            val text = resp.body?.string()
+            if (!resp.isSuccessful) {
+                Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
+            } else {
                 Result.Success(parsePassword(JSONObject(text ?: "{}")))
             }
-        } catch (e: Exception) {
-            Result.Failure(e.readableMessage())
         }
     }
 
@@ -225,26 +278,23 @@ object AdminApiClient {
         maxDevices: Int? = null,
         days: Int? = null,
     ): Result<AdminPassword> = withContext(Dispatchers.IO) {
-        try {
-            val formBuilder = FormBody.Builder().add("password", password)
-            label?.let { formBuilder.add("label", it) }
-            vkHash?.let { formBuilder.add("vk_hash", it) }
-            maxDevices?.let { formBuilder.add("max_devices", it.toString()) }
-            days?.let { formBuilder.add("days", it.toString()) }
-            val request = Request.Builder()
-                .url("${baseUrl(host, port)}/admin/passwords/update")
-                .authorize(adminPassword)
-                .post(formBuilder.build())
-                .build()
-            clientForHost(host, port).newCall(request).execute().use { resp ->
-                val text = resp.body?.string()
-                if (!resp.isSuccessful) {
-                    return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
-                }
+        val formBuilder = FormBody.Builder().add("password", password)
+        label?.let { formBuilder.add("label", it) }
+        vkHash?.let { formBuilder.add("vk_hash", it) }
+        maxDevices?.let { formBuilder.add("max_devices", it.toString()) }
+        days?.let { formBuilder.add("days", it.toString()) }
+        val request = Request.Builder()
+            .url("${baseUrl(host, port)}/admin/passwords/update")
+            .authorize(adminPassword)
+            .post(formBuilder.build())
+            .build()
+        executeCall(host, port, request) { resp ->
+            val text = resp.body?.string()
+            if (!resp.isSuccessful) {
+                Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
+            } else {
                 Result.Success(parsePassword(JSONObject(text ?: "{}")))
             }
-        } catch (e: Exception) {
-            Result.Failure(e.readableMessage())
         }
     }
 
@@ -255,22 +305,19 @@ object AdminApiClient {
         path: String,
         password: String,
     ): Result<AdminPassword> = withContext(Dispatchers.IO) {
-        try {
-            val formBody = FormBody.Builder().add("password", password).build()
-            val request = Request.Builder()
-                .url("${baseUrl(host, port)}$path")
-                .authorize(adminPassword)
-                .post(formBody)
-                .build()
-            clientForHost(host, port).newCall(request).execute().use { resp ->
-                val text = resp.body?.string()
-                if (!resp.isSuccessful) {
-                    return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
-                }
+        val formBody = FormBody.Builder().add("password", password).build()
+        val request = Request.Builder()
+            .url("${baseUrl(host, port)}$path")
+            .authorize(adminPassword)
+            .post(formBody)
+            .build()
+        executeCall(host, port, request) { resp ->
+            val text = resp.body?.string()
+            if (!resp.isSuccessful) {
+                Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
+            } else {
                 Result.Success(parsePassword(JSONObject(text ?: "{}")))
             }
-        } catch (e: Exception) {
-            Result.Failure(e.readableMessage())
         }
     }
 
@@ -291,64 +338,56 @@ object AdminApiClient {
         password: String,
         deviceId: String,
     ): Result<AdminPassword> = withContext(Dispatchers.IO) {
-        try {
-            val formBody = FormBody.Builder()
-                .add("password", password)
-                .add("device_id", deviceId)
-                .build()
-            val request = Request.Builder()
-                .url("${baseUrl(host, port)}/admin/passwords/unbind-device")
-                .authorize(adminPassword)
-                .post(formBody)
-                .build()
-            clientForHost(host, port).newCall(request).execute().use { resp ->
-                val text = resp.body?.string()
-                if (!resp.isSuccessful) {
-                    return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
-                }
+        val formBody = FormBody.Builder()
+            .add("password", password)
+            .add("device_id", deviceId)
+            .build()
+        val request = Request.Builder()
+            .url("${baseUrl(host, port)}/admin/passwords/unbind-device")
+            .authorize(adminPassword)
+            .post(formBody)
+            .build()
+        executeCall(host, port, request) { resp ->
+            val text = resp.body?.string()
+            if (!resp.isSuccessful) {
+                Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
+            } else {
                 Result.Success(parsePassword(JSONObject(text ?: "{}")))
             }
-        } catch (e: Exception) {
-            Result.Failure(e.readableMessage())
         }
     }
 
     suspend fun deletePassword(host: String, port: Int, adminPassword: String, password: String): Result<Unit> =
         withContext(Dispatchers.IO) {
-            try {
-                val formBody = FormBody.Builder().add("password", password).build()
-                val request = Request.Builder()
-                    .url("${baseUrl(host, port)}/admin/passwords/delete")
-                    .authorize(adminPassword)
-                    .post(formBody)
-                    .build()
-                clientForHost(host, port).newCall(request).execute().use { resp ->
-                    val text = resp.body?.string()
-                    if (!resp.isSuccessful) {
-                        return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
-                    }
+            val formBody = FormBody.Builder().add("password", password).build()
+            val request = Request.Builder()
+                .url("${baseUrl(host, port)}/admin/passwords/delete")
+                .authorize(adminPassword)
+                .post(formBody)
+                .build()
+            executeCall(host, port, request) { resp ->
+                val text = resp.body?.string()
+                if (!resp.isSuccessful) {
+                    Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
+                } else {
                     Result.Success(Unit)
                 }
-            } catch (e: Exception) {
-                Result.Failure(e.readableMessage())
             }
         }
 
     /** JSON-запрос к разделам управления сервером (группы, правила, прокси); body = null — GET. */
     suspend fun manage(host: String, port: Int, adminPassword: String, path: String, body: JSONObject? = null): Result<JSONObject> =
         withContext(Dispatchers.IO) {
-            try {
-                val builder = Request.Builder().url("${baseUrl(host, port)}$path").authorize(adminPassword)
-                if (body == null) builder.get()
-                else builder.post(body.toString().toRequestBody("application/json".toMediaType()))
-                clientForHost(host, port).newCall(builder.build()).execute().use { resp ->
-                    val text = resp.body?.string()
-                    if (resp.code == 404) return@withContext Result.Failure("Обновите MRTT на сервере: эта функция появилась в новой версии")
-                    if (!resp.isSuccessful) return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
-                    Result.Success(JSONObject(text ?: "{}"))
+            val builder = Request.Builder().url("${baseUrl(host, port)}$path").authorize(adminPassword)
+            if (body == null) builder.get()
+            else builder.post(body.toString().toRequestBody("application/json".toMediaType()))
+            executeCall(host, port, builder.build()) { resp ->
+                val text = resp.body?.string()
+                when {
+                    resp.code == 404 -> Result.Failure("Обновите MRTT на сервере: эта функция появилась в новой версии")
+                    !resp.isSuccessful -> Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
+                    else -> Result.Success(JSONObject(text ?: "{}"))
                 }
-            } catch (e: Exception) {
-                Result.Failure(e.readableMessage())
             }
         }
 }

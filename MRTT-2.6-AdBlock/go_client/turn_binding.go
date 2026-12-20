@@ -37,8 +37,9 @@ type turnBinding struct {
 	lastSyncKey   string
 	client        *http.Client
 	relayClient   *http.Client
-	tp            *TurnParams
-	peerAddr      *net.UDPAddr
+	tp                 *TurnParams
+	peerAddr           *net.UDPAddr
+	directBlockedUntil time.Time
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
@@ -455,27 +456,36 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	grant := b.grant
 	payload.AltProvider, payload.AltGrant = b.altProvider, b.altGrant
 	hasBootstrap := b.tp != nil && b.peerAddr != nil
+	skipDirect := b.dns == nil && (hasBootstrap || b.relayEndpoint != "") && time.Now().Before(b.directBlockedUntil)
 	b.mu.Unlock()
 	body, _ := json.Marshal(payload)
-	reqCtx := ctx
-	var directCancel context.CancelFunc
-	if b.dns == nil && (hasBootstrap || b.relayEndpoint != "") {
-		// Short direct HTTPS probe so whitelist networks fail over quickly
-		// to the free anonymous VK Teams TURN bootstrap (or relay) without MDTT.
-		reqCtx, directCancel = context.WithTimeout(ctx, 4*time.Second)
-	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
+
+	var resp *http.Response
+	var err error
+	if skipDirect {
+		err = errors.New("direct HTTPS skipped (recently blocked)")
+	} else {
+		reqCtx := ctx
+		var directCancel context.CancelFunc
+		if b.dns == nil && (hasBootstrap || b.relayEndpoint != "") {
+			// Short direct HTTPS probe so whitelist networks fail over quickly
+			// to Yandex Beacon / VK Teams TURN bootstrap (or relay) without MDTT.
+			reqCtx, directCancel = context.WithTimeout(ctx, 2500*time.Millisecond)
+		}
+		var req *http.Request
+		req, err = http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			if directCancel != nil {
+				directCancel()
+			}
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+grant)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = b.client.Do(req)
 		if directCancel != nil {
 			directCancel()
 		}
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+grant)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
-	if directCancel != nil {
-		directCancel()
 	}
 	// Fallback 1: optional HTTPS relay URL if configured.
 	if err != nil && b.dns == nil && b.relayEndpoint != "" && b.relayClient != nil && ctx.Err() == nil {
@@ -483,16 +493,24 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 			relayReq.Header.Set("Authorization", "Bearer "+grant)
 			relayReq.Header.Set("Content-Type", "application/json")
 			if rResp, rDoErr := b.relayClient.Do(relayReq); rDoErr == nil {
+				b.mu.Lock()
+				b.directBlockedUntil = time.Now().Add(3 * time.Minute)
+				b.mu.Unlock()
 				return rResp, nil
 			}
 		}
 	}
 	// Fallback 2 (zero-config, free, no MDTT, no domains/registrations):
-	// race Direct UDP RTP-obfs (:56000) and anonymous VK Teams TURN (:56000).
+	// race Yandex Beacon, Direct UDP RTP-obfs (:56000) and anonymous VK Teams TURN (:56000).
 	if err != nil && b.dns == nil && hasBootstrap && ctx.Err() == nil {
-		if bResp, bErr := b.requestViaBootstrapCascade(ctx, grant, body); bErr == nil {
+		bResp, bErr := b.requestViaBootstrapCascade(ctx, grant, body)
+		if bErr == nil {
+			b.mu.Lock()
+			b.directBlockedUntil = time.Now().Add(3 * time.Minute)
+			b.mu.Unlock()
 			return bResp, nil
 		}
+		fmt.Printf("[TURN] Резервный bootstrap (без MDTT) не удался: %v\n", bErr)
 	}
 	if b.dns != nil && ctx.Err() == nil {
 		if err != nil {

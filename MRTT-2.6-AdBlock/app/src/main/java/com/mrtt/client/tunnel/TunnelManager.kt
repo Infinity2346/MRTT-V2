@@ -95,6 +95,25 @@ object TunnelManager {
     @Volatile
     internal var serviceHttpSocket: String? = null
         private set
+
+    internal data class ActiveSocksEndpoint(
+        val host: String,
+        val port: Int,
+        val username: String?,
+        val password: String?,
+    )
+
+    internal fun activeSocksEndpoint(): ActiveSocksEndpoint? {
+        if (!running.value) return null
+        val p = currentParams ?: return null
+        if (!p.isSocksMode || p.isRawTunMode) return null
+        return ActiveSocksEndpoint(
+            host = "127.0.0.1",
+            port = p.socksPort,
+            username = if (p.socksAuthEnabled) p.socksUsername else null,
+            password = if (p.socksAuthEnabled) p.socksPassword else null,
+        )
+    }
     @Volatile
     internal var activeProviderLabel: String? = null
         private set

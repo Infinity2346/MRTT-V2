@@ -95,3 +95,36 @@ func TestYandexBeaconConnectLifecycle(t *testing.T) {
 		t.Fatalf("uploaded blob failed decrypt: %v", err)
 	}
 }
+
+func TestYandexBeaconUploadRetriesTransientErrors(t *testing.T) {
+	var attempts int
+	var diskSrv *httptest.Server
+	diskSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/resources/upload":
+			attempts++
+			if attempts == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			writeAdminJSON(w, http.StatusOK, map[string]any{"href": diskSrv.URL + "/put-target"})
+		case r.Method == http.MethodPut && r.URL.Path == "/put-target":
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer diskSrv.Close()
+
+	m := &yandexBeaconManager{
+		configPath: filepath.Join(t.TempDir(), "yandex-beacon.json"),
+		apiBase:    diskSrv.URL,
+		httpClient: diskSrv.Client(),
+	}
+	if err := m.uploadBlob(context.Background(), "y0_tok", "disk:/mrtt_b/b.bin", []byte("encrypted")); err != nil {
+		t.Fatalf("expected uploadBlob retry to succeed, got: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts)
+	}
+}

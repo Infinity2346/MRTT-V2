@@ -39,6 +39,8 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.ProxyHTTP
+import com.jcraft.jsch.ProxySOCKS5
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SftpException
 import com.mrtt.client.DeployManager
@@ -46,6 +48,8 @@ import com.mrtt.client.ManagedServer
 import com.mrtt.client.ServersStore
 import com.mrtt.client.SettingsStore
 import com.mrtt.client.TunnelManager
+import com.mrtt.client.TunnelProxy
+import com.mrtt.client.TunnelProxyConfig
 import com.mrtt.client.MRTTColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
@@ -390,9 +394,22 @@ private class SSHClient(private val session: Session, private val pass: String) 
     }
 }
 
+private fun shouldFallbackSshDirect(error: Exception): Boolean {
+    if (error.cause is java.io.IOException) return true
+    val msg = error.message.orEmpty().lowercase()
+    return msg.contains("proxyhttp") ||
+        msg.contains("proxysocks") ||
+        msg.contains("timeout") ||
+        msg.contains("connect") ||
+        msg.contains("socket") ||
+        msg.contains("ioexception")
+}
+
 private fun createSSHSession(context: Context, host: String, user: String, port: Int, auth: SshAuth): Session {
     val authMode = if (auth.usesKey) "SSH-ключ" else "пароль"
-    TunnelManager.addDeployLog("SSH $user@$host:$port ($authMode)…")
+    val tunnelProxy = TunnelProxy.current()
+    val viaLabel = if (tunnelProxy != null) ", через MRTT" else ""
+    TunnelManager.addDeployLog("SSH $user@$host:$port ($authMode$viaLabel)…")
     try {
         val jsch = JSch().apply { hostKeyRepository = com.mrtt.client.DeployHostKeys(context) }
         if (auth.usesKey) {
@@ -400,23 +417,53 @@ private fun createSSHSession(context: Context, host: String, user: String, port:
             val passphraseBytes = auth.keyPassphrase.takeIf { it.isNotBlank() }?.toByteArray(Charsets.UTF_8)
             jsch.addIdentity("deploy-key", keyBytes, null, passphraseBytes)
         }
-        val session = jsch.getSession(user, host, port)
-        if (!auth.usesKey) {
-            session.setPassword(auth.password)
+        fun openSession(proxyConfig: TunnelProxyConfig?): Session {
+            val session = jsch.getSession(user, host, port)
+            if (!auth.usesKey) {
+                session.setPassword(auth.password)
+            }
+            if (proxyConfig != null) {
+                val jschProxy: com.jcraft.jsch.Proxy = when (proxyConfig.type) {
+                    java.net.Proxy.Type.SOCKS -> ProxySOCKS5(proxyConfig.host, proxyConfig.port).apply {
+                        if (!proxyConfig.username.isNullOrEmpty() || !proxyConfig.password.isNullOrEmpty()) {
+                            setUserPasswd(proxyConfig.username.orEmpty(), proxyConfig.password.orEmpty())
+                        }
+                    }
+                    else -> ProxyHTTP(proxyConfig.host, proxyConfig.port).apply {
+                        if (!proxyConfig.username.isNullOrEmpty() || !proxyConfig.password.isNullOrEmpty()) {
+                            setUserPasswd(proxyConfig.username.orEmpty(), proxyConfig.password.orEmpty())
+                        }
+                    }
+                }
+                session.setProxy(jschProxy)
+            }
+            session.setConfig(Properties().apply {
+                put("StrictHostKeyChecking", "yes")
+                put("ServerAliveInterval", "10")
+                put("ServerAliveCountMax", "6")
+                put("ConnectTimeout", "15000")
+                put(
+                    "PreferredAuthentications",
+                    if (auth.usesKey) "publickey" else "password,keyboard-interactive,publickey"
+                )
+                // Старые серверы принимают RSA-ключ только с подписью ssh-rsa.
+                put("PubkeyAcceptedAlgorithms", JSch.getConfig("PubkeyAcceptedAlgorithms") + ",ssh-rsa")
+            })
+            session.connect(20000)
+            return session
         }
-        session.setConfig(Properties().apply {
-            put("StrictHostKeyChecking", "yes")
-            put("ServerAliveInterval", "10")
-            put("ServerAliveCountMax", "6")
-            put("ConnectTimeout", "15000")
-            put(
-                "PreferredAuthentications",
-                if (auth.usesKey) "publickey" else "password,keyboard-interactive,publickey"
-            )
-            // Старые серверы принимают RSA-ключ только с подписью ssh-rsa.
-            put("PubkeyAcceptedAlgorithms", JSch.getConfig("PubkeyAcceptedAlgorithms") + ",ssh-rsa")
-        })
-        session.connect(20000)
+        val session = if (tunnelProxy != null) {
+            try {
+                openSession(tunnelProxy)
+            } catch (e: Exception) {
+                if (!shouldFallbackSshDirect(e)) throw e
+                TunnelProxy.invalidate()
+                TunnelManager.addDeployLog("SSH через MRTT не удалось, пробую напрямую…")
+                openSession(null)
+            }
+        } else {
+            openSession(null)
+        }
         TunnelManager.addDeployLog("SSH подключено")
         return session
     } catch (e: Exception) {

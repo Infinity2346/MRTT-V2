@@ -460,6 +460,7 @@ func main() {
 	// существующие WG-пути (56000/-listen-direct).
 	var router *rawRouter
 	{
+		configureRawHostAllowedTCPPorts(*adminListen, *noWeb)
 		routeLock, err := lockServerFile(lockPrefix + "tun-routes")
 		if err != nil {
 			log.Fatalf("[RAW] блокировка настройки подсети: %v", err)

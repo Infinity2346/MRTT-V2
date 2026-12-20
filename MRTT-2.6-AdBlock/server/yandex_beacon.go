@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	yandexDiskAPIBase    = "https://cloud-api.yandex.net/v1/disk"
-	yandexBeaconAAD      = "mrtt-yandex-beacon-v1"
-	yandexBeaconInterval = 3 * time.Minute
-	yandexBeaconPoolSize = 6
+	yandexDiskAPIBase      = "https://cloud-api.yandex.net/v1/disk"
+	yandexBeaconAAD        = "mrtt-yandex-beacon-v1"
+	yandexBeaconInterval   = 2 * time.Minute
+	yandexBeaconRetryDelay = 20 * time.Second
+	yandexBeaconPoolSize   = 6
+	yandexBeaconUserAgent  = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 )
 
 type yandexBeaconEntry struct {
@@ -211,21 +213,30 @@ func (m *yandexBeaconManager) startLoop() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelLoop = cancel
+	needsImmediate := m.state.UpdatedAt == 0 || time.Since(time.Unix(m.state.UpdatedAt, 0)) > time.Minute || m.state.LastError != ""
 	m.mu.Unlock()
 
 	go func() {
-		ticker := time.NewTicker(yandexBeaconInterval)
-		defer ticker.Stop()
+		nextDelay := yandexBeaconInterval
+		if needsImmediate {
+			nextDelay = 2 * time.Second
+		}
+		timer := time.NewTimer(nextDelay)
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				rCtx, rCancel := context.WithTimeout(ctx, 25*time.Second)
-				if err := m.refreshOnce(rCtx); err != nil {
-					log.Printf("[BEACON] Ошибка автообновления Яндекс Маяка: %v", err)
-				}
+				err := m.refreshOnce(rCtx)
 				rCancel()
+				if err != nil {
+					log.Printf("[BEACON] Ошибка автообновления Яндекс Маяка (повтор через %v): %v", yandexBeaconRetryDelay, err)
+					timer.Reset(yandexBeaconRetryDelay)
+				} else {
+					timer.Reset(yandexBeaconInterval)
+				}
 			}
 		}
 	}()
@@ -249,7 +260,8 @@ func (m *yandexBeaconManager) fetchBootstrapPool(ctx context.Context) ([]binding
 		return nil, errors.New("на сервере не привязан ни один аккаунт MAX или VK")
 	}
 	// Prefer MAX first, then VK; collect up to yandexBeaconPoolSize unique starter
-	// TURN credentials so 100 simultaneous users never collide on one TURN quota.
+	// TURN credentials in parallel so 100 simultaneous users never collide on one
+	// TURN quota and refresh finishes well within the Yandex upload timeout.
 	var ordered []bindingGrant
 	for _, pref := range []string{"max", "vk"} {
 		for _, g := range candidates {
@@ -258,28 +270,43 @@ func (m *yandexBeaconManager) fetchBootstrapPool(ctx context.Context) ([]binding
 			}
 		}
 	}
+	poolCtx, poolCancel := context.WithTimeout(ctx, 12*time.Second)
+	defer poolCancel()
+
+	type slotResult struct {
+		lease bindingLease
+		err   error
+	}
+	results := make([]slotResult, yandexBeaconPoolSize)
+	var wg sync.WaitGroup
+	for slot := 0; slot < yandexBeaconPoolSize; slot++ {
+		wg.Add(1)
+		g := ordered[slot%len(ordered)]
+		g.callSlot = slot
+		go func(idx int, grant bindingGrant) {
+			defer wg.Done()
+			lease, lErr := m.accountProvider.lease(poolCtx, grant)
+			results[idx] = slotResult{lease: lease, err: lErr}
+		}(slot, g)
+	}
+	wg.Wait()
+
 	var leases []bindingLease
 	seenUsers := make(map[string]struct{}, yandexBeaconPoolSize)
 	var lastErr error
-	for slot := 0; slot < yandexBeaconPoolSize && len(leases) < yandexBeaconPoolSize; slot++ {
-		g := ordered[slot%len(ordered)]
-		g.callSlot = slot
-		lease, lErr := m.accountProvider.lease(ctx, g)
-		if lErr != nil {
-			lastErr = lErr
-			if len(leases) > 0 {
-				break
-			}
+	for _, r := range results {
+		if r.err != nil {
+			lastErr = r.err
 			continue
 		}
-		if len(lease.URLs) == 0 || lease.Username == "" {
+		if len(r.lease.URLs) == 0 || r.lease.Username == "" {
 			continue
 		}
-		if _, dup := seenUsers[lease.Username]; dup {
+		if _, dup := seenUsers[r.lease.Username]; dup {
 			continue
 		}
-		seenUsers[lease.Username] = struct{}{}
-		leases = append(leases, lease)
+		seenUsers[r.lease.Username] = struct{}{}
+		leases = append(leases, r.lease)
 	}
 	if len(leases) == 0 {
 		if lastErr == nil {
@@ -318,38 +345,68 @@ func (m *yandexBeaconManager) diskReq(ctx context.Context, method, token, endpoi
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", yandexBeaconUserAgent)
 	if token != "" {
 		req.Header.Set("Authorization", "OAuth "+token)
 	}
 	return m.httpClient.Do(req)
 }
 
-func (m *yandexBeaconManager) uploadBlob(ctx context.Context, token, remotePath string, data []byte) error {
+func (m *yandexBeaconManager) uploadBlobOnce(ctx context.Context, token, remotePath string, data []byte) (int, error) {
 	upURL := fmt.Sprintf("%s/resources/upload?path=%s&overwrite=true", m.apiBase, url.QueryEscape(remotePath))
 	resp, err := m.diskReq(ctx, http.MethodGet, token, upURL, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("yandex upload href HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return resp.StatusCode, fmt.Errorf("yandex upload href HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var parsed struct {
 		Href string `json:"href"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil || parsed.Href == "" {
-		return errors.New("yandex upload href missing")
+		return http.StatusBadGateway, errors.New("yandex upload href missing")
 	}
 	putResp, err := m.diskReq(ctx, http.MethodPut, "", parsed.Href, bytes.NewReader(data))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer putResp.Body.Close()
 	if putResp.StatusCode < 200 || putResp.StatusCode >= 300 {
-		return fmt.Errorf("yandex upload PUT HTTP %d", putResp.StatusCode)
+		return putResp.StatusCode, fmt.Errorf("yandex upload PUT HTTP %d", putResp.StatusCode)
 	}
-	return nil
+	return putResp.StatusCode, nil
+}
+
+func (m *yandexBeaconManager) uploadBlob(ctx context.Context, token, remotePath string, data []byte) error {
+	backoffs := []time.Duration{0, 300 * time.Millisecond, 800 * time.Millisecond}
+	var lastErr error
+	for _, wait := range backoffs {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if lastErr != nil {
+					return lastErr
+				}
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		status, err := m.uploadBlobOnce(ctx, token, remotePath, data)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		// Do not retry permanent auth/client errors.
+		if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusBadRequest || ctx.Err() != nil {
+			break
+		}
+	}
+	return lastErr
 }
 
 func (m *yandexBeaconManager) connect(ctx context.Context, rawToken string) error {
@@ -414,7 +471,12 @@ func (m *yandexBeaconManager) connect(ctx context.Context, rawToken string) erro
 	}
 
 	// 2. Build and upload initial encrypted beacon blob (pool of up to 6 starter TURN creds).
-	leases, _ := m.fetchBootstrapPool(ctx)
+	leases, poolErr := m.fetchBootstrapPool(ctx)
+	initialErr := ""
+	if poolErr != nil && m.accountProvider != nil {
+		initialErr = poolErr.Error()
+		log.Printf("[BEACON] Первичный сбор пула TURN не удался (повторим в фоне): %v", poolErr)
+	}
 	payload := buildBeaconPayload(leases)
 	blob, err := encryptBeaconPayload(beaconKey, payload)
 	if err != nil {
@@ -457,6 +519,7 @@ func (m *yandexBeaconManager) connect(ctx context.Context, rawToken string) erro
 		PublicURL:  meta.PublicURL,
 		BeaconKey:  beaconKey,
 		UpdatedAt:  time.Now().Unix(),
+		LastError:  initialErr,
 	}
 	saveErr := m.saveLocked()
 	m.mu.Unlock()
