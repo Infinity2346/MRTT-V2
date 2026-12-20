@@ -131,7 +131,13 @@ class SmartAiScenariosTest {
         assertEquals(AiAdAction.BLOCK, d.adAction)
         assertTrue(d.shouldAutoBlockAd)
 
-        val feats = net.extractFeatures(domain, inRuLists = true, inAdBlock = false, inBypass = false)
+        val feats = OnDeviceDomainNet.Features(
+            domain = domain,
+            inRuLists = true,
+            inAdBlockLists = false,
+            inAdBlockAllow = false,
+            inBypassRoutes = false,
+        )
         repeat(8) {
             net.trainOnline(feats, d.trainTargetRussian, d.trainTargetAd, d.trainTargetMedia, d.trainTargetDirect, 0.12f)
         }
@@ -439,7 +445,13 @@ class SmartAiScenariosTest {
         val t0 = System.nanoTime()
         repeat(1000) { i ->
             val dom = if (i % 3 == 0) "an.yandex.ru" else "site$i.ru"
-            val feats = net.extractFeatures(dom, inRuLists = true, inAdBlock = false, inBypass = false)
+            val feats = OnDeviceDomainNet.Features(
+                domain = dom,
+                inRuLists = true,
+                inAdBlockLists = false,
+                inAdBlockAllow = false,
+                inBypassRoutes = false,
+            )
             net.predict(feats)
             SmartAiTrafficGuardian.evaluateScenario(
                 SmartAiTrafficGuardian.LiveTrafficSignal(
