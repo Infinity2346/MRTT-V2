@@ -312,7 +312,7 @@ object SmartAiEngine {
             val isProtectedForeign = PROTECTED_NEVER_BYPASS.any { domain == it || domain.endsWith(".$it") } || isGeoAi
             val isMediaGuess = !adSig.isAd && pred.pMedia >= 0.55f
 
-            val currentGlobalDns = runCatching { settingsStore.goDns.first() }.getOrDefault("auto")
+            val currentGlobalDns = runCatching { settingsStore.goDnsPreset.first() }.getOrDefault("auto")
             val raced = if (cfg.smartDnsEnabled) {
                 SmartAiDnsRacer.pickFastestDnsForDomain(
                     domain = domain,
