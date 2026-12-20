@@ -314,7 +314,113 @@ func observeSmartAITLSSNI(pkt []byte) {
 	}
 	if sni := extractTLSSNI(pkt); sni != "" {
 		observeSmartAIDomain(sni, false)
+		return
 	}
+	if host := extractHTTPHost(pkt); host != "" {
+		observeSmartAIDomain(host, false)
+		return
+	}
+	if svc := identifyServiceByIP(pkt); svc != "" {
+		observeSmartAIDomain(svc, false)
+	}
+}
+
+// extractHTTPHost extracts the Host header from plaintext IPv4/TCP HTTP requests (port 80/8080).
+func extractHTTPHost(p []byte) string {
+	if len(p) < 56 || p[0]>>4 != 4 || p[9] != 6 {
+		return ""
+	}
+	ipLen := int(p[0]&0x0f) * 4
+	if ipLen < 20 || len(p) < ipLen+20 {
+		return ""
+	}
+	dstPort := binary.BigEndian.Uint16(p[ipLen+2 : ipLen+4])
+	if dstPort != 80 && dstPort != 8080 {
+		return ""
+	}
+	tcpLen := int(p[ipLen+12]>>4) * 4
+	if tcpLen < 20 || len(p) <= ipLen+tcpLen+16 {
+		return ""
+	}
+	payload := string(p[ipLen+tcpLen : min(len(p), ipLen+tcpLen+512)])
+	idx := strings.Index(strings.ToLower(payload), "\r\nhost:")
+	if idx < 0 {
+		return ""
+	}
+	rest := payload[idx+7:]
+	if end := strings.IndexAny(rest, "\r\n"); end >= 0 {
+		rest = rest[:end]
+	}
+	host := strings.ToLower(strings.TrimSpace(rest))
+	if colon := strings.IndexByte(host, ':'); colon > 0 {
+		host = host[:colon]
+	}
+	if len(host) >= 4 && len(host) <= 253 && strings.Contains(host, ".") {
+		return host
+	}
+	return ""
+}
+
+type ipServicePrefix struct {
+	net  uint32
+	mask uint32
+	host string
+}
+
+var knownIPServices = []ipServicePrefix{
+	// Telegram MTProto / DC ranges
+	{0x959aa000, 0xfffff000, "telegram.org"}, // 149.154.160.0/20
+	{0x5b6c0400, 0xfffffc00, "telegram.org"}, // 91.108.4.0/22
+	{0x5b6c0800, 0xfffffc00, "telegram.org"}, // 91.108.8.0/22
+	{0x5b6c0c00, 0xfffffc00, "telegram.org"}, // 91.108.12.0/22
+	{0x5b6c1000, 0xfffffc00, "telegram.org"}, // 91.108.16.0/22
+	{0x5b6c3800, 0xfffffc00, "telegram.org"}, // 91.108.56.0/22
+	// Yandex
+	{0x05ffff00, 0xffffff00, "yandex.ru"}, // 5.255.255.0/24
+	{0x4d580000, 0xffffc000, "yandex.ru"}, // 77.88.0.0/18
+	{0x57fafa00, 0xffffff00, "yandex.ru"}, // 87.250.250.0/24
+	{0x5d9e8600, 0xffffff00, "yandex.ru"}, // 93.158.134.0/24
+	{0xd5b4c100, 0xffffff00, "yandex.ru"}, // 213.180.193.0/24
+	{0xd5b4cc00, 0xffffff00, "yandex.ru"}, // 213.180.204.0/24
+	// VK / Mail.ru
+	{0x57f08000, 0xffffc000, "vk.com"}, // 87.240.128.0/18
+	{0x5f8ec000, 0xfffff000, "vk.com"}, // 95.142.192.0/20
+	{0xd9458000, 0xfffff000, "mail.ru"}, // 217.69.128.0/20
+	// Google / YouTube / QUIC
+	{0x8efa0000, 0xfffe0000, "google.com"}, // 142.250.0.0/15
+	{0xacd90000, 0xffff0000, "google.com"}, // 172.217.0.0/16
+	{0xd83ac000, 0xffffe000, "google.com"}, // 216.58.192.0/19
+	{0x4a7d0000, 0xffff0000, "google.com"}, // 74.125.0.0/16
+	// Meta / Instagram / WhatsApp
+	{0x1f0d4000, 0xffffc000, "instagram.com"}, // 31.13.64.0/18
+	{0x9df00000, 0xffff0000, "instagram.com"}, // 157.240.0.0/16
+	// Discord
+	{0xa29f8000, 0xfffff000, "discord.com"}, // 162.159.128.0/20
+	// Roblox
+	{0x80740000, 0xffff8000, "roblox.com"}, // 128.116.0.0/17
+	// Steam / Valve
+	{0x9b85e000, 0xffffe000, "steampowered.com"}, // 155.133.224.0/19
+	{0xa2fec000, 0xfffff800, "steampowered.com"}, // 162.254.192.0/21
+	// Ozon / Wildberries / Sber / Gosuslugi
+	{0xb949c000, 0xfffffc00, "ozon.ru"},       // 185.73.192.0/22
+	{0xb9935000, 0xfffffc00, "wildberries.ru"}, // 185.147.80.0/22
+	{0xb99d6000, 0xfffffc00, "sberbank.ru"},   // 185.157.96.0/22
+	{0x6dcf0000, 0xfffff000, "gosuslugi.ru"},  // 109.207.0.0/20
+}
+
+// identifyServiceByIP maps destination IPv4 packets (including QUIC UDP:443 & MTProto)
+// to known major services when neither DNS nor TLS ClientHello SNI was seen.
+func identifyServiceByIP(p []byte) string {
+	if len(p) < 20 || p[0]>>4 != 4 {
+		return ""
+	}
+	dst := binary.BigEndian.Uint32(p[16:20])
+	for _, entry := range knownIPServices {
+		if (dst & entry.mask) == entry.net {
+			return entry.host
+		}
+	}
+	return ""
 }
 
 func (f *AdFilter) refresh() bool {

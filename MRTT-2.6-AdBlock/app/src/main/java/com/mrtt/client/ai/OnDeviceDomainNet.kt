@@ -1,8 +1,13 @@
 package com.mrtt.client
 
-import org.json.JSONArray
-import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import kotlin.math.exp
 import kotlin.math.ln
 
@@ -323,44 +328,62 @@ internal class OnDeviceDomainNet(private val weightsFile: File) {
     private fun saveWeightsLocked() {
         runCatching {
             weightsFile.parentFile?.mkdirs()
-            val root = JSONObject()
-                .put("version", 1)
-                .put("steps", trainingSteps)
-                .put("w1", floatArrayToJson(w1))
-                .put("b1", floatArrayToJson(b1))
-                .put("w2", floatArrayToJson(w2))
-                .put("b2", floatArrayToJson(b2))
+            val bytes = ByteArrayOutputStream().use { bos ->
+                GZIPOutputStream(bos).use { gz ->
+                    DataOutputStream(gz).use { out ->
+                        out.writeInt(0x4D525457) // "MRTW"
+                        out.writeInt(1)
+                        out.writeInt(trainingSteps)
+                        writeFloatArray(out, w1)
+                        writeFloatArray(out, b1)
+                        writeFloatArray(out, w2)
+                        writeFloatArray(out, b2)
+                    }
+                }
+                bos.toByteArray()
+            }
             val tmp = File(weightsFile.parentFile, "${weightsFile.name}.tmp")
-            tmp.writeText(root.toString())
-            tmp.renameTo(weightsFile)
+            FileOutputStream(tmp).use { it.write(bytes) }
+            if (!tmp.renameTo(weightsFile)) {
+                weightsFile.writeBytes(bytes)
+                tmp.delete()
+            }
         }
     }
 
     private fun loadWeights(): Boolean {
         if (!weightsFile.isFile) return false
         return runCatching {
-            val root = JSONObject(weightsFile.readText())
-            if (root.optInt("version") != 1) return false
-            val lw1 = jsonToFloatArray(root.getJSONArray("w1"), w1.size) ?: return false
-            val lb1 = jsonToFloatArray(root.getJSONArray("b1"), b1.size) ?: return false
-            val lw2 = jsonToFloatArray(root.getJSONArray("w2"), w2.size) ?: return false
-            val lb2 = jsonToFloatArray(root.getJSONArray("b2"), b2.size) ?: return false
-            lw1.copyInto(w1)
-            lb1.copyInto(b1)
-            lw2.copyInto(w2)
-            lb2.copyInto(b2)
-            trainingSteps = root.optInt("steps", 0)
-            true
+            FileInputStream(weightsFile).use { fis ->
+                GZIPInputStream(fis).use { gz ->
+                    DataInputStream(gz).use { inp ->
+                        if (inp.readInt() != 0x4D525457) return false
+                        if (inp.readInt() != 1) return false
+                        val steps = inp.readInt()
+                        val lw1 = readFloatArray(inp, w1.size) ?: return false
+                        val lb1 = readFloatArray(inp, b1.size) ?: return false
+                        val lw2 = readFloatArray(inp, w2.size) ?: return false
+                        val lb2 = readFloatArray(inp, b2.size) ?: return false
+                        lw1.copyInto(w1)
+                        lb1.copyInto(b1)
+                        lw2.copyInto(w2)
+                        lb2.copyInto(b2)
+                        trainingSteps = steps
+                        true
+                    }
+                }
+            }
         }.getOrDefault(false)
     }
 
-    private fun floatArrayToJson(arr: FloatArray): JSONArray = JSONArray().apply {
-        for (v in arr) put(v.toDouble())
+    private fun writeFloatArray(out: DataOutputStream, arr: FloatArray) {
+        out.writeInt(arr.size)
+        for (v in arr) out.writeFloat(v)
     }
 
-    private fun jsonToFloatArray(arr: JSONArray, expectedSize: Int): FloatArray? {
-        if (arr.length() != expectedSize) return null
-        return FloatArray(expectedSize) { arr.optDouble(it, 0.0).toFloat() }
+    private fun readFloatArray(inp: DataInputStream, expectedSize: Int): FloatArray? {
+        if (inp.readInt() != expectedSize) return null
+        return FloatArray(expectedSize) { inp.readFloat() }
     }
 
     private fun sigmoid(z: Float): Float = (1.0 / (1.0 + exp(-z.coerceIn(-18f, 18f).toDouble()))).toFloat()

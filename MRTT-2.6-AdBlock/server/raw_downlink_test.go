@@ -224,10 +224,10 @@ func TestRawDownlinkOrderedEvictsStaleEmptyWorkerAndRotatesBulk(t *testing.T) {
 		t.Fatal("expected stale empty worker to be evicted in favor of live worker")
 	}
 
-	// Both workers live: sustained bulk (>512 KB) rotates when queue is empty.
+	// Both workers live: sustained bulk (>4 MB) rotates when queue is empty.
 	workers[0].noteRx(time.Now())
 	seen := map[*downlinkWorker]int{}
-	for i := 0; i < 600; i++ {
+	for i := 0; i < 3500; i++ {
 		w := orderedDownlinkWorker(cs, key, now, 1300)
 		seen[w]++
 	}

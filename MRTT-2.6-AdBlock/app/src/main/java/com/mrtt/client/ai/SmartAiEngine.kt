@@ -415,6 +415,7 @@ object SmartAiEngine {
                     targetMedia = decision.trainTargetMedia,
                     targetDirect = decision.trainTargetDirect,
                     learningRate = 0.04f,
+                    epochs = 1,
                 )
             }
         }
@@ -540,7 +541,7 @@ object SmartAiEngine {
             historyList.add(0, record)
             if (historyList.size > 500) historyList.subList(500, historyList.size).clear()
             val nowMs = SystemClock.elapsedRealtime()
-            if (!allowAutoApply || nowMs - lastDiskSaveMs >= 1500L) {
+            if (!allowAutoApply || nowMs - lastDiskSaveMs >= 4000L) {
                 store.saveMemory(memoryMap)
                 store.saveHistory(historyList)
                 lastDiskSaveMs = nowMs
@@ -881,6 +882,22 @@ object SmartAiEngine {
         _chatMessages.value = emptyList()
     }
 
+    fun observeLiveAppPackage(context: Context, packageName: String) {
+        if (!_settings.value.enabled) return
+        val match = GameSignatureEngine.matchPackage(packageName)
+        if (match.isGame) {
+            SmartAiTrafficGuardian.activateGameMode()
+            appendLog(AiLogCategory.ROUTING, packageName, "Включён игровой режим по Android-пакету", match.label)
+        }
+    }
+
+    suspend fun runVpsSelfCheck(context: Context): String {
+        ensureInitialized(context)
+        val rep = SmartAiVpsMonitor.inspectServer(context)
+        appendLog(AiLogCategory.SYSTEM, rep.host, rep.summary, rep.advice)
+        return rep.summary
+    }
+
     suspend fun sendChatMessage(context: Context, rawText: String) {
         ensureInitialized(context)
         val text = rawText.trim()
@@ -891,11 +908,24 @@ object SmartAiEngine {
             fromUser = true,
             text = text,
         )
-        _chatMessages.value = _chatMessages.value + userMsg
+        val streamId = UUID.randomUUID().toString().take(8)
+        val placeholder = AiChatMessage(
+            id = streamId,
+            timestampMs = System.currentTimeMillis(),
+            fromUser = false,
+            text = "…",
+        )
+        _chatMessages.value = (_chatMessages.value + userMsg + placeholder).takeLast(80)
         _busy.value = true
         try {
-            val reply = SmartAiChat.respond(context, text)
-            _chatMessages.value = _chatMessages.value + reply
+            val reply = SmartAiChat.respond(context, text) { partial ->
+                _chatMessages.value = _chatMessages.value.map {
+                    if (it.id == streamId) it.copy(text = partial) else it
+                }
+            }
+            _chatMessages.value = _chatMessages.value.map {
+                if (it.id == streamId) reply.copy(id = streamId) else it
+            }
         } finally {
             _busy.value = false
         }

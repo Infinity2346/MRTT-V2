@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	workerSendBuf      = 1024
+	workerSendBuf      = 2048
 	sessionReadTimeout = 30 * time.Minute // Increased from 60s to 30min
 	readBufSize        = 8192
 	socketBufSize      = 16 * 1024 * 1024

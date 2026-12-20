@@ -132,5 +132,8 @@ class SmartAiDomainNetTest {
         assertTrue(!ytVideo.isAd)
         val yaStatic = AdSignatureEngine.match("yastatic.net")
         assertTrue(!yaStatic.isAd)
+        // Brand-new unlisted ad domain caught by Tier-3 structural heuristic
+        val unlistedAd = AdSignatureEngine.match("trk-9821.promo-ad.xyz")
+        assertTrue(unlistedAd.isAd && unlistedAd.confidence >= 0.90f)
     }
 }

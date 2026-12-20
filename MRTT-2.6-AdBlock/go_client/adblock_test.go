@@ -237,3 +237,38 @@ func TestExtractTLSSNI(t *testing.T) {
 		t.Fatalf("extractTLSSNI() = %q, want %q", got, host)
 	}
 }
+
+func TestExtractHTTPHostAndIdentifyServiceByIP(t *testing.T) {
+	// Plain HTTP Host extraction (no ClientHello)
+	ip := make([]byte, 20)
+	ip[0] = 0x45
+	ip[9] = 6
+	tcp := make([]byte, 20)
+	binary.BigEndian.PutUint16(tcp[2:4], 80)
+	tcp[12] = 0x50
+	httpPayload := []byte("GET / HTTP/1.1\r\nHost: disk.yandex.ru\r\n\r\n")
+	httpPkt := append(append(ip, tcp...), httpPayload...)
+	if got := extractHTTPHost(httpPkt); got != "disk.yandex.ru" {
+		t.Fatalf("extractHTTPHost() = %q, want disk.yandex.ru", got)
+	}
+
+	// Destination IP fallback (QUIC / MTProto without ClientHello)
+	for _, tc := range []struct {
+		dst  [4]byte
+		want string
+	}{
+		{[4]byte{149, 154, 167, 50}, "telegram.org"},
+		{[4]byte{142, 250, 74, 14}, "google.com"},
+		{[4]byte{77, 88, 55, 80}, "yandex.ru"},
+		{[4]byte{87, 240, 137, 164}, "vk.com"},
+		{[4]byte{128, 116, 12, 34}, "roblox.com"},
+	} {
+		p := make([]byte, 28)
+		p[0] = 0x45
+		p[9] = 17 // UDP (QUIC)
+		copy(p[16:20], tc.dst[:])
+		if got := identifyServiceByIP(p); got != tc.want {
+			t.Fatalf("identifyServiceByIP(%v) = %q, want %q", tc.dst, got, tc.want)
+		}
+	}
+}

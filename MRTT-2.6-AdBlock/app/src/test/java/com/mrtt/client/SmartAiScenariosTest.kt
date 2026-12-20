@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 
 /**
  * Проверка всех 8 реальных сетевых сценариев адаптации и online-обучения
@@ -15,14 +16,6 @@ class SmartAiScenariosTest {
     @Before
     fun setUp() {
         SmartAiTrafficGuardian.resetHealth()
-    }
-
-    private fun newNet(): OnDeviceDomainNet {
-        val weights = java.io.File.createTempFile("ai_scenario_", ".json").apply {
-            delete()
-            deleteOnExit()
-        }
-        return OnDeviceDomainNet(weights)
     }
 
     @Test
@@ -116,33 +109,42 @@ class SmartAiScenariosTest {
 
     @Test
     fun scenario5_newAdAppearingLaterIsCutImmediatelyAndTrainsNet() {
-        val net = newNet()
-        val domain = "an.yandex.ru"
-        val d = SmartAiTrafficGuardian.evaluateScenario(
-            SmartAiTrafficGuardian.LiveTrafficSignal(
-                domain = domain,
-                isRussian = true,
-                isProtectedForeign = false,
-                isGeoAi = false,
-                isMedia = false,
+        val weights = File.createTempFile("mrtt_ai_sc5_", ".bin")
+        weights.delete()
+        try {
+            val net = OnDeviceDomainNet(weights)
+            val domain = "an.yandex.ru"
+            val d = SmartAiTrafficGuardian.evaluateScenario(
+                SmartAiTrafficGuardian.LiveTrafficSignal(
+                    domain = domain,
+                    isRussian = true,
+                    isProtectedForeign = false,
+                    isGeoAi = false,
+                    isMedia = false,
+                )
             )
-        )
-        assertEquals(SmartAiTrafficGuardian.TrafficScenario.NEW_AD_INTERCEPTED, d.scenario)
-        assertEquals(AiAdAction.BLOCK, d.adAction)
-        assertTrue(d.shouldAutoBlockAd)
+            assertEquals(SmartAiTrafficGuardian.TrafficScenario.NEW_AD_INTERCEPTED, d.scenario)
+            assertEquals(AiAdAction.BLOCK, d.adAction)
+            assertTrue(d.shouldAutoBlockAd)
 
-        val feats = OnDeviceDomainNet.Features(
-            domain = domain,
-            inRuLists = true,
-            inAdBlockLists = false,
-            inAdBlockAllow = false,
-            inBypassRoutes = false,
-        )
-        repeat(8) {
-            net.trainOnline(feats, d.trainTargetRussian, d.trainTargetAd, d.trainTargetMedia, d.trainTargetDirect, 0.12f)
+            val feats = OnDeviceDomainNet.Features(
+                domain = domain,
+                inRuLists = true,
+                inAdBlockLists = false,
+                inAdBlockAllow = false,
+                inBypassRoutes = false,
+            )
+            repeat(8) {
+                net.trainOnline(feats, d.trainTargetRussian, d.trainTargetAd, d.trainTargetMedia, d.trainTargetDirect, 0.12f, epochs = 1)
+            }
+            assertTrue(net.predict(feats).pAdTracker > 0.70f)
+            assertTrue(net.trainingSteps >= 8)
+            // The binary weight tensor is about 5 KB before GZIP; require a compact file
+            // without imposing a threshold smaller than the tensor itself.
+            assertTrue(weights.isFile && weights.length() < 6144L)
+        } finally {
+            weights.delete()
         }
-        assertTrue(net.predict(feats).pAdTracker > 0.70f)
-        assertTrue(net.trainingSteps >= 8)
     }
 
     @Test
@@ -441,30 +443,36 @@ class SmartAiScenariosTest {
 
     @Test
     fun speedBenchmark_thousandEvaluationsAreInstant() {
-        val net = newNet()
-        val t0 = System.nanoTime()
-        repeat(1000) { i ->
-            val dom = if (i % 3 == 0) "an.yandex.ru" else "site$i.ru"
-            val feats = OnDeviceDomainNet.Features(
-                domain = dom,
-                inRuLists = true,
-                inAdBlockLists = false,
-                inAdBlockAllow = false,
-                inBypassRoutes = false,
-            )
-            net.predict(feats)
-            SmartAiTrafficGuardian.evaluateScenario(
-                SmartAiTrafficGuardian.LiveTrafficSignal(
+        val weights = File.createTempFile("mrtt_ai_bench_", ".bin")
+        weights.delete()
+        try {
+            val net = OnDeviceDomainNet(weights)
+            val t0 = System.nanoTime()
+            repeat(1000) { i ->
+                val dom = if (i % 3 == 0) "an.yandex.ru" else "site$i.ru"
+                val feats = OnDeviceDomainNet.Features(
                     domain = dom,
-                    isRussian = true,
-                    isProtectedForeign = false,
-                    isGeoAi = false,
-                    isMedia = false,
-                ),
-                nowMs = 500_000L + i,
-            )
+                    inRuLists = true,
+                    inAdBlockLists = false,
+                    inAdBlockAllow = false,
+                    inBypassRoutes = false,
+                )
+                net.predict(feats)
+                SmartAiTrafficGuardian.evaluateScenario(
+                    SmartAiTrafficGuardian.LiveTrafficSignal(
+                        domain = dom,
+                        isRussian = true,
+                        isProtectedForeign = false,
+                        isGeoAi = false,
+                        isMedia = false,
+                    ),
+                    nowMs = 500_000L + i,
+                )
+            }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("1000 AI evaluations took ${elapsedMs}ms, expected < 500ms", elapsedMs < 500L)
+        } finally {
+            weights.delete()
         }
-        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-        assertTrue("1000 AI evaluations took ${elapsedMs}ms, expected < 500ms", elapsedMs < 500L)
     }
 }

@@ -56,14 +56,15 @@ internal object LocalLlamaServer {
         val port = runCatching { ServerSocket(0).use { it.localPort } }.getOrDefault(0)
         if (port !in 1024..65535) return@withContext false
 
-        val threads = cpuThreads.coerceIn(1, 6).toString()
+        val threads = cpuThreads.coerceIn(2, 4).toString()
         val pb = ProcessBuilder(
             bin.absolutePath,
             "-m", modelFile.absolutePath,
             "--host", "127.0.0.1",
             "--port", port.toString(),
             "-t", threads,
-            "-c", "2048",
+            "-c", "1024",
+            "-b", "256",
             "--no-webui",
         ).apply {
             environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
@@ -112,22 +113,24 @@ internal object LocalLlamaServer {
     suspend fun chat(
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        maxTokens: Int = 384,
+        maxTokens: Int = 192,
     ): String? = withContext(Dispatchers.IO) {
         val port = activePort
         if (!isRunning() || port <= 0) return@withContext null
 
         val messagesArr = JSONArray().apply {
-            put(JSONObject().put("role", "system").put("content", systemPrompt))
-            for ((role, content) in history.takeLast(8)) {
+            // Отключаем скрытый цикл <think> у Qwen3 — ответы становятся в 5–10 раз быстрее!
+            put(JSONObject().put("role", "system").put("content", "$systemPrompt\n/no_think"))
+            for ((role, content) in history.takeLast(4)) {
                 put(JSONObject().put("role", role).put("content", content))
             }
         }
         val payload = JSONObject()
             .put("messages", messagesArr)
             .put("max_tokens", maxTokens)
-            .put("temperature", 0.6)
-            .put("top_p", 0.9)
+            .put("temperature", 0.5)
+            .put("top_p", 0.85)
+            .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
             .put("stream", false)
 
         val req = Request.Builder()
@@ -148,6 +151,63 @@ internal object LocalLlamaServer {
                 val cleaned = THINK_BLOCK_REGEX.replace(raw, "").trim()
                 cleaned.takeIf { it.isNotBlank() }
             }
+        }.getOrNull()
+    }
+
+    /** Потоковый SSE-чат (stream: true) — слова появляются в интерфейсе через ~0.2с по мере генерации. */
+    suspend fun chatStream(
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        maxTokens: Int = 192,
+        onPartial: (String) -> Unit,
+    ): String? = withContext(Dispatchers.IO) {
+        val port = activePort
+        if (!isRunning() || port <= 0) return@withContext null
+
+        val messagesArr = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", "$systemPrompt\n/no_think"))
+            for ((role, content) in history.takeLast(4)) {
+                put(JSONObject().put("role", role).put("content", content))
+            }
+        }
+        val payload = JSONObject()
+            .put("messages", messagesArr)
+            .put("max_tokens", maxTokens)
+            .put("temperature", 0.5)
+            .put("top_p", 0.85)
+            .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+            .put("stream", true)
+
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$port/v1/chat/completions")
+            .header("Accept", "text/event-stream")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        runCatching {
+            val acc = StringBuilder()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val reader = resp.body?.charStream()?.buffered() ?: return@runCatching null
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val data = line.removePrefix("data:").trim()
+                    if (data == "[DONE]") break
+                    val choices = runCatching { JSONObject(data).optJSONArray("choices") }.getOrNull() ?: continue
+                    if (choices.length() == 0) continue
+                    val delta = choices.getJSONObject(0)
+                        .optJSONObject("delta")
+                        ?.optString("content")
+                        .orEmpty()
+                    if (delta.isNotEmpty()) {
+                        acc.append(delta)
+                        val visible = THINK_BLOCK_REGEX.replace(acc.toString(), "").trimStart()
+                        if (visible.isNotEmpty()) onPartial(visible)
+                    }
+                }
+            }
+            THINK_BLOCK_REGEX.replace(acc.toString(), "").trim().takeIf { it.isNotBlank() }
         }.getOrNull()
     }
 }

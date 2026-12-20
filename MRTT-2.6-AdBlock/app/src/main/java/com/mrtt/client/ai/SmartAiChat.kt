@@ -46,10 +46,35 @@ internal object SmartAiChat {
         "twimg", "fbcdn", "cdninstagram", "static.", "cdn.", "img.", "images.", "video.",
     )
 
-    /** Словарь популярных сервисов по русским/английским названиям и основам слов. */
+    /** Словарь популярных сервисов по русским/английским названиям (точные подсервисы идут ПЕРВЫМИ!). */
     private val SERVICE_ALIASES: List<Pair<List<String>, String>> = listOf(
-        listOf("ai studio", "aistudio", "аи студио", "студио гугл") to "aistudio.google.com",
+        // Подсервисы Яндекса (СТРОГО выше общего «яндекс»!)
+        listOf("яндекс диск", "яндекс.диск", "я.диск", "yandex disk") to "disk.yandex.ru",
+        listOf("яндекс почта", "яндекс.почта", "yandex mail") to "mail.yandex.ru",
+        listOf("яндекс музыка", "яндекс.музыка", "yandex music") to "music.yandex.ru",
+        listOf("яндекс карты", "яндекс.карты", "yandex maps") to "maps.yandex.ru",
+        listOf("яндекс маркет", "яндекс.маркет", "yandex market") to "market.yandex.ru",
+        listOf("яндекс переводчик", "yandex translate") to "translate.yandex.ru",
+        listOf("яндекс браузер", "yandex browser") to "browser.yandex.ru",
+        // Подсервисы Google (СТРОГО выше общего «гугл»!)
+        listOf("ai studio", "aistudio", "аи студио", "студио гугл", "google ai studio") to "aistudio.google.com",
         listOf("gemini", "гемини", "джемини") to "gemini.google.com",
+        listOf("гугл диск", "google drive", "gdrive") to "drive.google.com",
+        listOf("гугл почта", "gmail", "гмейл") to "mail.google.com",
+        listOf("гугл карты", "google maps") to "maps.google.com",
+        listOf("гугл переводчик", "google translate") to "translate.google.com",
+        listOf("гугл фото", "google photos") to "photos.google.com",
+        listOf("плей маркет", "google play", "play market") to "play.google.com",
+        listOf("youtube music", "ютуб музыка") to "music.youtube.com",
+        // Подсервисы VK / Сбер / Игры
+        listOf("вк видео", "vk video", "vkvideo") to "vkvideo.ru",
+        listOf("сбер онлайн", "сбербанк онлайн") to "online.sberbank.ru",
+        listOf("бравл старс", "brawl stars") to "brawlstarsgame.com",
+        listOf("стандофф", "standoff") to "standoff2.com",
+        listOf("роблокс", "roblox") to "roblox.com",
+        listOf("стим", "steam") to "store.steampowered.com",
+        listOf("рустор", "rustore") to "rustore.ru",
+        // Основные сервисы
         listOf("chatgpt", "чатгпт", "openai") to "chatgpt.com",
         listOf("claude", "клод", "anthropic") to "claude.ai",
         listOf("youtube", "ютуб", "ютюб") to "youtube.com",
@@ -113,9 +138,9 @@ internal object SmartAiChat {
         val builder = OkHttpClient.Builder()
             .followRedirects(true)
             .followSslRedirects(true)
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .writeTimeout(7, TimeUnit.SECONDS)
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(4000, TimeUnit.MILLISECONDS)
+            .writeTimeout(3500, TimeUnit.MILLISECONDS)
         if (proxy != null) {
             builder.proxy(proxy.toJavaProxy())
             if (proxy.type == Proxy.Type.HTTP && !proxy.password.isNullOrEmpty()) {
@@ -246,12 +271,32 @@ internal object SmartAiChat {
         return null
     }
 
-    suspend fun respond(context: Context, userText: String): AiChatMessage {
+    suspend fun respond(
+        context: Context,
+        userText: String,
+        onStreamPartial: (String) -> Unit = {},
+    ): AiChatMessage {
         val trimmed = userText.trim()
         val lower = trimmed.lowercase()
         val domain = extractDomainOrService(trimmed)
 
-        // 1. Откат настроек
+        // 1. Проверка VPS-сервера MRTT
+        if (lower.contains("vps") || lower.contains("впс") || (lower.contains("проверь") && lower.contains("сервер")) ||
+            (lower.contains("статус") && lower.contains("сервер"))
+        ) {
+            val rep = SmartAiVpsMonitor.inspectServer(context)
+            return AiChatMessage(
+                id = UUID.randomUUID().toString().take(8),
+                timestampMs = System.currentTimeMillis(),
+                fromUser = false,
+                text = buildString {
+                    appendLine(rep.summary)
+                    if (rep.advice.isNotBlank()) append(rep.advice)
+                },
+            )
+        }
+
+        // 2. Откат настроек
         if (lower.contains("откат") || lower.contains("верни настройк") || lower.contains("rollback")) {
             return AiChatMessage(
                 id = UUID.randomUUID().toString().take(8),
@@ -422,11 +467,18 @@ internal object SmartAiChat {
                 }
             }
 
+            val llmSiteReply = if (LocalLlamaServer.isRunning()) {
+                queryLocalLlmIfLoaded(
+                    userText = trimmed,
+                    extraFacts = "Факты реальной проверки $domain:\n$reply",
+                )
+            } else null
+
             return AiChatMessage(
                 id = UUID.randomUUID().toString().take(8),
                 timestampMs = System.currentTimeMillis(),
                 fromUser = false,
-                text = reply,
+                text = llmSiteReply ?: reply,
                 siteSummary = probe.shortSummary(),
                 proposal = AiProposedAction(
                     kind = AiProposalKind.DOMAIN_RULE,
@@ -442,7 +494,33 @@ internal object SmartAiChat {
             )
         }
 
-        // 4. Явные быстрые локальные ответы (точное время/дата, простая математика, ускорение туннеля)
+        // 4. Если загружена живая локальная нейросеть (Qwen3 / custom GGUF) — отдаём ВСЕ свободные вопросы,
+        //    шутки, просьбы и общение напрямую в LLM (с точным текущим временем и состоянием MRTT в контексте)!
+        if (LocalLlamaServer.isRunning()) {
+            if ((lower.contains("долго груз") || lower.contains("ускор") || lower.contains("медлен")) &&
+                (lower.contains("картинк") || lower.contains("файл") || lower.contains("туннел") || lower.contains("загруз"))
+            ) {
+                val boostMsg = SmartAiEngine.boostTunnelForSlowMedia(context)
+                val llmBoost = queryLocalLlmIfLoaded(trimmed, extraFacts = boostMsg)
+                return AiChatMessage(
+                    id = UUID.randomUUID().toString().take(8),
+                    timestampMs = System.currentTimeMillis(),
+                    fromUser = false,
+                    text = llmBoost ?: boostMsg,
+                )
+            }
+            val llmReply = queryLocalLlmIfLoaded(trimmed, onPartial = onStreamPartial)
+            if (llmReply != null) {
+                return AiChatMessage(
+                    id = UUID.randomUUID().toString().take(8),
+                    timestampMs = System.currentTimeMillis(),
+                    fromUser = false,
+                    text = llmReply,
+                )
+            }
+        }
+
+        // 5. Офлайн-резерв (если GGUF-модель ещё не загружена в RAM)
         if (lower.contains("время") || lower.contains("времени") || lower.contains("который час") ||
             lower.contains("какой час") || lower.contains("какая дата") || lower.contains("какое число") ||
             lower.contains("какой сегодня день")
@@ -527,18 +605,29 @@ internal object SmartAiChat {
         return "${m.groupValues[1]} $op ${m.groupValues[3]} = $formatted"
     }
 
-    private suspend fun queryLocalLlmIfLoaded(userText: String): String? {
+    private suspend fun queryLocalLlmIfLoaded(
+        userText: String,
+        extraFacts: String = "",
+        onPartial: (String) -> Unit = {},
+    ): String? {
         if (!LocalLlamaServer.isRunning()) return null
         val st = SmartAiEngine.stats.value
         val vpnOn = TunnelManager.running.value
-        val systemPrompt = "Ты MRTT Smart AI — дружелюбный, умный локальный ИИ-помощник, работающий прямо на Android-телефоне пользователя внутри приложения MRTT. " +
-            "Отвечай на русском языке, кратко, по делу и естественно на любые вопросы пользователя (житейские, технические, учебные, про сайты, VPN, DNS, AdBlock). " +
-            "Текущее состояние MRTT: VPN ${if (vpnOn) "включён" else "выключен"}, в памяти ${st.memorizedDomains} сайтов, шагов обучения ${st.trainingStepsCount}."
+        val nowFull = SimpleDateFormat("HH:mm:ss, EEEE, dd.MM.yyyy", Locale("ru")).format(Date())
+        val systemPrompt = buildString {
+            append("Ты MRTT Smart AI — живой, умный, дружелюбный локальный ИИ-помощник прямо на Android-телефоне пользователя. ")
+            append("Общайся естественно, без шаблонных заготовок, на русском языке, отвечай на ЛЮБЫЕ вопросы (житейские, шутки, учёба, программирование, сайты, игры, VPN, DNS, AdBlock). ")
+            append("Точное время сейчас: $nowFull. ")
+            append("Состояние MRTT: VPN ${if (vpnOn) "включён" else "выключен"}, в памяти ${st.memorizedDomains} сайтов, шагов обучения ${st.trainingStepsCount}.")
+            if (extraFacts.isNotBlank()) {
+                append("\nОбязательно опирайся на эти реальные данные проверки:\n$extraFacts")
+            }
+        }
         val history = SmartAiEngine.chatMessages.value
-            .takeLast(8)
+            .takeLast(4)
             .map { (if (it.fromUser) "user" else "assistant") to it.text }
             .ifEmpty { listOf("user" to userText) }
-        return LocalLlamaServer.chat(systemPrompt, history, maxTokens = 384)
+        return LocalLlamaServer.chatStream(systemPrompt, history, maxTokens = 192, onPartial = onPartial)
     }
 
     private fun answerFreeForm(original: String, lower: String): String {

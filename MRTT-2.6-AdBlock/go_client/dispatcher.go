@@ -372,7 +372,10 @@ func (d *Dispatcher) readLoop() {
 			if (adBlocked || appDNSEnabled.Load()) && d.handlePerAppDNS(buf[:n], filter, adBlocked, adEnd) {
 				continue
 			}
-		} else if d.tunFile != nil && n > 60 {
+			if !adBlocked && d.handleSmartSplitDNS(buf[:n]) {
+				continue
+			}
+		} else if d.tunFile != nil && n >= 20 {
 			observeSmartAITLSSNI(buf[:n])
 		}
 

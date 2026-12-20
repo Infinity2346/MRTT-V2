@@ -5,28 +5,43 @@ import android.content.Intent
 import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 /**
- * Постоянное хранилище MRTT Smart AI: настройки, память доменов, история
- * решений, подробные логи, снимки отката и экспорт в TXT/JSON/CSV.
+ * Постоянное хранилище MRTT Smart AI в сверхкомпактном бинарном формате `.bin`
+ * (заголовок `MRTB` + GZIP-сжатие: в 10–20 раз меньше обычного JSON).
+ * При первом чтении автоматически переносит старые `.json` файлы в `.bin` и удаляет `.json`.
  */
 internal class SmartAiStore(context: Context) {
     private val appContext = context.applicationContext
     private val rootDir = File(appContext.filesDir, "smart_ai")
-    private val settingsFile = File(rootDir, "settings.json")
-    private val memoryFile = File(rootDir, "memory.json")
-    private val historyFile = File(rootDir, "history.json")
-    private val logsFile = File(rootDir, "logs.json")
-    private val snapshotsFile = File(rootDir, "snapshots.json")
-    val weightsFile = File(rootDir, "domain_net_weights.json")
+
+    private val settingsFile = File(rootDir, "settings.bin")
+    private val memoryFile = File(rootDir, "memory.bin")
+    private val historyFile = File(rootDir, "history.bin")
+    private val logsFile = File(rootDir, "logs.bin")
+    private val snapshotsFile = File(rootDir, "snapshots.bin")
+    val weightsFile = File(rootDir, "domain_net_weights.bin")
+
+    private val legacySettingsFile = File(rootDir, "settings.json")
+    private val legacyMemoryFile = File(rootDir, "memory.json")
+    private val legacyHistoryFile = File(rootDir, "history.json")
+    private val legacyLogsFile = File(rootDir, "logs.json")
+    private val legacySnapshotsFile = File(rootDir, "snapshots.json")
+    private val legacyWeightsFile = File(rootDir, "domain_net_weights.json")
 
     private val lock = Any()
 
     companion object {
+        private val BIN_MAGIC = byteArrayOf('M'.code.toByte(), 'R'.code.toByte(), 'T'.code.toByte(), 'B'.code.toByte(), 1)
         private const val MAX_MEMORY_DOMAINS = 2_000
         private const val MAX_HISTORY = 500
         private const val MAX_LOGS = 1_500
@@ -35,23 +50,27 @@ internal class SmartAiStore(context: Context) {
 
     init {
         rootDir.mkdirs()
+        if (legacyWeightsFile.isFile && !weightsFile.isFile) {
+            runCatching { legacyWeightsFile.delete() }
+        }
     }
 
     fun loadSettings(): SmartAiSettings = synchronized(lock) {
-        if (!settingsFile.isFile) return SmartAiSettings()
-        runCatching { SmartAiSettings.fromJson(JSONObject(settingsFile.readText())) }
+        val raw = readBinOrMigrateLegacy(settingsFile, legacySettingsFile) ?: return SmartAiSettings()
+        runCatching { SmartAiSettings.fromJson(JSONObject(raw)) }
             .getOrDefault(SmartAiSettings())
     }
 
     fun saveSettings(settings: SmartAiSettings) = synchronized(lock) {
-        writeAtomic(settingsFile, settings.toJson().toString(2))
+        writeBinAtomic(settingsFile, settings.toJson().toString())
+        if (legacySettingsFile.isFile) runCatching { legacySettingsFile.delete() }
     }
 
     fun loadMemory(): LinkedHashMap<String, AiDomainMemory> = synchronized(lock) {
         val out = LinkedHashMap<String, AiDomainMemory>()
-        if (!memoryFile.isFile) return out
+        val raw = readBinOrMigrateLegacy(memoryFile, legacyMemoryFile) ?: return out
         runCatching {
-            val arr = JSONArray(memoryFile.readText())
+            val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val item = AiDomainMemory.fromJson(arr.getJSONObject(i))
                 if (item.domain.isNotBlank()) out[item.domain] = item
@@ -66,14 +85,15 @@ internal class SmartAiStore(context: Context) {
             .take(MAX_MEMORY_DOMAINS)
         val arr = JSONArray()
         for (item in trimmed) arr.put(item.toJson())
-        writeAtomic(memoryFile, arr.toString())
+        writeBinAtomic(memoryFile, arr.toString())
+        if (legacyMemoryFile.isFile) runCatching { legacyMemoryFile.delete() }
     }
 
     fun loadHistory(): MutableList<AiDecisionRecord> = synchronized(lock) {
         val out = mutableListOf<AiDecisionRecord>()
-        if (!historyFile.isFile) return out
+        val raw = readBinOrMigrateLegacy(historyFile, legacyHistoryFile) ?: return out
         runCatching {
-            val arr = JSONArray(historyFile.readText())
+            val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 out.add(AiDecisionRecord.fromJson(arr.getJSONObject(i)))
             }
@@ -84,14 +104,15 @@ internal class SmartAiStore(context: Context) {
     fun saveHistory(list: List<AiDecisionRecord>) = synchronized(lock) {
         val arr = JSONArray()
         for (item in list.take(MAX_HISTORY)) arr.put(item.toJson())
-        writeAtomic(historyFile, arr.toString())
+        writeBinAtomic(historyFile, arr.toString())
+        if (legacyHistoryFile.isFile) runCatching { legacyHistoryFile.delete() }
     }
 
     fun loadLogs(): MutableList<AiLogEntry> = synchronized(lock) {
         val out = mutableListOf<AiLogEntry>()
-        if (!logsFile.isFile) return out
+        val raw = readBinOrMigrateLegacy(logsFile, legacyLogsFile) ?: return out
         runCatching {
-            val arr = JSONArray(logsFile.readText())
+            val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 out.add(AiLogEntry.fromJson(arr.getJSONObject(i)))
             }
@@ -102,14 +123,15 @@ internal class SmartAiStore(context: Context) {
     fun saveLogs(list: List<AiLogEntry>) = synchronized(lock) {
         val arr = JSONArray()
         for (item in list.take(MAX_LOGS)) arr.put(item.toJson())
-        writeAtomic(logsFile, arr.toString())
+        writeBinAtomic(logsFile, arr.toString())
+        if (legacyLogsFile.isFile) runCatching { legacyLogsFile.delete() }
     }
 
     fun loadSnapshots(): MutableList<AiRollbackSnapshot> = synchronized(lock) {
         val out = mutableListOf<AiRollbackSnapshot>()
-        if (!snapshotsFile.isFile) return out
+        val raw = readBinOrMigrateLegacy(snapshotsFile, legacySnapshotsFile) ?: return out
         runCatching {
-            val arr = JSONArray(snapshotsFile.readText())
+            val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 out.add(AiRollbackSnapshot.fromJson(arr.getJSONObject(i)))
             }
@@ -120,12 +142,15 @@ internal class SmartAiStore(context: Context) {
     fun saveSnapshots(list: List<AiRollbackSnapshot>) = synchronized(lock) {
         val arr = JSONArray()
         for (item in list.take(MAX_SNAPSHOTS)) arr.put(item.toJson())
-        writeAtomic(snapshotsFile, arr.toString())
+        writeBinAtomic(snapshotsFile, arr.toString())
+        if (legacySnapshotsFile.isFile) runCatching { legacySnapshotsFile.delete() }
     }
 
     fun clearMemoryAndHistory() = synchronized(lock) {
         runCatching { memoryFile.delete() }
         runCatching { historyFile.delete() }
+        runCatching { legacyMemoryFile.delete() }
+        runCatching { legacyHistoryFile.delete() }
     }
 
     /** Экспорт логов в TXT, JSON или CSV в cache/logs/ (разрешено в file_paths.xml). */
@@ -174,7 +199,7 @@ internal class SmartAiStore(context: Context) {
         return file
     }
 
-    /** Экспорт памяти AI и истории решений в JSON. */
+    /** Экспорт памяти AI и истории решений в бинарный или JSON-файл. */
     fun exportMemory(
         memory: List<AiDomainMemory>,
         history: List<AiDecisionRecord>,
@@ -183,7 +208,7 @@ internal class SmartAiStore(context: Context) {
     ): File {
         val dir = File(appContext.cacheDir, "logs").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val file = File(dir, "mrtt-smart-ai-memory-$stamp.json")
+        val file = File(dir, "mrtt-smart-ai-memory-$stamp.bin")
         val memArr = JSONArray().apply { memory.forEach { put(it.toJson()) } }
         val histArr = JSONArray().apply { history.forEach { put(it.toJson()) } }
         val root = JSONObject()
@@ -192,7 +217,7 @@ internal class SmartAiStore(context: Context) {
             .put("settings", settings.toJson())
             .put("memory", memArr)
             .put("history", histArr)
-        file.writeText(root.toString(2), Charsets.UTF_8)
+        writeBinAtomic(file, root.toString())
         return file
     }
 
@@ -212,10 +237,43 @@ internal class SmartAiStore(context: Context) {
         return "\"$escaped\""
     }
 
-    private fun writeAtomic(target: File, text: String) {
-        target.parentFile?.mkdirs()
+    private fun readBinOrMigrateLegacy(binFile: File, legacyJsonFile: File): String? {
+        if (binFile.isFile) {
+            return readCompressedBin(binFile)
+        }
+        if (legacyJsonFile.isFile) {
+            val text = runCatching { legacyJsonFile.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+            writeBinAtomic(binFile, text)
+            runCatching { legacyJsonFile.delete() }
+            return text
+        }
+        return null
+    }
+
+    private fun readCompressedBin(file: File): String? = runCatching {
+        FileInputStream(file).use { fis ->
+            val header = ByteArray(BIN_MAGIC.size)
+            val n = fis.read(header)
+            if (n != BIN_MAGIC.size || !header.contentEquals(BIN_MAGIC)) {
+                return@runCatching file.readText(Charsets.UTF_8)
+            }
+            GZIPInputStream(fis).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }
+    }.getOrNull()
+
+    private fun writeBinAtomic(target: File, content: String) {
         val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(text, Charsets.UTF_8)
-        tmp.renameTo(target)
+        val compressed = ByteArrayOutputStream().use { bos ->
+            bos.write(BIN_MAGIC)
+            GZIPOutputStream(bos).use { gz ->
+                gz.write(content.toByteArray(Charsets.UTF_8))
+            }
+            bos.toByteArray()
+        }
+        FileOutputStream(tmp).use { it.write(compressed) }
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(compressed)
+            tmp.delete()
+        }
     }
 }

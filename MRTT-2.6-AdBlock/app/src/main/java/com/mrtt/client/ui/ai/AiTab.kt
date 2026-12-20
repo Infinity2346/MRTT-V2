@@ -452,11 +452,11 @@ fun AiTab() {
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             listOf(
-                                "Как тебя зовут?",
+                                "Проверь сервер VPS",
+                                "Зайди на Яндекс Диск",
                                 "Зайди на сайт Gemini",
-                                "Проверь Озон",
                                 "Проверь лучший DNS",
-                                "Статистика",
+                                "Расскажи шутку",
                             ).forEach { prompt ->
                                 FilterChip(
                                     selected = false,

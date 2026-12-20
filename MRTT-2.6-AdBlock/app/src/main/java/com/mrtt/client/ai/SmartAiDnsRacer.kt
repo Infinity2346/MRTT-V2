@@ -216,11 +216,20 @@ internal object AdSignatureEngine {
         "fbcdn.net", "cdninstagram.com", "githubassets.com", "githubusercontent.com",
     )
 
+    private val AD_STRUCTURAL_STEMS = listOf(
+        "adserv", "adtrack", "adclick", "adnetwork", "adsystem", "adexchange",
+        "popunder", "clicktrack", "retarget", "prebid", "monetiz", "syndicat",
+        "outstream", "interstitial", "statpixel", "trk-", "track-", "beacon-",
+        "telemetry-", "metric-", "promo-ad", "partner-ad", "rtb-", "-rtb", "ssp-", "adx-",
+    )
+
+    private val SUSPICIOUS_AD_TLDS = setOf("xyz", "top", "click", "bid", "ads", "promo", "club", "online")
+
     fun match(rawDomain: String): SignatureMatch {
         val d = rawDomain.trim().lowercase().trimEnd('.')
         if (d.isEmpty()) return SignatureMatch(false, 0f, "")
-        if (PROTECTED_MEDIA_ROOTS.any { d == it || d.endsWith(".$it") }) {
-            return SignatureMatch(false, 0f, "Защищённый медиа/CDN-домен")
+        if (PROTECTED_MEDIA_ROOTS.any { d == it || d.endsWith(".$it") } || GameSignatureEngine.match(d).isGame) {
+            return SignatureMatch(false, 0f, "Защищённый медиа/игровой домен")
         }
         val rootHit = PURE_AD_ROOTS.firstOrNull { d == it || d.endsWith(".$it") }
         if (rootHit != null) {
@@ -230,7 +239,17 @@ internal object AdSignatureEngine {
         if (labels.size >= 3) {
             val sub = labels.first()
             if (sub in AD_SUBDOMAIN_PREFIXES || sub.startsWith("ads-") || sub.startsWith("ad-") || sub.endsWith("-ads")) {
-                return SignatureMatch(true, 0.93f, "Сигнатура рекламного поддомена: $sub.*")
+                return SignatureMatch(true, 0.94f, "Сигнатура рекламного поддомена: $sub.*")
+            }
+        }
+        // Tier 3: определение НОВЫХ рекламных доменов, которых ещё нет ни в одном списке (2+ независимых признака).
+        val stemHit = AD_STRUCTURAL_STEMS.firstOrNull { d.contains(it) }
+        if (stemHit != null) {
+            val tld = labels.lastOrNull().orEmpty()
+            val hasNumericSub = labels.firstOrNull()?.any { it.isDigit() } == true
+            val deepChain = labels.size >= 4
+            if (tld in SUSPICIOUS_AD_TLDS || hasNumericSub || deepChain) {
+                return SignatureMatch(true, 0.91f, "Эвристика новой рекламы ($stemHit)")
             }
         }
         return SignatureMatch(false, 0f, "")
@@ -274,6 +293,31 @@ internal object GameSignatureEngine {
     private val GAME_SUBDOMAIN_PREFIXES = setOf(
         "game", "gameserver", "matchmaking", "lobby", "gs", "relay", "battle", "pvp", "ranked", "login-game",
     )
+
+    private val KNOWN_GAME_PACKAGES = setOf(
+        "com.supercell.brawlstars", "com.supercell.clashroyale", "com.supercell.clashofclans",
+        "com.supercell.squad", "com.axlebolt.standoff2", "com.tencent.ig", "com.pubg.krmobile",
+        "com.pubg.imobile", "com.dts.freefireth", "com.dts.freefiremax", "com.activision.callofduty.shooter",
+        "com.roblox.client", "com.mojang.minecraftpe", "com.miHoYo.GenshinImpact",
+        "com.HoYoverse.hkrpgoversea", "com.HoYoverse.Nap", "com.kurogame.wutheringwaves.global",
+        "com.mobile.legends", "com.riotgames.league.wildrift", "com.epicgames.fortnite",
+        "com.valvesoftware.android.steam.community", "net.wargaming.wot.blitz", "com.lesta.wot.blitz",
+    )
+
+    fun matchPackage(packageName: String): GameMatch {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return GameMatch(false, 0f, "")
+        if (pkg in KNOWN_GAME_PACKAGES) {
+            return GameMatch(true, 1.0f, "Android-игра по пакету: $pkg")
+        }
+        val low = pkg.lowercase()
+        if (low.contains(".game.") || low.startsWith("com.supercell.") || low.startsWith("com.riotgames.") ||
+            low.startsWith("com.hoyoverse.") || low.startsWith("com.mihoyo.") || low.startsWith("com.ea.gp.")
+        ) {
+            return GameMatch(true, 0.96f, "Игровой пакет: $pkg")
+        }
+        return GameMatch(false, 0f, "")
+    }
 
     fun match(rawDomain: String): GameMatch {
         val d = rawDomain.trim().lowercase().trimEnd('.')
