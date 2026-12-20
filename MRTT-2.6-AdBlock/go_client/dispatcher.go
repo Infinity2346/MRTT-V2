@@ -35,7 +35,7 @@ const (
 	// returnChBuf — глубина канала пакетов, готовых к записи в TUN. С запасом
 	// под всплески downlink (Chrome/Telegram) через несколько TURN-воркеров,
 	// чтобы Reader не дропал пакеты при кратких паузах записи в TUN.
-	returnChBuf     = 8192
+	returnChBuf     = 16384
 	prioBuf         = 512
 	orderedQueueBuf = workerSendBuf * 4
 

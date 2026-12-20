@@ -8,10 +8,10 @@ import (
 const (
 	dlReorderMagic    = 0xF1
 	dlReorderHdrLen   = 5
-	dlReorderSize     = 512
+	dlReorderSize     = 2048
 	dlReorderMask     = dlReorderSize - 1
-	dlReorderMaxAhead = 128
-	dlReorderMaxWait  = 75 * time.Millisecond
+	dlReorderMaxAhead = 512
+	dlReorderMaxWait  = 25 * time.Millisecond
 )
 
 type dlReorderSlot struct {

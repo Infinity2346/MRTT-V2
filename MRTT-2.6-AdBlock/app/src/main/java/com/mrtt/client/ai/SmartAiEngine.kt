@@ -202,15 +202,13 @@ object SmartAiEngine {
     // ───────────── Живое наблюдение за DNS-запросами (из AdBlockVpnService) ─────────────
 
     fun observeLiveDomain(context: Context, rawDomain: String, blockedByExistingFilter: Boolean) {
+        ensureInitialized(context)
         if (!_settings.value.enabled) return
         val domain = ListParser.domainFromInput(rawDomain) ?: return
         if (shouldThrottleForBattery(context)) return
         val adHitNow = AdSignatureEngine.match(domain).isAd
         // Сразу пропускаем мёртвый сайт в circuit-breaker кэше, чтобы не тратить CPU/DNS/туннель!
         if (!adHitNow && SmartAiTrafficGuardian.isDomainInDeadCache(domain)) return
-        // Во время активной игровой катки пропускаем неигровые фоновые домены (кроме рекламы), чтобы не красть пинг и CPU!
-        val gameHitNow = GameSignatureEngine.match(domain).isGame
-        if (!adHitNow && !gameHitNow && SmartAiTrafficGuardian.isGameModeActive()) return
         val now = SystemClock.elapsedRealtime()
         val prev = recentLiveSeen[domain]
         // Если внезапно появилась реклама — не ждём cooldown, вырезаем мгновенно!
@@ -337,7 +335,8 @@ object SmartAiEngine {
             var tunnelOk = true
             var nxDomain = false
             var httpStatus = 200
-            val shouldProbeAccess = !adSig.isAd && !isMediaGuess && allowAutoApply &&
+            val inGameMode = SmartAiTrafficGuardian.isGameModeActive()
+            val shouldProbeAccess = !adSig.isAd && !isMediaGuess && !inGameMode && allowAutoApply &&
                 (isGeoAi || isRussianGuess || activeDnsFailed)
             if (shouldProbeAccess) {
                 if (isGeoAi) {

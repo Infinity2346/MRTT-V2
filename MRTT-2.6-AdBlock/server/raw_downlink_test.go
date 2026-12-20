@@ -235,3 +235,30 @@ func TestRawDownlinkOrderedEvictsStaleEmptyWorkerAndRotatesBulk(t *testing.T) {
 		t.Fatalf("expected sustained bulk flow to rotate across live workers, got %v", seen)
 	}
 }
+
+func TestRawDownlinkSequencedStriping(t *testing.T) {
+	r, workers := testDownlinkWorkers(time.Second, time.Second)
+	cs := r.sessions["10.0.0.2"]
+	cs.supportsReorder = true
+
+	for i := 0; i < 20; i++ {
+		pkt := getBuf2048()[:1300]
+		copy(pkt, testDownlinkIPv4(6, 443, 55000, 1300))
+		if !r.enqueueDownlink("10.0.0.2", pkt) {
+			t.Fatalf("enqueueDownlink failed at packet %d", i)
+		}
+	}
+	if len(workers[0].sendCh) != 10 || len(workers[1].sendCh) != 10 {
+		t.Fatalf("expected 10/10 even striping across workers, got %d/%d", len(workers[0].sendCh), len(workers[1].sendCh))
+	}
+	// Verify 0xF1 magic and monotonic sequence numbers
+	first := <-workers[0].sendCh
+	second := <-workers[1].sendCh
+	if first[0] != 0xF1 || second[0] != 0xF1 {
+		t.Fatalf("expected 0xF1 reorder magic, got %#x and %#x", first[0], second[0])
+	}
+	if binary.BigEndian.Uint32(first[1:5]) != 0 || binary.BigEndian.Uint32(second[1:5]) != 1 {
+		t.Fatalf("expected seq 0 and 1, got %d and %d",
+			binary.BigEndian.Uint32(first[1:5]), binary.BigEndian.Uint32(second[1:5]))
+	}
+}
