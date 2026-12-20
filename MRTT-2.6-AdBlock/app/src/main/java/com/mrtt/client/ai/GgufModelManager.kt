@@ -11,19 +11,28 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Credentials
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
-import java.net.URL
+import java.net.ConnectException
+import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import java.util.concurrent.TimeUnit
 
 /**
  * Менеджер локальной модели Qwen3 0.6B (GGUF):
- * - скачивание с прогрессом и отменой (через активный туннель MRTT или напрямую);
- * - реальная проверка бинарного заголовка GGUF v2/v3;
+ * - потоковое скачивание больших GGUF-файлов через OkHttp + [TunnelProxy]
+ *   (без лимита 2/128 МБ, с докачкой Range, зеркалами и мгновенной отменой);
+ * - проверка бинарного заголовка GGUF v2/v3;
  * - загрузка в память (mmap / опциональный JNI `libmrtt_llama.so`) с контролем RAM;
  * - выгрузка из RAM, остановка и удаление файла модели.
  */
@@ -31,8 +40,10 @@ internal object GgufModelManager {
     private const val MODEL_ID = "Qwen3-0.6B-Q4_K_M"
     private const val MODEL_FILE_NAME = "Qwen3-0.6B-Q4_K_M.gguf"
     private val MODEL_URLS = listOf(
-        "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
         "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+        "https://hf-mirror.com/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+        "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
+        "https://hf-mirror.com/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -40,6 +51,7 @@ internal object GgufModelManager {
     val status: StateFlow<AiModelStatus> = _status.asStateFlow()
 
     @Volatile private var downloadJob: Job? = null
+    @Volatile private var activeCall: Call? = null
     @Volatile private var mappedBuffer: MappedByteBuffer? = null
     @Volatile private var mappedChannel: FileChannel? = null
     @Volatile private var mappedFile: RandomAccessFile? = null
@@ -73,6 +85,29 @@ internal object GgufModelManager {
         )
     }
 
+    private fun buildDownloadClient(proxy: TunnelProxyConfig?): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+        if (proxy != null) {
+            builder.proxy(proxy.toJavaProxy())
+            if (proxy.type == Proxy.Type.HTTP && !proxy.password.isNullOrEmpty()) {
+                val credential = Credentials.basic(proxy.username.orEmpty(), proxy.password)
+                builder.proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) null
+                    else response.request.newBuilder()
+                        .header("Proxy-Authorization", credential)
+                        .build()
+                }
+            }
+        }
+        return builder.build()
+    }
+
     fun startDownload(context: Context, onLog: (AiLogCategory, String, String) -> Unit = { _, _, _ -> }) {
         if (downloadJob?.isActive == true) return
         val appCtx = context.applicationContext
@@ -80,86 +115,119 @@ internal object GgufModelManager {
             val target = modelFile(appCtx)
             target.parentFile?.mkdirs()
             val part = File(target.parentFile, "$MODEL_FILE_NAME.part")
+            val proxy = TunnelProxy.current()
+            val routeLabel = if (proxy != null) "через MRTT VPN" else "напрямую"
+
             _status.value = _status.value.copy(
                 phase = AiModelPhase.DOWNLOADING,
-                downloadedBytes = 0L,
+                downloadedBytes = if (part.isFile) part.length() else 0L,
                 totalBytes = 0L,
                 speedBytesPerSec = 0L,
                 error = "",
             )
-            onLog(AiLogCategory.SYSTEM, "Начата загрузка модели $MODEL_ID (GGUF)", "Маршрут: активный путь MRTT")
+            onLog(AiLogCategory.SYSTEM, "Начата загрузка модели $MODEL_ID (GGUF)", "Маршрут: $routeLabel")
+
+            // При активном MRTT VPN сначала идём через туннель (huggingface.co в РФ
+            // часто блокируется), затем резервно напрямую; без VPN — напрямую.
+            val routes = if (proxy != null) listOf(proxy, null) else listOf(null)
             var lastError: Exception? = null
-            val route = TunnelHttpConnection.route(limit = 0)
+
             for (rawUrl in MODEL_URLS) {
-                try {
-                    downloadSingleUrl(rawUrl, part, route)
-                    val meta = parseGgufHeader(part)
-                    if (target.exists()) target.delete()
-                    check(part.renameTo(target)) { "Не удалось сохранить файл модели" }
-                    _status.value = AiModelStatus(
-                        phase = AiModelPhase.DOWNLOADED,
-                        modelId = MODEL_ID,
-                        fileName = MODEL_FILE_NAME,
-                        downloadedBytes = target.length(),
-                        totalBytes = target.length(),
-                        metadata = meta,
-                    )
-                    onLog(
-                        AiLogCategory.SYSTEM,
-                        "Модель $MODEL_ID загружена (${target.length() / (1024 * 1024)} МБ)",
-                        "GGUF v${meta.version}, тензоров: ${meta.tensorCount}, арх.: ${meta.architecture.ifBlank { "qwen3" }}",
-                    )
-                    return@launch
-                } catch (e: CancellationException) {
-                    runCatching { part.delete() }
-                    _status.value = _status.value.copy(
-                        phase = if (target.isFile) AiModelPhase.DOWNLOADED else AiModelPhase.STOPPED,
-                        speedBytesPerSec = 0L,
-                        error = "",
-                    )
-                    onLog(AiLogCategory.SYSTEM, "Загрузка модели остановлена пользователем", "")
-                    throw e
-                } catch (e: Exception) {
-                    lastError = e
-                    runCatching { part.delete() }
+                for (routeProxy in routes) {
+                    try {
+                        val client = buildDownloadClient(routeProxy)
+                        downloadSingleUrl(client, rawUrl, part)
+                        val meta = parseGgufHeader(part)
+                        target.parentFile?.mkdirs()
+                        if (target.exists()) target.delete()
+                        check(part.renameTo(target)) { "Не удалось сохранить файл модели" }
+                        _status.value = AiModelStatus(
+                            phase = AiModelPhase.DOWNLOADED,
+                            modelId = MODEL_ID,
+                            fileName = MODEL_FILE_NAME,
+                            downloadedBytes = target.length(),
+                            totalBytes = target.length(),
+                            metadata = meta,
+                        )
+                        onLog(
+                            AiLogCategory.SYSTEM,
+                            "Модель $MODEL_ID загружена (${target.length() / (1024 * 1024)} МБ)",
+                            "GGUF v${meta.version}, тензоров: ${meta.tensorCount}, маршрут: ${if (routeProxy != null) "MRTT VPN" else "напрямую"}",
+                        )
+                        return@launch
+                    } catch (e: CancellationException) {
+                        _status.value = _status.value.copy(
+                            phase = if (target.isFile) AiModelPhase.DOWNLOADED else AiModelPhase.STOPPED,
+                            speedBytesPerSec = 0L,
+                            error = "",
+                        )
+                        onLog(AiLogCategory.SYSTEM, "Загрузка модели остановлена пользователем", "")
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
+                        if (e is ConnectException && routeProxy != null) {
+                            TunnelProxy.invalidate()
+                        }
+                        // Если повреждён заголовок GGUF — удаляем битый .part перед следующим зеркалом.
+                        if (e is IllegalStateException && e.message?.contains("GGUF") == true) {
+                            runCatching { part.delete() }
+                        }
+                    }
                 }
             }
-            val msg = lastError?.message ?: "Не удалось скачать GGUF-файл"
+
+            val rawMsg = lastError?.message ?: "Не удалось скачать GGUF-файл"
+            val hint = if ((lastError is ConnectException || lastError is SocketTimeoutException || rawMsg.contains("Failed to connect")) && !TunnelManager.running.value) {
+                " — подключитесь к MRTT VPN и повторите загрузку"
+            } else ""
+            val finalMsg = rawMsg + hint
             _status.value = _status.value.copy(
                 phase = AiModelPhase.ERROR,
                 speedBytesPerSec = 0L,
-                error = msg,
+                error = finalMsg,
             )
-            onLog(AiLogCategory.ERROR, "Ошибка загрузки модели $MODEL_ID", msg)
+            onLog(AiLogCategory.ERROR, "Ошибка загрузки модели $MODEL_ID", finalMsg)
         }
     }
 
-    private fun downloadSingleUrl(rawUrl: String, dest: File, route: (URL) -> java.net.HttpURLConnection) {
-        var currentUrl = rawUrl
-        var redirects = 0
-        while (redirects < 6) {
-            val conn = route(URL(currentUrl))
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 30_000
-            conn.setRequestProperty("User-Agent", "MRTT-SmartAI/2.6")
-            try {
-                val code = conn.responseCode
-                if (code in 301..308) {
-                    val loc = conn.getHeaderField("Location") ?: error("Редирект без Location")
-                    currentUrl = URL(URL(currentUrl), loc).toExternalForm()
-                    redirects++
-                    continue
+    private fun downloadSingleUrl(client: OkHttpClient, rawUrl: String, dest: File) {
+        dest.parentFile?.mkdirs()
+        val existingBytes = if (dest.isFile && dest.length() > 0L) dest.length() else 0L
+        val reqBuilder = Request.Builder()
+            .url(rawUrl)
+            .header("User-Agent", "MRTT-SmartAI/2.6")
+        if (existingBytes > 0L) {
+            reqBuilder.header("Range", "bytes=$existingBytes-")
+        }
+        val call = client.newCall(reqBuilder.build())
+        activeCall = call
+        try {
+            call.execute().use { resp ->
+                if (resp.code == 416) {
+                    // Файл уже полностью скачан (проверим GGUF-заголовок выше).
+                    return
                 }
-                check(code in 200..299) { "HTTP $code при загрузке модели" }
-                val total = conn.contentLengthLong.coerceAtLeast(0L)
-                var copied = 0L
+                if (!resp.isSuccessful) {
+                    throw IOException("HTTP ${resp.code} при загрузке $rawUrl")
+                }
+                val append = resp.code == 206 && existingBytes > 0L
+                val body = resp.body ?: throw IOException("Пустой ответ сервера")
+                val contentLen = body.contentLength().coerceAtLeast(0L)
+                val baseOffset = if (append) existingBytes else 0L
+                val total = if (contentLen > 0L) baseOffset + contentLen else 0L
+
+                var copied = baseOffset
                 val startedAt = System.currentTimeMillis()
                 var lastEmitAt = startedAt
-                conn.inputStream.use { input ->
-                    FileOutputStream(dest).use { output ->
+
+                dest.parentFile?.mkdirs()
+                body.byteStream().use { input ->
+                    FileOutputStream(dest, append).use { output ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
-                            if (Thread.currentThread().isInterrupted) throw CancellationException("Cancelled")
+                            if (Thread.currentThread().isInterrupted || call.isCanceled()) {
+                                throw CancellationException("Cancelled")
+                            }
                             val read = input.read(buffer)
                             if (read < 0) break
                             if (read == 0) continue
@@ -168,11 +236,12 @@ internal object GgufModelManager {
                             val now = System.currentTimeMillis()
                             if (now - lastEmitAt >= 250L) {
                                 val elapsedSec = ((now - startedAt).coerceAtLeast(1L)) / 1000.0
+                                val sessionBytes = (copied - baseOffset).coerceAtLeast(0L)
                                 _status.value = _status.value.copy(
                                     phase = AiModelPhase.DOWNLOADING,
                                     downloadedBytes = copied,
                                     totalBytes = total,
-                                    speedBytesPerSec = (copied / elapsedSec).toLong(),
+                                    speedBytesPerSec = (sessionBytes / elapsedSec).toLong(),
                                 )
                                 lastEmitAt = now
                             }
@@ -180,15 +249,15 @@ internal object GgufModelManager {
                     }
                 }
                 check(copied >= 1024L * 1024L) { "Файл модели слишком мал ($copied байт)" }
-                return
-            } finally {
-                conn.disconnect()
             }
+        } finally {
+            if (activeCall === call) activeCall = null
         }
-        error("Слишком много редиректов при загрузке модели")
     }
 
     fun stopOrCancel() {
+        runCatching { activeCall?.cancel() }
+        activeCall = null
         downloadJob?.cancel()
         downloadJob = null
         unload()
@@ -254,6 +323,8 @@ internal object GgufModelManager {
     }
 
     fun deleteModel(context: Context, onLog: (AiLogCategory, String, String) -> Unit = { _, _, _ -> }) {
+        runCatching { activeCall?.cancel() }
+        activeCall = null
         downloadJob?.cancel()
         downloadJob = null
         unloadInternal()
