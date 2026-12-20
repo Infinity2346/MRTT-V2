@@ -457,7 +457,13 @@ class SmartAiScenariosTest {
             )
             net.predict(warmupFeatures)
             SmartAiTrafficGuardian.evaluateScenario(
-                SmartAiTrafficGuardian.LiveTrafficSignal(domain = "warmup.ru", isRussian = true),
+                SmartAiTrafficGuardian.LiveTrafficSignal(
+                    domain = "warmup.ru",
+                    isRussian = true,
+                    isProtectedForeign = false,
+                    isGeoAi = false,
+                    isMedia = false,
+                ),
                 nowMs = 499_000L,
             )
             val t0 = System.nanoTime()
