@@ -206,22 +206,41 @@ internal object SmartAiChat {
     }
 
     private fun detectDnsPresetInText(lower: String): String? {
-        val mapping = listOf(
-            "doh-cloudflare" to listOf("doh cloudflare", "doh-cloudflare"),
-            "doh-yandex" to listOf("doh yandex", "doh яндекс", "doh-yandex"),
-            "doh-google" to listOf("doh google", "doh-google"),
-            "doh-adguard" to listOf("doh adguard", "doh-adguard"),
-            "cloudflare" to listOf("cloudflare", "1.1.1.1", "клаудфлер"),
-            "yandex" to listOf("yandex", "яндекс", "77.88.8.8", "российский dns", "российский днс"),
-            "google" to listOf("google", "8.8.8.8", "гугл"),
+        val wantsDoh = lower.contains("doh") || lower.contains("https")
+        val aliases = listOf(
+            "xbox" to listOf("xbox", "иксбокс", "хбокс"),
+            "comss" to listOf("comss", "комсс"),
+            "mullvad" to listOf("mullvad", "муллвад"),
             "adguard" to listOf("adguard", "адгард"),
+            "cloudflare" to listOf("cloudflare", "клаудфлер", "1.1.1.1"),
+            "yandex" to listOf("yandex", "яндекс", "77.88.8.8", "российский dns", "российский днс"),
             "nsdi" to listOf("nsdi", "нсди"),
+            "msk-ix" to listOf("msk-ix", "мск-икс"),
+            "skydns" to listOf("skydns", "скайdns"),
             "quad9" to listOf("quad9", "9.9.9.9"),
+            "opendns" to listOf("opendns", "cisco"),
+            "controld" to listOf("controld", "control d"),
+            "dns-sb" to listOf("dns.sb", "dns-sb"),
+            "gcore" to listOf("gcore"),
+            "alidns" to listOf("alidns"),
+            "cleanbrowsing" to listOf("cleanbrowsing"),
+            "google" to listOf("google dns", "гугл dns", "гугл днс", "8.8.8.8"),
             "auto" to listOf("авто dns", "auto dns", "автоднс"),
             "operator" to listOf("операторский", "operator"),
         )
-        for ((id, keys) in mapping) {
-            if (keys.any { lower.contains(it) }) return id
+        for ((baseId, keys) in aliases) {
+            if (keys.any { lower.contains(it) }) {
+                if (wantsDoh) {
+                    val dohId = "doh-$baseId"
+                    if (SettingsStore.dnsPresetById(dohId) != null) return dohId
+                }
+                if (baseId == "mullvad") return "doh-mullvad"
+                return baseId
+            }
+        }
+        // Прямое совпадение по любому id из SettingsStore.DNS_PRESETS
+        for (preset in SettingsStore.DNS_PRESETS) {
+            if (lower.contains(preset.id)) return preset.id
         }
         return null
     }
@@ -386,13 +405,29 @@ internal object SmartAiChat {
             )
         }
 
-        // 4. Свободное общение на любые темы и вопросы
+        // 4. Свободное общение на ЛЮБЫЕ темы через живую локальную GGUF-модель (llama.cpp),
+        //    если она загружена в RAM; иначе — встроенный офлайн-ассистент.
+        val llmReply = queryLocalLlmIfLoaded(trimmed)
         return AiChatMessage(
             id = UUID.randomUUID().toString().take(8),
             timestampMs = System.currentTimeMillis(),
             fromUser = false,
-            text = answerFreeForm(trimmed, lower),
+            text = llmReply ?: answerFreeForm(trimmed, lower),
         )
+    }
+
+    private suspend fun queryLocalLlmIfLoaded(userText: String): String? {
+        if (!LocalLlamaServer.isRunning()) return null
+        val st = SmartAiEngine.stats.value
+        val vpnOn = TunnelManager.running.value
+        val systemPrompt = "Ты MRTT Smart AI — дружелюбный, умный локальный ИИ-помощник, работающий прямо на Android-телефоне пользователя внутри приложения MRTT. " +
+            "Отвечай на русском языке, кратко, по делу и естественно на любые вопросы пользователя (житейские, технические, учебные, про сайты, VPN, DNS, AdBlock). " +
+            "Текущее состояние MRTT: VPN ${if (vpnOn) "включён" else "выключен"}, в памяти ${st.memorizedDomains} сайтов, шагов обучения ${st.trainingStepsCount}."
+        val history = SmartAiEngine.chatMessages.value
+            .takeLast(8)
+            .map { (if (it.fromUser) "user" else "assistant") to it.text }
+            .ifEmpty { listOf("user" to userText) }
+        return LocalLlamaServer.chat(systemPrompt, history, maxTokens = 384)
     }
 
     private fun answerFreeForm(original: String, lower: String): String {

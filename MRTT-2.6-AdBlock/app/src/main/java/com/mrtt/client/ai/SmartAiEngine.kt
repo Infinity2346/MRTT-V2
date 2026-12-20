@@ -40,9 +40,16 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object SmartAiEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val liveAnalysisSemaphore = Semaphore(2)
+    private val liveAnalysisSemaphore = Semaphore(6)
     private val recentLiveSeen = ConcurrentHashMap<String, Long>()
     private val stateLock = Any()
+
+    // Кэш правил AdBlock (чтобы не перечитывать 50 000+ строк с диска на каждом живом домене).
+    private val adRulesLock = Any()
+    @Volatile private var cachedAdRules: DnsRules = DnsRules.EMPTY
+    @Volatile private var cachedAdStamp: Long = -1L
+    @Volatile private var cachedAdAllow: Set<String> = emptySet()
+    @Volatile private var lastDiskSaveMs: Long = 0L
 
     @Volatile private var initialized = false
     @Volatile private var appContext: Context? = null
@@ -156,7 +163,7 @@ object SmartAiEngine {
         ensureInitialized(context)
         val cfg = _settings.value
         scope.launch {
-            GgufModelManager.loadModel(context, cfg.maxRamMb) { cat, msg, det -> appendLog(cat, "", msg, det) }
+            GgufModelManager.loadModel(context, cfg.maxRamMb, cfg.cpuThreads) { cat, msg, det -> appendLog(cat, "", msg, det) }
         }
     }
 
@@ -200,7 +207,7 @@ object SmartAiEngine {
         if (shouldThrottleForBattery(context)) return
         val now = SystemClock.elapsedRealtime()
         val prev = recentLiveSeen[domain]
-        if (prev != null && now - prev < 60_000L) return
+        if (prev != null && now - prev < 20_000L) return
         recentLiveSeen[domain] = now
         if (recentLiveSeen.size > 4000) recentLiveSeen.clear()
 
@@ -213,10 +220,29 @@ object SmartAiEngine {
                     allowAutoApply = true,
                     observedBlocked = blockedByExistingFilter,
                 )
+            } catch (e: Exception) {
+                appendLog(AiLogCategory.ERROR, domain, "Ошибка анализа живого домена", e.message.orEmpty())
             } finally {
                 liveAnalysisSemaphore.release()
             }
         }
+    }
+
+    private fun cachedAdVerdict(adBlock: AdBlock, domain: String): Pair<Boolean, Boolean> {
+        val activeFile = adBlock.active
+        val stamp = if (activeFile.isFile) activeFile.lastModified() xor activeFile.length() else 0L
+        if (stamp != cachedAdStamp) {
+            synchronized(adRulesLock) {
+                if (stamp != cachedAdStamp) {
+                    cachedAdRules = if (activeFile.isFile) runCatching { DnsRules.load(activeFile) }.getOrDefault(DnsRules.EMPTY) else DnsRules.EMPTY
+                    cachedAdAllow = runCatching { adBlock.allowDomains().map { it.lowercase() }.toSet() }.getOrDefault(emptySet())
+                    cachedAdStamp = stamp
+                }
+            }
+        }
+        val allow = domain in cachedAdAllow
+        val blocked = !allow && cachedAdRules.matches(domain)
+        return blocked to allow
     }
 
     // ───────────── Анализ домена / сайта и принятие решения ─────────────
@@ -237,9 +263,8 @@ object SmartAiEngine {
         val bypassSet = currentBypass.lines().map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
 
         val inRuLists = RuDomainLists.isStrictlyRussianDomain(domain)
-        val adVerdict = runCatching { adBlock.verdict(domain) }.getOrNull()
-        val inAdBlock = observedBlocked ?: (adVerdict?.blocked == true)
-        val inAdAllow = adVerdict?.allowed == true
+        val (cachedBlocked, inAdAllow) = cachedAdVerdict(adBlock, domain)
+        val inAdBlock = observedBlocked ?: cachedBlocked
         val inBypass = domain in bypassSet
 
         val features = OnDeviceDomainNet.Features(
@@ -389,8 +414,12 @@ object SmartAiEngine {
             memoryMap[domain] = updatedMemory
             historyList.add(0, record)
             if (historyList.size > 500) historyList.subList(500, historyList.size).clear()
-            store.saveMemory(memoryMap)
-            store.saveHistory(historyList)
+            val nowMs = SystemClock.elapsedRealtime()
+            if (!allowAutoApply || nowMs - lastDiskSaveMs >= 1500L) {
+                store.saveMemory(memoryMap)
+                store.saveHistory(historyList)
+                lastDiskSaveMs = nowMs
+            }
             publishLocked()
         }
 

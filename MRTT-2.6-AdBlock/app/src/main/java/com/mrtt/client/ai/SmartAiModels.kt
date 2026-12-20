@@ -91,7 +91,7 @@ data class SmartAiSettings(
     val learningRate: Float = 0.08f,
     val maxRamMb: Int = 512,
     val cpuThreads: Int = 2,
-    val batterySaverMode: Boolean = true,
+    val batterySaverMode: Boolean = false,
     val customModelUrl: String = "",
     val customModelName: String = "",
 ) {
@@ -130,7 +130,7 @@ data class SmartAiSettings(
                 learningRate = o.optDouble("learning_rate", 0.08).toFloat().coerceIn(0.01f, 0.30f),
                 maxRamMb = o.optInt("max_ram_mb", 512).coerceIn(256, 1536),
                 cpuThreads = o.optInt("cpu_threads", 2).coerceIn(1, 6),
-                batterySaverMode = o.optBoolean("battery_saver_mode", true),
+                batterySaverMode = o.optBoolean("battery_saver_mode", false),
                 customModelUrl = o.optString("custom_model_url", ""),
                 customModelName = o.optString("custom_model_name", ""),
             )

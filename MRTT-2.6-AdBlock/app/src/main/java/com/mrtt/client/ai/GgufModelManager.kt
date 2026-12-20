@@ -299,6 +299,7 @@ internal object GgufModelManager {
     suspend fun loadModel(
         context: Context,
         maxRamMb: Int,
+        cpuThreads: Int = 2,
         onLog: (AiLogCategory, String, String) -> Unit = { _, _, _ -> },
     ): Boolean = withContext(Dispatchers.IO) {
         val file = modelFile(context)
@@ -310,18 +311,18 @@ internal object GgufModelManager {
         return@withContext try {
             val meta = parseGgufHeader(file)
             val fileSizeMb = (file.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
-            val mapBytes = minOf(file.length(), maxRamMb.toLong() * 1024L * 1024L)
             unloadInternal()
-            val raf = RandomAccessFile(file, "r")
-            val channel = raf.channel
-            val buffer = channel.map(FileChannel.MapMode.READ_ONLY, 0L, mapBytes)
-            mappedFile = raf
-            mappedChannel = channel
-            mappedBuffer = buffer
-            nativeLoaded = runCatching {
-                System.loadLibrary("mrtt_llama")
-                true
-            }.getOrDefault(false)
+            val llamaStarted = LocalLlamaServer.start(context, file, cpuThreads)
+            if (!llamaStarted) {
+                val mapBytes = minOf(file.length(), maxRamMb.toLong() * 1024L * 1024L)
+                val raf = RandomAccessFile(file, "r")
+                val channel = raf.channel
+                val buffer = channel.map(FileChannel.MapMode.READ_ONLY, 0L, mapBytes)
+                mappedFile = raf
+                mappedChannel = channel
+                mappedBuffer = buffer
+            }
+            nativeLoaded = llamaStarted
             val effectiveRam = minOf(fileSizeMb, maxRamMb)
             _status.value = AiModelStatus(
                 phase = AiModelPhase.ACTIVE,
@@ -336,7 +337,7 @@ internal object GgufModelManager {
             onLog(
                 AiLogCategory.SYSTEM,
                 "Модель $activeModelId загружена в память ($effectiveRam МБ / лимит $maxRamMb МБ)",
-                "GGUF v${meta.version}, тензоров: ${meta.tensorCount}, нативный llama.cpp: ${if (nativeLoaded) "да" else "локальный нейроклассификатор"}",
+                "GGUF v${meta.version}, тензоров: ${meta.tensorCount}, движок: ${if (nativeLoaded) "llama.cpp (живой LLM)" else "локальный нейроклассификатор"}",
             )
             true
         } catch (e: Exception) {
@@ -373,6 +374,7 @@ internal object GgufModelManager {
     }
 
     private fun unloadInternal() {
+        LocalLlamaServer.stop()
         mappedBuffer = null
         runCatching { mappedChannel?.close() }
         runCatching { mappedFile?.close() }
