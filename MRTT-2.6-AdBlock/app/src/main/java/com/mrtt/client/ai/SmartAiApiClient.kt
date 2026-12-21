@@ -224,14 +224,15 @@ internal object SmartAiApiClient {
         .writeTimeout(10, TimeUnit.SECONDS)
         .build()
 
-    @Volatile private var cachedProxyKey: String = ""
-    @Volatile private var cachedProxyClient: OkHttpClient? = null
+    private data class CachedProxyClient(val key: String, val client: OkHttpClient)
+
+    @Volatile private var cachedProxyClient: CachedProxyClient? = null
 
     private fun getClient(proxy: TunnelProxyConfig?): OkHttpClient {
         if (proxy == null) return directClient
         // Include the password hash so rotated proxy credentials cannot reuse a stale client.
         val key = proxy.cacheKey
-        cachedProxyClient?.takeIf { cachedProxyKey == key }?.let { return it }
+        cachedProxyClient?.takeIf { it.key == key }?.let { return it.client }
         val builder = OkHttpClient.Builder()
             .connectionPool(sharedPool)
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -245,10 +246,23 @@ internal object SmartAiApiClient {
                 else response.request.newBuilder().header("Proxy-Authorization", cred).build()
             }
         }
-        return builder.build().also {
-            cachedProxyKey = key
-            cachedProxyClient = it
+        return builder.build().also { client ->
+            cachedProxyClient = CachedProxyClient(key, client)
         }
+    }
+
+    internal fun useResponsesApi(baseUrl: String, presetId: String): Boolean =
+        baseUrl.contains("openminds.one", ignoreCase = true) || presetId == "openminds"
+
+    internal fun buildApiUrl(baseUrl: String, endpoint: String): String {
+        val base = baseUrl.trim().trimEnd('/')
+        val root = when {
+            base.endsWith("/chat/completions") -> base.removeSuffix("/chat/completions")
+            base.endsWith("/responses") -> base.removeSuffix("/responses")
+            base.endsWith("/models") -> base.removeSuffix("/models")
+            else -> base
+        }
+        return "$root/$endpoint"
     }
 
     private val NON_CHAT_MODEL_MARKERS = listOf(
@@ -269,14 +283,27 @@ internal object SmartAiApiClient {
      * параллельно тестирует кандидатов (короткий запрос 4 токена, таймаут 3.5с) и возвращает
      * ТОЛЬКО реально отвечающие модели, отсортированные от самой быстрой к более медленной!
      */
-    suspend fun fetchLiveModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
+    suspend fun fetchLiveModels(
+        baseUrl: String,
+        apiKey: String,
+        presetId: String = "custom",
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
         val proxy = TunnelProxy.current()
         // Если MRTT VPN активен — сначала идём через туннель, чтобы не ждать таймаут прямого канала под белыми списками!
-        val rawRes = if (proxy != null) {
-            runFetchModels(baseUrl, apiKey, proxy).takeIf { it.isSuccess }
-                ?: runFetchModels(baseUrl, apiKey, null)
+        val rawRes: Result<List<String>>
+        val modelsProxy: TunnelProxyConfig?
+        if (proxy != null) {
+            val viaProxy = runFetchModels(baseUrl, apiKey, proxy)
+            if (viaProxy.isSuccess) {
+                rawRes = viaProxy
+                modelsProxy = proxy
+            } else {
+                rawRes = runFetchModels(baseUrl, apiKey, null)
+                modelsProxy = null
+            }
         } else {
-            runFetchModels(baseUrl, apiKey, null)
+            rawRes = runFetchModels(baseUrl, apiKey, null)
+            modelsProxy = null
         }
         val allIds = rawRes.getOrElse { return@withContext Result.failure(it) }
         val chatCandidates = allIds.filter { isLikelyChatModel(it) }
@@ -293,8 +320,8 @@ internal object SmartAiApiClient {
             }
         }.take(24)
 
-        val useResponses = baseUrl.contains("openminds.one", ignoreCase = true)
-        val probeClient = getClient(proxy).newBuilder()
+        val useResponses = useResponsesApi(baseUrl, presetId)
+        val probeClient = getClient(modelsProxy).newBuilder()
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(4, TimeUnit.SECONDS)
             .build()
@@ -317,8 +344,7 @@ internal object SmartAiApiClient {
         modelId: String,
         useResponses: Boolean,
     ): Long {
-        val base = baseUrl.trim().trimEnd('/')
-        val url = if (useResponses) "$base/responses" else "$base/chat/completions"
+        val url = buildApiUrl(baseUrl, if (useResponses) "responses" else "chat/completions")
         val bodyJson = if (useResponses) {
             JSONObject()
                 .put("model", modelId)
@@ -355,7 +381,7 @@ internal object SmartAiApiClient {
         if (base.isBlank() || apiKey.isBlank()) {
             return Result.failure(IllegalArgumentException("Укажите Base URL и API ключ"))
         }
-        val url = if (base.endsWith("/models")) base else "$base/models"
+        val url = buildApiUrl(base, "models")
         val req = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer ${apiKey.trim()}")
@@ -382,8 +408,7 @@ internal object SmartAiApiClient {
         history: List<Pair<String, String>>,
         onPartial: (String) -> Unit,
     ): Result<String> = withContext(Dispatchers.IO) {
-        val useResponsesFirst = provider.baseUrl.contains("openminds.one", ignoreCase = true) ||
-            provider.presetId == "openminds"
+        val useResponsesFirst = useResponsesApi(provider.baseUrl, provider.presetId)
         val proxy = TunnelProxy.current()
         // Если MRTT-туннель активен, идём сразу через него (без 10-секундного ожидания прямого таймаута под белыми списками!).
         val first = runProviderStream(provider, proxy, useResponsesFirst, systemPrompt, history, onPartial)
@@ -423,11 +448,7 @@ internal object SmartAiApiClient {
         if (base.isBlank() || provider.apiKey.isBlank() || provider.model.isBlank()) {
             return Result.failure(IllegalArgumentException("Не заполнены Base URL, API ключ или модель"))
         }
-        val url = when {
-            base.endsWith("/responses") -> base
-            base.endsWith("/chat/completions") -> base.removeSuffix("/chat/completions") + "/responses"
-            else -> "$base/responses"
-        }
+        val url = buildApiUrl(base, "responses")
         val inputArr = JSONArray().apply {
             for ((role, content) in history.takeLast(10)) {
                 put(JSONObject().put("role", role).put("content", content))
@@ -515,7 +536,7 @@ internal object SmartAiApiClient {
         if (base.isBlank() || provider.apiKey.isBlank() || provider.model.isBlank()) {
             return Result.failure(IllegalArgumentException("Не заполнены Base URL, API ключ или модель"))
         }
-        val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+        val url = buildApiUrl(base, "chat/completions")
         val messagesArr = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
             for ((role, content) in history.takeLast(10)) {

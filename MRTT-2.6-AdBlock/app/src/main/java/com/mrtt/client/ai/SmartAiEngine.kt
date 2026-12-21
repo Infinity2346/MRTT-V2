@@ -178,7 +178,7 @@ object SmartAiEngine {
     suspend fun refreshApiProviderModels(context: Context, providerId: String): String {
         ensureInitialized(context)
         val prov = _apiProviders.value.firstOrNull { it.id == providerId } ?: return "Провайдер не найден"
-        val res = SmartAiApiClient.fetchLiveModels(prov.baseUrl, prov.apiKey)
+        val res = SmartAiApiClient.fetchLiveModels(prov.baseUrl, prov.apiKey, prov.presetId)
         return res.fold(
             onSuccess = { live ->
                 if (live.isEmpty()) return "Ни одна чат-модель не ответила на тестовый запрос"
