@@ -1,7 +1,11 @@
 package com.mrtt.client
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -79,17 +83,14 @@ internal object SmartAiApiClient {
             group = "NVIDIA",
             baseUrl = "https://integrate.api.nvidia.com/v1",
             defaultModels = listOf(
-                "meta/llama-4-maverick-17b-128e-instruct",
                 "meta/llama-4-scout-17b-16e-instruct",
-                "deepseek-ai/deepseek-v3.2",
-                "deepseek-ai/deepseek-r1",
-                "qwen/qwen3-235b-a22b",
+                "meta/llama-4-maverick-17b-128e-instruct",
+                "google/gemma-3-27b-it",
+                "mistralai/mistral-small-24b-instruct",
                 "qwen/qwen2.5-coder-32b-instruct",
                 "nvidia/llama-3.3-nemotron-super-49b-v1",
-                "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+                "deepseek-ai/deepseek-v3.2",
                 "moonshotai/kimi-k2-instruct",
-                "google/gemma-3-27b-it",
-                "mistralai/mistral-large-2-instruct",
             ),
         ),
         AiApiPreset(
@@ -215,30 +216,138 @@ internal object SmartAiApiClient {
         )
     }.getOrNull()
 
-    private fun buildClient(proxy: TunnelProxyConfig?): OkHttpClient {
+    private val sharedPool = ConnectionPool(8, 3, TimeUnit.MINUTES)
+    private val directClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(sharedPool)
+        .connectTimeout(3500, TimeUnit.MILLISECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile private var cachedProxyKey: String = ""
+    @Volatile private var cachedProxyClient: OkHttpClient? = null
+
+    private fun getClient(proxy: TunnelProxyConfig?): OkHttpClient {
+        if (proxy == null) return directClient
+        // Include the password hash so rotated proxy credentials cannot reuse a stale client.
+        val key = proxy.cacheKey
+        cachedProxyClient?.takeIf { cachedProxyKey == key }?.let { return it }
         val builder = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-        if (proxy != null) {
-            builder.proxy(proxy.toJavaProxy())
-            if (proxy.type == Proxy.Type.HTTP && !proxy.password.isNullOrEmpty()) {
-                val cred = Credentials.basic(proxy.username.orEmpty(), proxy.password)
-                builder.proxyAuthenticator { _, response ->
-                    if (response.request.header("Proxy-Authorization") != null) null
-                    else response.request.newBuilder().header("Proxy-Authorization", cred).build()
-                }
+            .connectionPool(sharedPool)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .proxy(proxy.toJavaProxy())
+        if (proxy.type == Proxy.Type.HTTP && !proxy.password.isNullOrEmpty()) {
+            val cred = Credentials.basic(proxy.username.orEmpty(), proxy.password)
+            builder.proxyAuthenticator { _, response ->
+                if (response.request.header("Proxy-Authorization") != null) null
+                else response.request.newBuilder().header("Proxy-Authorization", cred).build()
             }
         }
-        return builder.build()
+        return builder.build().also {
+            cachedProxyKey = key
+            cachedProxyClient = it
+        }
     }
 
-    /** Загружает актуальный список моделей с GET <baseUrl>/models (напрямую или через MRTT-туннель). */
+    private val NON_CHAT_MODEL_MARKERS = listOf(
+        "embed", "rerank", "bge-", "clip", "whisper", "tts", "asr", "audio", "speech",
+        "diffusion", "flux", "sdxl", "imagen", "dall-e", "guard", "reward", "moderation",
+        "parse", "ocr", "vision-only", "retriever", "nemoretriever", "kosmos", "paligemma",
+        "deplot", "vila", "neva", "fuyu", "codellama-70b-python",
+    )
+
+    private fun isLikelyChatModel(id: String): Boolean {
+        val low = id.lowercase()
+        if (NON_CHAT_MODEL_MARKERS.any { low.contains(it) }) return false
+        return true
+    }
+
+    /**
+     * Загружает список моделей с GET <baseUrl>/models, отфильтровывает не-чатовые модели,
+     * параллельно тестирует кандидатов (короткий запрос 4 токена, таймаут 3.5с) и возвращает
+     * ТОЛЬКО реально отвечающие модели, отсортированные от самой быстрой к более медленной!
+     */
     suspend fun fetchLiveModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
-        val direct = runFetchModels(baseUrl, apiKey, null)
-        if (direct.isSuccess) return@withContext direct
-        val proxy = TunnelProxy.current() ?: return@withContext direct
-        runFetchModels(baseUrl, apiKey, proxy)
+        val proxy = TunnelProxy.current()
+        // Если MRTT VPN активен — сначала идём через туннель, чтобы не ждать таймаут прямого канала под белыми списками!
+        val rawRes = if (proxy != null) {
+            runFetchModels(baseUrl, apiKey, proxy).takeIf { it.isSuccess }
+                ?: runFetchModels(baseUrl, apiKey, null)
+        } else {
+            runFetchModels(baseUrl, apiKey, null)
+        }
+        val allIds = rawRes.getOrElse { return@withContext Result.failure(it) }
+        val chatCandidates = allIds.filter { isLikelyChatModel(it) }
+        if (chatCandidates.isEmpty()) return@withContext Result.success(emptyList())
+
+        // Сначала проверяем популярные/быстрые чат-модели (до 24 штук параллельно) и оставляем ТОЛЬКО реально отвечающие!
+        val prioritized = chatCandidates.sortedBy { id ->
+            val l = id.lowercase()
+            when {
+                l.contains("scout") || l.contains("mini") || l.contains("flash") || l.contains("small") || l.contains("8b") || l.contains("7b") -> 0
+                l.contains("maverick") || l.contains("gemma-3") || l.contains("qwen") || l.contains("deepseek") || l.contains("gpt-6") || l.contains("gpt-5") -> 1
+                l.contains("llama-4") || l.contains("llama-3") || l.contains("mistral") || l.contains("kimi") || l.contains("nemotron") -> 2
+                else -> 3
+            }
+        }.take(24)
+
+        val useResponses = baseUrl.contains("openminds.one", ignoreCase = true)
+        val probeClient = getClient(proxy).newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .build()
+
+        val verified = coroutineScope {
+            prioritized.map { modelId ->
+                async {
+                    val ms = probeSingleModel(probeClient, baseUrl, apiKey, modelId, useResponses)
+                    if (ms > 0) modelId to ms else null
+                }
+            }.awaitAll().filterNotNull().sortedBy { it.second }.map { it.first }
+        }
+        Result.success(verified)
+    }
+
+    private fun probeSingleModel(
+        client: OkHttpClient,
+        baseUrl: String,
+        apiKey: String,
+        modelId: String,
+        useResponses: Boolean,
+    ): Long {
+        val base = baseUrl.trim().trimEnd('/')
+        val url = if (useResponses) "$base/responses" else "$base/chat/completions"
+        val bodyJson = if (useResponses) {
+            JSONObject()
+                .put("model", modelId)
+                .put("input", "ok")
+                .put("max_output_tokens", 8)
+                .put("store", false)
+                .put("stream", false)
+        } else {
+            JSONObject()
+                .put("model", modelId)
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
+                .put("max_tokens", 6)
+                .put("stream", false)
+                .put("chat_template_kwargs", JSONObject().put("thinking", false).put("enable_thinking", false))
+        }
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${apiKey.trim()}")
+            .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        val t0 = System.nanoTime()
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching -1L
+                val text = resp.body?.string().orEmpty()
+                if (text.isBlank()) return@runCatching -1L
+                ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+            }
+        }.getOrDefault(-1L)
     }
 
     private fun runFetchModels(baseUrl: String, apiKey: String, proxy: TunnelProxyConfig?): Result<List<String>> {
@@ -253,7 +362,7 @@ internal object SmartAiApiClient {
             .get()
             .build()
         return runCatching {
-            buildClient(proxy).newCall(req).execute().use { resp ->
+            getClient(proxy).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 val body = resp.body?.string().orEmpty()
                 val data = JSONObject(body).optJSONArray("data") ?: error("Нет списка data")
@@ -275,26 +384,31 @@ internal object SmartAiApiClient {
     ): Result<String> = withContext(Dispatchers.IO) {
         val useResponsesFirst = provider.baseUrl.contains("openminds.one", ignoreCase = true) ||
             provider.presetId == "openminds"
-        val direct = if (useResponsesFirst) {
-            runResponsesApiStream(provider, null, systemPrompt, history, onPartial)
-        } else {
-            val r = runChatStream(provider, null, systemPrompt, history, onPartial)
-            val errMsg = r.exceptionOrNull()?.message.orEmpty()
-            if (r.isFailure && (errMsg.contains("HTTP 404") || errMsg.contains("responses", ignoreCase = true))) {
-                runResponsesApiStream(provider, null, systemPrompt, history, onPartial)
-            } else r
-        }
-        if (direct.isSuccess) return@withContext direct
-        val proxy = TunnelProxy.current() ?: return@withContext direct
+        val proxy = TunnelProxy.current()
+        // Если MRTT-туннель активен, идём сразу через него (без 10-секундного ожидания прямого таймаута под белыми списками!).
+        val first = runProviderStream(provider, proxy, useResponsesFirst, systemPrompt, history, onPartial)
+        if (first.isSuccess || proxy == null) return@withContext first
+        // Try the direct channel only when the tunnel path failed.
+        runProviderStream(provider, null, useResponsesFirst, systemPrompt, history, onPartial)
+    }
+
+    private fun runProviderStream(
+        provider: AiApiProviderConfig,
+        proxy: TunnelProxyConfig?,
+        useResponsesFirst: Boolean,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        onPartial: (String) -> Unit,
+    ): Result<String> {
         if (useResponsesFirst) {
-            runResponsesApiStream(provider, proxy, systemPrompt, history, onPartial)
-        } else {
-            val r = runChatStream(provider, proxy, systemPrompt, history, onPartial)
-            val errMsg = r.exceptionOrNull()?.message.orEmpty()
-            if (r.isFailure && (errMsg.contains("HTTP 404") || errMsg.contains("responses", ignoreCase = true))) {
-                runResponsesApiStream(provider, proxy, systemPrompt, history, onPartial)
-            } else r
+            return runResponsesApiStream(provider, proxy, systemPrompt, history, onPartial)
         }
+        val r = runChatStream(provider, proxy, systemPrompt, history, onPartial)
+        val errMsg = r.exceptionOrNull()?.message.orEmpty()
+        if (r.isFailure && (errMsg.contains("HTTP 404") || errMsg.contains("responses", ignoreCase = true))) {
+            return runResponsesApiStream(provider, proxy, systemPrompt, history, onPartial)
+        }
+        return r
     }
 
     /** Поддержка OpenAI Responses API (`POST /v1/responses`), используемого OpenMinds One / Codex. */
@@ -334,7 +448,7 @@ internal object SmartAiApiClient {
             .build()
 
         return runCatching {
-            val client = buildClient(proxy)
+            val client = getClient(proxy)
             val acc = StringBuilder()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
@@ -411,9 +525,11 @@ internal object SmartAiApiClient {
         val payload = JSONObject()
             .put("model", provider.model)
             .put("messages", messagesArr)
-            .put("temperature", 0.6)
+            .put("max_tokens", 512)
+            .put("temperature", 0.5)
             .put("stream", true)
             .put("store", false)
+            .put("chat_template_kwargs", JSONObject().put("thinking", false).put("enable_thinking", false))
 
         val req = Request.Builder()
             .url(url)
@@ -423,7 +539,7 @@ internal object SmartAiApiClient {
             .build()
 
         return runCatching {
-            val client = buildClient(proxy)
+            val client = getClient(proxy)
             val acc = StringBuilder()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {

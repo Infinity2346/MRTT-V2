@@ -181,15 +181,15 @@ object SmartAiEngine {
         val res = SmartAiApiClient.fetchLiveModels(prov.baseUrl, prov.apiKey)
         return res.fold(
             onSuccess = { live ->
-                if (live.isEmpty()) return "Сервер вернул пустой список моделей"
-                val merged = (live + prov.availableModels).distinct()
-                val nextModel = if (prov.model in merged) prov.model else live.first()
+                if (live.isEmpty()) return "Ни одна чат-модель не ответила на тестовый запрос"
+                // Сохраняем ТОЛЬКО реально ответившие модели (отсортированы от самой быстрой!)
+                val nextModel = live.first()
                 addOrUpdateApiProvider(
                     context,
-                    prov.copy(model = nextModel, availableModels = merged),
+                    prov.copy(model = nextModel, availableModels = live),
                     selectNow = _settings.value.activeApiProviderId == prov.id,
                 )
-                "Загружено моделей с API: ${live.size}"
+                "Проверено и добавлено рабочих моделей: ${live.size} (быстрейшая: $nextModel)"
             },
             onFailure = { "Не удалось загрузить список моделей: ${it.message}" },
         )
