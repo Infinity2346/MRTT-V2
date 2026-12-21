@@ -496,6 +496,24 @@ class SmartAiScenariosTest {
     }
 
     @Test
+    fun scenario21_dnsSpoofingSwitchesToEncryptedDoh() {
+        val d = SmartAiTrafficGuardian.evaluateScenario(
+            SmartAiTrafficGuardian.LiveTrafficSignal(
+                domain = "youtube.com",
+                isRussian = false,
+                isProtectedForeign = true,
+                isGeoAi = false,
+                isMedia = false,
+                dnsSpoofDetected = true,
+                activeDnsId = "cloudflare",
+            )
+        )
+        assertEquals(SmartAiTrafficGuardian.TrafficScenario.DNS_SPOOF_DETECTED_ENCRYPTED_FAILOVER, d.scenario)
+        assertEquals("doh-cloudflare", d.dnsPreset)
+        assertTrue(d.shouldSwitchGlobalDns)
+    }
+
+    @Test
     fun apiJsonImportParsesOpenCodeProviderConfig() {
         val sample = """
             {

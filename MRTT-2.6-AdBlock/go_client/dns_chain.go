@@ -287,8 +287,16 @@ func (c *dnsChain) resolve(ctx context.Context, query []byte) ([]byte, error) {
 			}
 			continue
 		}
+		// Anti-spoof guard (Red Atlas / ТСПУ): plain UDP:53 to 1.1.1.1 / 8.8.8.8 (or any UDP DNS)
+		// can receive forged NXDOMAIN or sinkhole IPs (0.0.0.0 / 127.x.x.x) from ISP interceptors.
+		// Verify suspicious UDP replies over TCP:53 / DoH so ANY chosen DNS works unspoofed!
+		if c.upstreams[i].kind == "udp" && isSuspiciousUDPDNSReply(resp) {
+			if verified, ok := c.verifyUnspoofedReply(ctx, c.upstreams[i], query); ok {
+				resp = verified
+			}
+		}
 		c.markOK(i)
-		// SERVFAIL/REFUSED отсеяны валидацией — здесь только rcode 0/NXDOMAIN.
+		// SERVFAIL/REFUSED отсеяны валидацией — здесь только проверенный ответ.
 		c.cachePut(cacheKey, resp, dnsChainCacheTTL(resp))
 		return resp, nil
 	}
@@ -323,6 +331,128 @@ func validateDNSReply(query, resp []byte) error {
 		return errors.New("REFUSED")
 	}
 	return nil
+}
+
+// isSuspiciousUDPDNSReply returns true if a plain UDP:53 reply is NXDOMAIN (rcode=3)
+// or contains a sinkhole A-record (0.0.0.0 or 127.x.x.x) — typical ISP/ТСПУ spoof signatures.
+func isSuspiciousUDPDNSReply(resp []byte) bool {
+	if len(resp) < 12 {
+		return false
+	}
+	rcode := resp[3] & 0x0F
+	if rcode == 3 {
+		return true
+	}
+	if rcode != 0 {
+		return false
+	}
+	var p dnsmessage.Parser
+	if _, err := p.Start(resp); err != nil {
+		return false
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return false
+	}
+	for {
+		hdr, err := p.AnswerHeader()
+		if err != nil {
+			break
+		}
+		if hdr.Type == dnsmessage.TypeA {
+			if a, err := p.AResource(); err == nil {
+				if a.A[0] == 0 || a.A[0] == 127 {
+					return true
+				}
+			}
+		} else {
+			_ = p.SkipAnswer()
+		}
+	}
+	return false
+}
+
+// dohEquivalentForUDP maps common plain UDP DNS IPs to their official encrypted DoH endpoint.
+func dohEquivalentForUDP(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	switch host {
+	case "1.1.1.1", "1.0.0.1":
+		return "https://cloudflare-dns.com/dns-query"
+	case "8.8.8.8", "8.8.4.4":
+		return "https://dns.google/dns-query"
+	case "9.9.9.9", "149.112.112.112":
+		return "https://dns.quad9.net/dns-query"
+	case "94.140.14.14", "94.140.15.15":
+		return "https://dns.adguard-dns.com/dns-query"
+	case "77.88.8.8", "77.88.8.1":
+		return "https://common.dot.dns.yandex.net/dns-query"
+	default:
+		return ""
+	}
+}
+
+// verifyUnspoofedReply re-queries over encrypted DoH (when available for that DNS) or TCP:53
+// when a plain UDP:53 server returns a suspicious NXDOMAIN/sinkhole reply.
+func (c *dnsChain) verifyUnspoofedReply(ctx context.Context, u dnsUpstream, query []byte) ([]byte, bool) {
+	verifyCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	defer cancel()
+
+	// 1. Prefer encrypted DoH for the exact same provider (1.1.1.1 -> DoH Cloudflare, 8.8.8.8 -> DoH Google, etc.)
+	if dohURL := dohEquivalentForUDP(u.addr); dohURL != "" {
+		dohUp := dnsUpstream{kind: "doh", addr: dohURL}
+		if resp, err := c.exchangeFn(verifyCtx, dohUp, query); err == nil && validateDNSReply(query, resp) == nil {
+			if (resp[3] & 0x0F) == 0 && !isSuspiciousUDPDNSReply(resp) {
+				log.Printf("[DNS-ANTISPOOF] Подмена UDP %s отбита через DoH (%s)", u.addr, dohURL)
+				return resp, true
+			}
+		}
+	}
+
+	// 2. Fallback: verify over TCP:53 to the same DNS server (bypasses stateless UDP:53 spoofers).
+	if resp, err := c.exchangeTCP(verifyCtx, u.addr, query); err == nil && validateDNSReply(query, resp) == nil {
+		if (resp[3] & 0x0F) == 0 && !isSuspiciousUDPDNSReply(resp) {
+			log.Printf("[DNS-ANTISPOOF] Подмена UDP %s отбита через TCP:53", u.addr)
+			return resp, true
+		}
+	}
+	return nil, false
+}
+
+func (c *dnsChain) exchangeTCP(ctx context.Context, addr string, query []byte) ([]byte, error) {
+	dial := c.dialContext
+	if dial == nil {
+		var d net.Dialer
+		dial = d.DialContext
+	}
+	conn, err := dial(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	frame := make([]byte, 2+len(query))
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(query)))
+	copy(frame[2:], query)
+	if _, err := conn.Write(frame); err != nil {
+		return nil, err
+	}
+	lenBuf := make([]byte, 2)
+	if _, err := io.ReadFull(conn, lenBuf); err != nil {
+		return nil, err
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf))
+	if respLen < 12 || respLen > 4096 {
+		return nil, errors.New("некорректная длина TCP DNS-ответа")
+	}
+	resp := make([]byte, respLen)
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func (c *dnsChain) exchange(ctx context.Context, u dnsUpstream, query []byte) ([]byte, error) {

@@ -79,10 +79,17 @@ internal object SmartAiApiClient {
             group = "NVIDIA",
             baseUrl = "https://integrate.api.nvidia.com/v1",
             defaultModels = listOf(
-                "meta/llama-3.3-70b-instruct",
+                "meta/llama-4-maverick-17b-128e-instruct",
+                "meta/llama-4-scout-17b-16e-instruct",
+                "deepseek-ai/deepseek-v3.2",
                 "deepseek-ai/deepseek-r1",
+                "qwen/qwen3-235b-a22b",
                 "qwen/qwen2.5-coder-32b-instruct",
-                "nvidia/llama-3.1-nemotron-70b-instruct",
+                "nvidia/llama-3.3-nemotron-super-49b-v1",
+                "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+                "moonshotai/kimi-k2-instruct",
+                "google/gemma-3-27b-it",
+                "mistralai/mistral-large-2-instruct",
             ),
         ),
         AiApiPreset(
@@ -226,16 +233,161 @@ internal object SmartAiApiClient {
         return builder.build()
     }
 
+    /** Загружает актуальный список моделей с GET <baseUrl>/models (напрямую или через MRTT-туннель). */
+    suspend fun fetchLiveModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
+        val direct = runFetchModels(baseUrl, apiKey, null)
+        if (direct.isSuccess) return@withContext direct
+        val proxy = TunnelProxy.current() ?: return@withContext direct
+        runFetchModels(baseUrl, apiKey, proxy)
+    }
+
+    private fun runFetchModels(baseUrl: String, apiKey: String, proxy: TunnelProxyConfig?): Result<List<String>> {
+        val base = baseUrl.trim().trimEnd('/')
+        if (base.isBlank() || apiKey.isBlank()) {
+            return Result.failure(IllegalArgumentException("Укажите Base URL и API ключ"))
+        }
+        val url = if (base.endsWith("/models")) base else "$base/models"
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${apiKey.trim()}")
+            .get()
+            .build()
+        return runCatching {
+            buildClient(proxy).newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val body = resp.body?.string().orEmpty()
+                val data = JSONObject(body).optJSONArray("data") ?: error("Нет списка data")
+                buildList {
+                    for (i in 0 until data.length()) {
+                        val id = data.optJSONObject(i)?.optString("id").orEmpty().trim()
+                        if (id.isNotEmpty()) add(id)
+                    }
+                }.distinct().sorted()
+            }
+        }
+    }
+
     suspend fun chatStream(
         provider: AiApiProviderConfig,
         systemPrompt: String,
         history: List<Pair<String, String>>,
         onPartial: (String) -> Unit,
     ): Result<String> = withContext(Dispatchers.IO) {
-        val direct = runChatStream(provider, null, systemPrompt, history, onPartial)
+        val useResponsesFirst = provider.baseUrl.contains("openminds.one", ignoreCase = true) ||
+            provider.presetId == "openminds"
+        val direct = if (useResponsesFirst) {
+            runResponsesApiStream(provider, null, systemPrompt, history, onPartial)
+        } else {
+            val r = runChatStream(provider, null, systemPrompt, history, onPartial)
+            val errMsg = r.exceptionOrNull()?.message.orEmpty()
+            if (r.isFailure && (errMsg.contains("HTTP 404") || errMsg.contains("responses", ignoreCase = true))) {
+                runResponsesApiStream(provider, null, systemPrompt, history, onPartial)
+            } else r
+        }
         if (direct.isSuccess) return@withContext direct
         val proxy = TunnelProxy.current() ?: return@withContext direct
-        runChatStream(provider, proxy, systemPrompt, history, onPartial)
+        if (useResponsesFirst) {
+            runResponsesApiStream(provider, proxy, systemPrompt, history, onPartial)
+        } else {
+            val r = runChatStream(provider, proxy, systemPrompt, history, onPartial)
+            val errMsg = r.exceptionOrNull()?.message.orEmpty()
+            if (r.isFailure && (errMsg.contains("HTTP 404") || errMsg.contains("responses", ignoreCase = true))) {
+                runResponsesApiStream(provider, proxy, systemPrompt, history, onPartial)
+            } else r
+        }
+    }
+
+    /** Поддержка OpenAI Responses API (`POST /v1/responses`), используемого OpenMinds One / Codex. */
+    private fun runResponsesApiStream(
+        provider: AiApiProviderConfig,
+        proxy: TunnelProxyConfig?,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        onPartial: (String) -> Unit,
+    ): Result<String> {
+        val base = provider.baseUrl.trim().trimEnd('/')
+        if (base.isBlank() || provider.apiKey.isBlank() || provider.model.isBlank()) {
+            return Result.failure(IllegalArgumentException("Не заполнены Base URL, API ключ или модель"))
+        }
+        val url = when {
+            base.endsWith("/responses") -> base
+            base.endsWith("/chat/completions") -> base.removeSuffix("/chat/completions") + "/responses"
+            else -> "$base/responses"
+        }
+        val inputArr = JSONArray().apply {
+            for ((role, content) in history.takeLast(10)) {
+                put(JSONObject().put("role", role).put("content", content))
+            }
+        }
+        val payload = JSONObject()
+            .put("model", provider.model)
+            .put("instructions", systemPrompt)
+            .put("input", inputArr)
+            .put("store", false)
+            .put("stream", true)
+
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${provider.apiKey.trim()}")
+            .header("Accept", "text/event-stream")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        return runCatching {
+            val client = buildClient(proxy)
+            val acc = StringBuilder()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string().orEmpty().take(240)
+                    error("HTTP ${resp.code}: $errBody")
+                }
+                val contentType = resp.header("Content-Type").orEmpty()
+                if (contentType.contains("application/json", ignoreCase = true)) {
+                    val body = resp.body?.string().orEmpty()
+                    val text = extractResponsesJsonText(body)
+                    val cleaned = THINK_REGEX.replace(text, "").trim()
+                    if (cleaned.isNotEmpty()) onPartial(cleaned)
+                    return@runCatching cleaned.ifBlank { error("Пустой ответ Responses API") }
+                }
+                val reader = resp.body?.charStream()?.buffered() ?: error("Нет тела ответа")
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val data = line.removePrefix("data:").trim()
+                    if (data == "[DONE]") break
+                    val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                    val type = obj.optString("type")
+                    val delta = when (type) {
+                        "response.output_text.delta" -> obj.optString("delta")
+                        "response.output_text.done" -> if (acc.isEmpty()) obj.optString("text") else ""
+                        else -> obj.optString("delta").takeIf { type.contains("text.delta") }.orEmpty()
+                    }
+                    if (delta.isNotEmpty()) {
+                        acc.append(delta)
+                        val visible = THINK_REGEX.replace(acc.toString(), "").trimStart()
+                        if (visible.isNotEmpty()) onPartial(visible)
+                    }
+                }
+            }
+            THINK_REGEX.replace(acc.toString(), "").trim().ifBlank { error("Пустой потоковый ответ Responses API") }
+        }
+    }
+
+    internal fun extractResponsesJsonText(rawJson: String): String {
+        val root = JSONObject(rawJson)
+        root.optString("output_text").takeIf { it.isNotBlank() }?.let { return it }
+        val output = root.optJSONArray("output") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until output.length()) {
+            val item = output.optJSONObject(i) ?: continue
+            val content = item.optJSONArray("content") ?: continue
+            for (j in 0 until content.length()) {
+                val part = content.optJSONObject(j) ?: continue
+                val t = part.optString("text")
+                if (t.isNotEmpty()) sb.append(t)
+            }
+        }
+        return sb.toString()
     }
 
     private fun runChatStream(

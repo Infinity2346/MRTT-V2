@@ -299,6 +299,23 @@ internal object SmartAiChat {
             )
         }
 
+        // 1b. Проверка подмены DNS (ТСПУ на Google 8.8.8.8 / Cloudflare 1.1.1.1)
+        if (lower.contains("подмен") || lower.contains("перехват") || (lower.contains("quad9") && lower.contains("провер"))) {
+            val check = SmartAiDnsRacer.detectDnsSpoofing()
+            val title = SettingsStore.goDnsDisplay(check.recommendedPreset).title
+            return AiChatMessage(
+                id = UUID.randomUUID().toString().take(8),
+                timestampMs = System.currentTimeMillis(),
+                fromUser = false,
+                text = "${check.details}\n\nРекомендую переключить DNS MRTT на «$title» (устойчив к перехвату UDP:53).",
+                proposal = AiProposedAction(
+                    kind = AiProposalKind.DNS_PRESET,
+                    summary = "Защита от подмены DNS -> $title",
+                    dnsPreset = check.recommendedPreset,
+                ),
+            )
+        }
+
         // 2. Изменение числа воркеров MRTT («поставь 25 воркеров»)
         if (lower.contains("воркер") || lower.contains("поток")) {
             val n = WORKERS_NUM_REGEX.find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()

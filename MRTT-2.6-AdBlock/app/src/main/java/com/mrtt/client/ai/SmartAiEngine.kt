@@ -175,6 +175,26 @@ object SmartAiEngine {
         appendLog(AiLogCategory.SYSTEM, "", "Выбран движок чата AI: $label", "")
     }
 
+    suspend fun refreshApiProviderModels(context: Context, providerId: String): String {
+        ensureInitialized(context)
+        val prov = _apiProviders.value.firstOrNull { it.id == providerId } ?: return "Провайдер не найден"
+        val res = SmartAiApiClient.fetchLiveModels(prov.baseUrl, prov.apiKey)
+        return res.fold(
+            onSuccess = { live ->
+                if (live.isEmpty()) return "Сервер вернул пустой список моделей"
+                val merged = (live + prov.availableModels).distinct()
+                val nextModel = if (prov.model in merged) prov.model else live.first()
+                addOrUpdateApiProvider(
+                    context,
+                    prov.copy(model = nextModel, availableModels = merged),
+                    selectNow = _settings.value.activeApiProviderId == prov.id,
+                )
+                "Загружено моделей с API: ${live.size}"
+            },
+            onFailure = { "Не удалось загрузить список моделей: ${it.message}" },
+        )
+    }
+
     fun updateSettings(context: Context, transform: (SmartAiSettings) -> SmartAiSettings) {
         ensureInitialized(context)
         val prev = _settings.value

@@ -32,6 +32,7 @@ internal object SmartAiTrafficGuardian {
         VOICE_VIDEO_CALL_LOW_JITTER("Звонок (голос/видео) -> стабильный канал без обрывов"),
         MESSENGER_KEEPALIVE("Мессенджер -> приоритетный стабильный канал"),
         LARGE_UPDATE_CDN_BOOST("Скачивание обновлений/игр -> максимальная пропускная способность"),
+        DNS_SPOOF_DETECTED_ENCRYPTED_FAILOVER("Подмена UDP DNS (ТСПУ) -> переход на DoH / Quad9"),
     }
 
     data class LiveTrafficSignal(
@@ -44,6 +45,7 @@ internal object SmartAiTrafficGuardian {
         val directLatencyMs: Int = 0,
         val tunnelReachable: Boolean = true,
         val dnsNxDomain: Boolean = false,
+        val dnsSpoofDetected: Boolean = false,
         val httpStatus: Int = 200,
         val activeDnsId: String = "auto",
         val activeDnsFailed: Boolean = false,
@@ -351,6 +353,28 @@ internal object SmartAiTrafficGuardian {
                 trainTargetMedia = 1f,
                 trainTargetDirect = if (sig.isRussian) 1f else 0f,
                 reason = "CDN обновлений/загрузок -> максимальная скорость без AdBlock ($dns)",
+            )
+        }
+
+        // Сценарий 21: Обнаружена подмена обычного UDP DNS (8.8.8.8 / 1.1.1.1 -> ложный NXDOMAIN)
+        // Немедленно уходим на зашифрованный DoH (doh-cloudflare) или чистый Quad9 (9.9.9.9)!
+        if (sig.dnsSpoofDetected) {
+            val safeDns = if (sig.activeDnsId == "quad9") "doh-cloudflare" else "doh-cloudflare"
+            return AdaptiveDecision(
+                scenario = TrafficScenario.DNS_SPOOF_DETECTED_ENCRYPTED_FAILOVER,
+                route = if (sig.isRussian && sig.directReachable) AiRouteAction.DIRECT else AiRouteAction.VPN,
+                adAction = AiAdAction.IGNORE,
+                contentKind = AiContentKind.CONTENT,
+                dnsPreset = safeDns,
+                shouldSwitchGlobalDns = sig.activeDnsId != safeDns && sig.activeDnsId != "quad9" && !sig.activeDnsId.startsWith("doh-"),
+                shouldBoostTunnel = false,
+                shouldAutoBlockAd = false,
+                skipTunnelWaste = false,
+                trainTargetRussian = if (sig.isRussian) 1f else 0f,
+                trainTargetAd = 0f,
+                trainTargetMedia = 0f,
+                trainTargetDirect = if (sig.isRussian) 1f else 0f,
+                reason = "Перехват/подмена UDP DNS провайдером -> переключение на зашифрованный DNS ($safeDns / Quad9)",
             )
         }
 

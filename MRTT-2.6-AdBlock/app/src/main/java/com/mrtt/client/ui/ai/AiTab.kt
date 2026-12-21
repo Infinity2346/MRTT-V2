@@ -483,6 +483,14 @@ fun AiTab() {
                                                 Text("Выбрать")
                                             }
                                         }
+                                        TextButton(onClick = {
+                                            scope.launch {
+                                                val msg = SmartAiEngine.refreshApiProviderModels(context, prov.id)
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }) {
+                                            Text("Модели")
+                                        }
                                         IconButton(onClick = { SmartAiEngine.deleteApiProvider(context, prov.id) }) {
                                             Icon(Icons.Filled.DeleteOutline, contentDescription = "Удалить API", modifier = Modifier.size(18.dp))
                                         }

@@ -87,11 +87,12 @@ internal object SmartAiDnsRacer {
                 "cloudflare" to "1.1.1.1",
             )
             else -> listOf(
-                "cloudflare" to "1.1.1.1",
-                "google" to "8.8.8.8",
+                "quad9" to "9.9.9.9",
                 "adguard" to "94.140.14.14",
                 "xbox" to "111.88.96.54",
                 "comss" to "83.220.169.155",
+                "cloudflare" to "1.1.1.1",
+                "google" to "8.8.8.8",
             )
         }
         val results = coroutineScope {
@@ -124,8 +125,56 @@ internal object SmartAiDnsRacer {
         winner
     }
 
+    data class SpoofCheckResult(
+        val spoofDetected: Boolean,
+        val details: String,
+        val recommendedPreset: String,
+    )
+
+    /**
+     * Проверяет подмену обычного UDP:53 DNS к 1.1.1.1 / 8.8.8.8 (ложный NXDOMAIN или заглушка 127.0.0.1/0.0.0.0)
+     * в сравнении с чистым Quad9 (9.9.9.9). При обнаружении подмены рекомендует DoH или Quad9.
+     */
+    suspend fun detectDnsSpoofing(canaryDomain: String = "youtube.com"): SpoofCheckResult = withContext(Dispatchers.IO) {
+        val (cfOk, cfRcode, cfBogus) = probeUdpDnsDetailed("1.1.1.1", canaryDomain, 900)
+        val (ggOk, ggRcode, ggBogus) = probeUdpDnsDetailed("8.8.8.8", canaryDomain, 900)
+        val (q9Ok, q9Rcode, q9Bogus) = probeUdpDnsDetailed("9.9.9.9", canaryDomain, 900)
+
+        val cfSpoofed = cfOk && (cfRcode == 3 || cfBogus)
+        val ggSpoofed = ggOk && (ggRcode == 3 || ggBogus)
+        val q9Clean = q9Ok && q9Rcode == 0 && !q9Bogus
+
+        if (cfSpoofed || ggSpoofed) {
+            val which = listOfNotNull(
+                if (cfSpoofed) "Cloudflare 1.1.1.1 (rcode=$cfRcode)" else null,
+                if (ggSpoofed) "Google 8.8.8.8 (rcode=$ggRcode)" else null,
+            ).joinToString(", ")
+            return@withContext SpoofCheckResult(
+                spoofDetected = true,
+                details = "Обнаружена подмена UDP DNS ($which) на домене $canaryDomain. Quad9 9.9.9.9: ${if (q9Clean) "чистый ответ" else "недоступен"}.",
+                recommendedPreset = if (q9Clean) "quad9" else "doh-cloudflare",
+            )
+        }
+        SpoofCheckResult(
+            spoofDetected = false,
+            details = "Явной подмены UDP DNS на $canaryDomain не выявлено (для максимальной защиты рекомендуется DoH или Quad9 9.9.9.9).",
+            recommendedPreset = "doh-cloudflare",
+        )
+    }
+
     private fun probeUdpDnsForDomain(serverIp: String, domain: String, timeoutMs: Int): Int {
         val started = SystemClock.elapsedRealtime()
+        val (ok, rcode, bogus) = probeUdpDnsDetailed(serverIp, domain, timeoutMs)
+        // Никогда не засчитываем ложный NXDOMAIN (rcode=3) или IP-заглушку (0.0.0.0 / 127.*) как победу DNS!
+        return if (ok && rcode == 0 && !bogus) {
+            (SystemClock.elapsedRealtime() - started).toInt().coerceAtLeast(1)
+        } else {
+            -1
+        }
+    }
+
+    /** Возвращает (answered, rcode, isBogusOrSinkholeIP). */
+    private fun probeUdpDnsDetailed(serverIp: String, domain: String, timeoutMs: Int): Triple<Boolean, Int, Boolean> {
         return try {
             val txId = Random.nextInt(0, 0x10000)
             val query = buildDnsAQuery(txId, domain)
@@ -140,15 +189,36 @@ internal object SmartAiDnsRacer {
                     val rxId = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
                     val isResp = (buf[2].toInt() and 0x80) != 0
                     val rcode = buf[3].toInt() and 0x0F
-                    if (rxId == txId && isResp && (rcode == 0 || rcode == 3)) {
-                        return (SystemClock.elapsedRealtime() - started).toInt().coerceAtLeast(1)
+                    val anCount = ((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)
+                    if (rxId == txId && isResp) {
+                        val bogus = rcode == 0 && anCount > 0 && hasSinkholeIPv4(buf, resp.length)
+                        return Triple(true, rcode, bogus)
                     }
                 }
             }
-            -1
+            Triple(false, -1, false)
         } catch (_: Exception) {
-            -1
+            Triple(false, -1, false)
         }
+    }
+
+    /** Проверяет, содержит ли конец DNS-ответа A-запись с заглушкой 0.0.0.0, 127.x.x.x или 10.x.x.x. */
+    private fun hasSinkholeIPv4(buf: ByteArray, len: Int): Boolean {
+        if (len < 16) return false
+        // Ищем типовую A-запись: TYPE=0x0001 CLASS=0x0001 ... RDLENGTH=0x0004 + 4 байта IP
+        var i = 12
+        while (i + 10 <= len) {
+            val rdLen = ((buf[i + 4].toInt() and 0xFF) shl 8) or (buf[i + 5].toInt() and 0xFF)
+            if (buf[i] == 0.toByte() && buf[i + 1] == 1.toByte() &&
+                buf[i + 2] == 0.toByte() && buf[i + 3] == 1.toByte() &&
+                rdLen == 4 && i + 10 <= len
+            ) {
+                val b0 = buf[i + 6].toInt() and 0xFF
+                if (b0 == 0 || b0 == 127 || b0 == 10) return true
+            }
+            i++
+        }
+        return false
     }
 
     private fun buildDnsAQuery(txId: Int, domain: String): ByteArray {
