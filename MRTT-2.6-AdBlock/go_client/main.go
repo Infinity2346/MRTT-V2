@@ -307,7 +307,11 @@ func main() {
 		diagProvider = "MAX"
 	}
 	if binding != nil {
-		log.Printf("[КЛИЕНТ] Серверная привязка TURN: %s", binding.provider)
+		bindingLabel := strings.ToUpper(binding.provider)
+		if binding.isBothMode() {
+			bindingLabel = "VK + MAX"
+		}
+		log.Printf("[КЛИЕНТ] Серверная привязка TURN: %s", bindingLabel)
 	} else {
 		log.Printf("[КЛИЕНТ] VK auth mode: %s", activeVkAuthMode)
 	}

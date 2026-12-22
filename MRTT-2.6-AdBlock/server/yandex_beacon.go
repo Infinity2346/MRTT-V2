@@ -252,7 +252,7 @@ func (m *yandexBeaconManager) fetchBootstrapPool(ctx context.Context) ([]binding
 	}
 	var candidates []bindingGrant
 	for _, g := range registry.Grants {
-		if (g.Provider == "max" || g.Provider == "vk") && g.Account != "" {
+		if isValidBindingProvider(g.Provider) && g.Account != "" {
 			candidates = append(candidates, g)
 		}
 	}

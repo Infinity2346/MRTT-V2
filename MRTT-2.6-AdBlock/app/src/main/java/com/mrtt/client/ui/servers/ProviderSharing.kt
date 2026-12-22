@@ -356,22 +356,23 @@ internal fun ProviderAccountFields(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (manage) {
             Text(
-                "Можно добавить несколько аккаунтов VK и MAX и назначать разные на каждый конфиг и подписку.",
+                "Аккаунты VK, MAX и OK (Beta) для конфигов и подписок.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (provider in listOf("vk", "max")) {
+                for (provider in listOf("vk", "max", "ok")) {
                     val count = accounts.values.count { it == provider }
-                    val chipText = if (!busy && (count > 0 || accounts.isNotEmpty())) "${provider.uppercase()} ($count)" else provider.uppercase()
+                    val baseLabel = if (provider == "ok") "OK (Beta)" else provider.uppercase()
+                    val chipText = if (!busy && (count > 0 || accounts.isNotEmpty())) "$baseLabel ($count)" else baseLabel
                     FilterChip(
                         selected = tab == provider,
                         onClick = { tab = provider },
                         modifier = Modifier.weight(1f),
                         shape = CircleShape,
-                        leadingIcon = {
+                        leadingIcon = if (provider == "ok") null else ({
                             Icon(painterResource(if (provider == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
-                        },
+                        }),
                         label = { Text(chipText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
                 }
@@ -448,8 +449,9 @@ internal fun ProviderAccountFields(
         }
         if (manage) {
             val tabCount = accounts.values.count { it == tab }
+            val tabLabel = formatProviderLabel(tab)
             if (!busy && tabCount == 0 && message.isBlank()) {
-                Text("Аккаунтов ${tab.uppercase()} пока нет", style = MaterialTheme.typography.bodySmall,
+                Text("Аккаунтов $tabLabel пока нет", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Button(
@@ -458,7 +460,7 @@ internal fun ProviderAccountFields(
                 modifier = Modifier.fillMaxWidth(),
                 shape = CircleShape,
             ) {
-                Text(if (tabCount > 0) "Добавить ещё аккаунт ${tab.uppercase()}" else "Добавить аккаунт ${tab.uppercase()}")
+                Text(if (tabCount > 0) "Добавить ещё аккаунт $tabLabel" else "Добавить аккаунт $tabLabel")
             }
         }
         if (selected.size > 1) {
@@ -481,8 +483,8 @@ internal fun ProviderAccountFields(
     refreshAccount?.let { (provider, id) ->
         val close: () -> Unit = { refreshAccount = null }
         val existingId = id.takeIf(String::isNotBlank)
-        if (provider == "max") {
-            MaxOwnerDialog(
+        when (provider) {
+            "max" -> MaxOwnerDialog(
                 server = server,
                 existingId = existingId,
                 existingAccounts = accounts,
@@ -493,8 +495,18 @@ internal fun ProviderAccountFields(
                 },
                 onClose = close,
             )
-        } else {
-            VkOwnerDialog(
+            "ok" -> OkOwnerDialog(
+                server = server,
+                existingId = existingId,
+                existingAccounts = accounts,
+                existingLabels = labels,
+                onSaved = {
+                    revision++
+                    onChanged()
+                },
+                onClose = close,
+            )
+            else -> VkOwnerDialog(
                 server = server,
                 existingId = existingId,
                 existingAccounts = accounts,
@@ -607,7 +619,7 @@ internal fun ProviderAccountFields(
 internal fun normalizeAccountBindings(raw: Map<String, List<String>>): Map<String, List<String>> =
     buildMap {
         for ((provider, ids) in raw) {
-            if (provider != "vk" && provider != "max") continue
+            if (provider != "vk" && provider != "max" && provider != "ok") continue
             val clean = ids.filter(String::isNotBlank).distinct()
             if (clean.isNotEmpty()) put(provider, clean)
         }
@@ -618,13 +630,16 @@ internal fun resolveChosenProvider(provider: String, accounts: Map<String, List<
     if (norm.isEmpty()) return "vk"
     val hasVk = norm["vk"].orEmpty().isNotEmpty()
     val hasMax = norm["max"].orEmpty().isNotEmpty()
+    val hasOk = norm["ok"].orEmpty().isNotEmpty()
     return when {
         provider == "both" && hasVk && hasMax -> "both"
         provider == "vk" && hasVk -> "vk"
         provider == "max" && hasMax -> "max"
+        provider == "ok" && hasOk -> "ok"
         hasVk && hasMax -> "both"
         hasVk -> "vk"
-        else -> "max"
+        hasMax -> "max"
+        else -> "ok"
     }
 }
 
@@ -632,6 +647,7 @@ internal fun formatProviderLabel(provider: String): String = when (provider) {
     "both" -> "VK + MAX"
     "max" -> "MAX"
     "vk" -> "VK"
+    "ok" -> "OK (Beta)"
     else -> provider.uppercase()
 }
 
@@ -904,7 +920,7 @@ internal fun AccountSlotFields(
                     enabled = enabled,
                     onClick = {
                         val allByProvider = buildMap<String, List<String>> {
-                            for (provider in listOf("vk", "max")) {
+                            for (provider in listOf("vk", "max", "ok")) {
                                 val ids = loaded.filterValues { it == provider }
                                     .keys
                                     .sortedWith(compareBy<String> { displayAccountName(it, labels).lowercase(Locale.getDefault()) }.thenBy { it })
@@ -918,18 +934,20 @@ internal fun AccountSlotFields(
                             onDefaultProvider("vk")
                         } else if ("max" in allByProvider) {
                             onDefaultProvider("max")
+                        } else if ("ok" in allByProvider) {
+                            onDefaultProvider("ok")
                         }
                     },
-                ) { Text("Добавить все аккаунты", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                ) { Text("Выбрать все", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 if (normSelected.isNotEmpty()) {
                     TextButton(
                         enabled = enabled,
                         onClick = { onSelected(emptyMap()) },
-                    ) { Text("Убрать все") }
+                    ) { Text("Сбросить") }
                 }
             }
         }
-        for ((provider, title) in listOf("vk" to "Аккаунты VK", "max" to "Аккаунты MAX")) {
+        for ((provider, title) in listOf("vk" to "Аккаунты VK", "max" to "Аккаунты MAX", "ok" to "Аккаунты OK (Beta)")) {
             val providerIds = loaded.orEmpty()
                 .filterValues { it == provider }
                 .keys
@@ -985,12 +1003,13 @@ internal fun AccountSlotFields(
         val providerOptions = listOf(
             "vk" to "VK",
             "max" to "MAX",
-            "both" to "VK + MAX (одновременно)",
+            "ok" to "OK (Beta)",
+            "both" to "VK + MAX",
         )
-        MrttChoice("Сервис по умолчанию", defaultProvider, providerOptions, enabled, onSelect = onDefaultProvider)
+        MrttChoice("Транспорт", defaultProvider, providerOptions, enabled, onSelect = onDefaultProvider)
         if (defaultProvider == "both") {
             Text(
-                "Одновременная работа: чётные группы потоков берут TURN у VK, нечётные — у MAX, с автоматическим резервированием.",
+                "VK и MAX работают одновременно с авторезервом.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

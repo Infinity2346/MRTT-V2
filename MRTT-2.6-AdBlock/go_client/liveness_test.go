@@ -75,8 +75,8 @@ func TestLivenessAwakeDetectsDeathIn15s(t *testing.T) {
 	}
 	start := s.now.Sub(s.t0)
 	dead := s.run(time.Minute, false, false)
-	if dead == 0 || dead-start > 17*time.Second {
-		t.Fatalf("awake: death detected after %v, want ≤ 17 s", dead-start)
+	if dead == 0 || dead-start > livenessTimeout+2*time.Second {
+		t.Fatalf("awake: death detected after %v, want ≤ %v", dead-start, livenessTimeout+2*time.Second)
 	}
 }
 
@@ -173,8 +173,8 @@ func TestLivenessFreshSessionCoveredByEarlierPong(t *testing.T) {
 
 	fresh := newSimShared(t, shared)
 	dead := fresh.run(time.Minute, false, false)
-	if dead == 0 || dead > 16*time.Second {
-		t.Fatalf("fresh flow on a server known to answer: dead at %v, want ≤ 16 s", dead)
+	if dead == 0 || dead > livenessTimeout+2*time.Second {
+		t.Fatalf("fresh flow on a server known to answer: dead at %v, want ≤ %v", dead, livenessTimeout+2*time.Second)
 	}
 }
 

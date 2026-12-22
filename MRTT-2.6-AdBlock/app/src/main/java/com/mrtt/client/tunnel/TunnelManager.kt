@@ -477,14 +477,25 @@ object TunnelManager {
                     return@launch
                 }
 
-                val provider = binding?.provider ?: withContext(Dispatchers.IO) {
+                val selectedProvider = withContext(Dispatchers.IO) {
                     TurnBindings(appContext).providerForProfile(params.profileId, params.peer)
+                }
+                val provider = if (binding != null && selectedProvider == "both") {
+                    "both"
+                } else {
+                    binding?.provider ?: selectedProvider
                 }
                 val personalMax = binding == null && provider == "max"
                 // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
                 val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
-                val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
+                val providerLabel = when {
+                    teamsMode -> "VK Teams"
+                    provider == "both" -> "VK + MAX"
+                    provider == "ok" -> "OK (Beta)"
+                    else -> provider.uppercase()
+                }
                 activeProviderLabel = providerLabel
+                activeBindingLabel = if (binding != null) "Серверная привязка $providerLabel" else ""
                 connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
                 pipelineCredsTimeoutMs = when {
                     // VK Teams: звонок и креды создаёт само ядро после запуска.
@@ -813,12 +824,43 @@ object TunnelManager {
                         "play.googleapis.com",
                     ),
                     "com.openai.chatgpt" to listOf("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"),
-                    "com.spotify.music" to listOf("spotify.com", "scdn.co"),
-                    "com.discord" to listOf("discord.com", "discord.gg", "discordapp.com"),
-                    "com.instagram.android" to listOf("instagram.com", "cdninstagram.com"),
-                    "com.zhiliaoapp.musically" to listOf("tiktok.com", "tiktokv.com", "tiktokcdn.com"),
+                    "com.anthropic.claude" to listOf("claude.ai", "anthropic.com"),
+                    "ai.perplexity.app.android" to listOf("perplexity.ai"),
+                    "com.google.android.youtube" to listOf("youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com", "youtubei.googleapis.com"),
+                    "com.google.android.apps.youtube.music" to listOf("music.youtube.com", "youtube.com", "googlevideo.com", "ytimg.com"),
+                    "org.telegram.messenger" to listOf("telegram.org", "t.me", "telesco.pe", "tdesktop.com"),
+                    "org.telegram.messenger.web" to listOf("telegram.org", "t.me", "telesco.pe"),
+                    "com.whatsapp" to listOf("whatsapp.com", "whatsapp.net"),
+                    "com.twitter.android" to listOf("x.com", "twitter.com", "twimg.com", "t.co"),
+                    "com.facebook.katana" to listOf("facebook.com", "fbcdn.net", "fb.com"),
+                    "com.instagram.android" to listOf("instagram.com", "cdninstagram.com", "fbcdn.net"),
+                    "com.instagram.barcelona" to listOf("threads.net", "instagram.com", "cdninstagram.com"),
+                    "com.zhiliaoapp.musically" to listOf("tiktok.com", "tiktokv.com", "tiktokcdn.com", "musical.ly"),
                     "com.ss.android.ugc.trill" to listOf("tiktok.com", "tiktokv.com", "tiktokcdn.com"),
+                    "com.spotify.music" to listOf("spotify.com", "scdn.co", "spotifycdn.com"),
+                    "com.discord" to listOf("discord.com", "discord.gg", "discordapp.com", "discord.media"),
+                    "com.netflix.mediaclient" to listOf("netflix.com", "nflxvideo.net", "nflxso.net", "nflximg.net"),
+                    "tv.twitch.android.app" to listOf("twitch.tv", "jtvnw.net", "ttvnw.net"),
+                    "com.reddit.frontpage" to listOf("reddit.com", "redd.it", "redditmedia.com", "redditstatic.com"),
+                    "com.valvesoftware.android.steam.community" to listOf("steampowered.com", "steamcommunity.com", "steamstatic.com"),
+                    "com.roblox.client" to listOf("roblox.com", "rbxcdn.com"),
+                    "com.supercell.brawlstars" to listOf("supercell.com", "brawlstarsgame.com", "supercellid.com"),
+                    "com.supercell.clashroyale" to listOf("supercell.com", "clashroyaleapp.com"),
+                    "com.supercell.clashofclans" to listOf("supercell.com", "clashofclans.com"),
+                    "com.soundcloud.android" to listOf("soundcloud.com", "sndcdn.com"),
+                    "com.github.android" to listOf("github.com", "githubusercontent.com"),
+                    "notion.id" to listOf("notion.so", "notion.site"),
                 )
+                // Если все приложения в туннеле (например, выбранное 1 приложение в режиме
+                // «Только выбранные») имеют один и тот же отдельный DNS, используем его как
+                // fallback для системного netd (UID 0 / 1051 на Android 10–15).
+                val allowedApps = appPlan?.allowed.orEmpty()
+                val allowedDnsValues = if (allowedApps.isNotEmpty() && dnsOverrides.isNotEmpty()) {
+                    allowedApps.map { dnsOverrides[it].orEmpty() }.distinct()
+                } else emptyList()
+                appDnsFallbackArg = if (allowedDnsValues.size == 1 && allowedDnsValues[0].isNotEmpty()) {
+                    allowedDnsValues[0]
+                } else ""
                 dnsOverrides.forEach { (pkg, dnsArg) ->
                     knownAppDomains[pkg]?.forEach { dom ->
                         domainEntries.add("$dom=$dnsArg")
@@ -856,7 +898,12 @@ object TunnelManager {
                 if (binding != null) {
                     val tb = TurnBindings(appContext)
                     val altBinding = runCatching {
-                        tb.alternateForProfile(params.profileId, params.peer, binding)
+                        tb.alternateForProfile(
+                            params.profileId,
+                            params.peer,
+                            binding,
+                            bothMode = selectedProvider == "both",
+                        )
                     }.getOrNull()
                     val selectedProvider = runCatching {
                         tb.providerForProfile(params.profileId, params.peer)
@@ -899,7 +946,8 @@ object TunnelManager {
                 }
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
                 writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
-                writeGoCommand(if (appDnsOverrides.isNotEmpty()) "APP_DNS_ON" else "APP_DNS_OFF")
+                val needAppDnsEngine = appDnsOverrides.isNotEmpty() || domainDnsEnv.isNotEmpty() || params.goDnsArg.equals("auto", ignoreCase = true)
+                writeGoCommand(if (needAppDnsEngine) "APP_DNS_ON" else "APP_DNS_OFF")
                 // Прямой выход: пока он выключен, Go не перехватывает ни один поток.
                 writeGoCommand(if (directExitPackages.isNotEmpty()) "DIRECT_EXIT_ON" else "DIRECT_EXIT_OFF")
                 if (appDnsOverrides.isNotEmpty()) {
@@ -2388,6 +2436,8 @@ object TunnelManager {
     /** Индивидуальные переопределения DNS по имени пакета (пусто — у всех DNS по умолчанию). */
     @Volatile
     private var appDnsOverrides: Map<String, String> = emptyMap()
+    private var appDnsFallbackArg: String = ""
+    private var activeBindingLabel: String = ""
 
     /** Актуальное состояние главного выключателя AdBlock для текущей Go-сессии. */
     @Volatile
@@ -2463,21 +2513,24 @@ object TunnelManager {
             if (needUidForAd) {
                 wants = packages != null && packages.none { it in exempt }
             }
-            if (needUidForDns && packages != null) {
-                dnsArg = AppDns.pickForPackages(packages, overrides).orEmpty()
+            if (needUidForDns) {
+                dnsArg = if (packages != null) AppDns.pickForPackages(packages, overrides).orEmpty() else ""
+                if (dnsArg.isEmpty() && appDnsFallbackArg.isNotEmpty()) {
+                    dnsArg = appDnsFallbackArg
+                }
                 if (dnsArg.isNotEmpty()) {
                     // Раз в 30 с подтверждаем в логе, что переопределение сработало.
                     val nowOk = android.os.SystemClock.elapsedRealtime()
                     if (nowOk - dnsOwnerOkAtMs >= 30_000L) {
                         dnsOwnerOkAtMs = nowOk
-                        val pkg = packages.firstOrNull() ?: "?"
+                        val pkg = packages?.firstOrNull() ?: "netd"
                         updateLog("dns_app_applied", "[DNS-APP] Отдельный DNS применён: $pkg → $dnsArg", 2, false)
                     }
                 }
             }
-            if (needUidForDns && packages == null) {
+            if (needUidForDns && packages == null && dnsArg.isEmpty()) {
                 noteDnsOwnerIssue(
-                    "UID владельца DNS-запроса не найден или Android вернул ошибку — используется DNS туннеля (api=${android.os.Build.VERSION.SDK_INT})",
+                    "UID владельца DNS-запроса не найден (системный netd) — для точного выбора добавьте домен в «DNS для доменов»",
                 )
             }
         } else if (needUidForDns) {
@@ -2669,7 +2722,11 @@ object TunnelManager {
             appendLine("Протокол: ${p.protocol}")
             appendLine("Воркеров на хеш: ${p.workersPerHash}")
             appendLine("Маскировка: ${p.obfsMode}")
-            appendLine("VK auth: " + if (teamsActive) "VK Teams" else "${p.vkAuthMode} (${p.vkAnonPath})")
+            appendLine("Транспорт: " + when {
+                activeBindingLabel.isNotBlank() -> activeBindingLabel
+                teamsActive -> "VK Teams"
+                else -> "${activeProviderLabel.orEmpty().ifBlank { "VK" }} (${p.vkAuthMode})"
+            })
             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
             appendLine("DNS: ${p.goDnsArg}")
             appendLine("Без DTLS: ${p.noDtls}")

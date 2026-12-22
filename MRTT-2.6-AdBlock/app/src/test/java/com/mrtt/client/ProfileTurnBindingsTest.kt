@@ -46,6 +46,28 @@ class ProfileTurnBindingsTest {
     }
 
     @Test
+    fun threeGrantsKeepDualModeLimitedToVkAndMax() {
+        val stored = ProfileTurnBindings(
+            "both",
+            listOf(grant("ok"), grant("vk"), grant("max")),
+            derivedProviders = setOf("vk", "max", "ok"),
+        )
+        val parsed = ProfileTurnBindings.parse(stored.encode())
+        assertEquals(3, parsed.grants.size)
+        assertTrue(parsed.supportsProvider("ok"))
+        assertTrue(parsed.supportsProvider("both"))
+        assertEquals("vk", parsed.active.provider)
+        assertEquals(
+            listOf("vk", "max"),
+            displayBoundProviders("""{"prov":"both"}""", parsed),
+        )
+
+        val okOnly = ProfileTurnBindings("ok", listOf(grant("ok"), grant("vk")))
+        assertEquals("ok", okOnly.active.provider)
+        assertFalse(okOnly.supportsProvider("both"))
+    }
+
+    @Test
     fun ownAccountChoiceSurvivesServerAccessAdoption() {
         val own = ProfileTurnBindings("max", listOf(grant("max")), serverSelected = false)
         val server = own.copy(serverSelected = true)

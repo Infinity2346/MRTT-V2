@@ -33,10 +33,7 @@ func (s *maxAccountStore) listAccounts() (map[string]string, error) {
 		if err != nil {
 			continue
 		}
-		accounts[id] = "max"
-		if account.Transport == "vk" {
-			accounts[id] = "vk"
-		}
+		accounts[id] = accountProviderFor(account.Transport)
 	}
 	return accounts, nil
 }
@@ -72,10 +69,11 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 	passwordID := wrapKeyID(request.Password)
 	vkDigest := configBindingDigest("vk", request.Password)
 	maxDigest := configBindingDigest("max", request.Password)
+	okDigest := configBindingDigest("ok", request.Password)
 	for key, grant := range registry.Grants {
 		// The config's accounts are replaced as a whole; an empty list unbinds it
 		// (including any legacy grant stored under the derived key without PasswordID).
-		if grant.ExpiresAt <= now.Unix() || grant.PasswordID == passwordID || key == vkDigest || key == maxDigest {
+		if grant.ExpiresAt <= now.Unix() || grant.PasswordID == passwordID || key == vkDigest || key == maxDigest || key == okDigest {
 			delete(registry.Grants, key)
 		}
 	}
@@ -93,10 +91,7 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		provider := "max"
-		if account.Transport == "vk" {
-			provider = "vk"
-		}
+		provider := accountProviderFor(account.Transport)
 		if registry.Sockets[provider] != "" {
 			return nil, errors.New("external adapter configured for provider")
 		}
@@ -179,14 +174,15 @@ func revokeConfigBindings(path string, passwords ...string) error {
 		return nil
 	}
 	ids := make(map[string]bool, len(passwords))
-	digests := make(map[string]bool, len(passwords)*2)
+	digests := make(map[string]bool, len(passwords)*3)
 	for _, password := range passwords {
 		if password == "" {
 			continue
 		}
 		ids[wrapKeyID(password)] = true
-		digests[configBindingDigest("vk", password)] = true
-		digests[configBindingDigest("max", password)] = true
+		for _, provider := range []string{"vk", "max", "ok"} {
+			digests[configBindingDigest(provider, password)] = true
+		}
 	}
 	if len(ids) == 0 {
 		return nil
@@ -300,7 +296,7 @@ func lookupConfigBindings(path string, passwords []string) ([]map[string]string,
 func lookupConfigBindingsMulti(path string, passwords []string) ([]map[string][]string, error) {
 	result := make([]map[string][]string, len(passwords))
 	byID := make(map[string][]int, len(passwords))
-	byDigest := make(map[string][]int, len(passwords)*2)
+	byDigest := make(map[string][]int, len(passwords)*3)
 	for i, password := range passwords {
 		result[i] = map[string][]string{}
 		if password == "" {
@@ -308,10 +304,10 @@ func lookupConfigBindingsMulti(path string, passwords []string) ([]map[string][]
 		}
 		id := wrapKeyID(password)
 		byID[id] = append(byID[id], i)
-		vkDigest := configBindingDigest("vk", password)
-		maxDigest := configBindingDigest("max", password)
-		byDigest[vkDigest] = append(byDigest[vkDigest], i)
-		byDigest[maxDigest] = append(byDigest[maxDigest], i)
+		for _, provider := range []string{"vk", "max", "ok"} {
+			digest := configBindingDigest(provider, password)
+			byDigest[digest] = append(byDigest[digest], i)
+		}
 	}
 	if path == "" || len(passwords) == 0 {
 		return result, nil

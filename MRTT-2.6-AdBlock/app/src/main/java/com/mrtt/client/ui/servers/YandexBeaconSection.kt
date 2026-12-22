@@ -102,7 +102,7 @@ internal fun YandexBeaconSection(server: ManagedServer) {
                     state = r.value
                     syncLocalServer(r.value)
                     manualToken = ""
-                    message = "Яндекс Маяк подключён и зашифрован AES-256-GCM ✓ Новые ссылки mrtt:// автоматически включат его."
+                    message = "Маяк подключён ✓ Новые ссылки включат его автоматически."
                 }
                 is AdminApiClient.Result.Failure -> message = r.message
             }
@@ -153,9 +153,9 @@ internal fun YandexBeaconSection(server: ManagedServer) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Яндекс Маяк (белые списки без MDTT)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("Яндекс Маяк", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(
-                "Один раз войдите в любой аккаунт Яндекса (карта не нужна). Сервер сам создаст файл со случайным 256-битным именем на Яндекс Диске, зашифрует стартовые TURN-креды ключом AES-256-GCM и будет обновлять их каждые 3 минуты. Чужой человек не сможет ни найти, ни расшифровать этот файл.",
+                "Обход белых списков: хранит зашифрованные TURN-креды на Яндекс Диске и обновляет их каждые 3 мин.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -200,7 +200,7 @@ internal fun YandexBeaconSection(server: ManagedServer) {
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Отключить и удалить с Яндекс Диска") }
+                ) { Text("Отключить маяк") }
             } else {
                 Text(
                     "Статус: Не подключён",

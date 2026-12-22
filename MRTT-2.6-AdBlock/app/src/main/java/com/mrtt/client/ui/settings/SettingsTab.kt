@@ -132,7 +132,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
         AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Транспорт", style = MaterialTheme.typography.titleMedium)
             val providerChoices = if (serverSelected) {
-                listOf("vk" to "VK", "max" to "MAX", "both" to "VK + MAX")
+                listOf("vk" to "VK", "max" to "MAX", "ok" to "OK (Beta)", "both" to "VK + MAX")
             } else {
                 listOf("vk" to "VK", "max" to "MAX")
             }
@@ -141,7 +141,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     FilterChip(
                         selected = provider == id, enabled = enabled, shape = CircleShape,
                         modifier = Modifier.weight(1f),
-                        leadingIcon = if (id == "both") null else ({
+                        leadingIcon = if (id == "both" || id == "ok") null else ({
                             Icon(painterResource(if (id == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
                         }),
                         label = {
@@ -216,7 +216,10 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                 bindingResult?.isFailure == true -> "Не удалось прочитать привязку. Импортируйте ссылку повторно."
                 serverSelected && !bindingMatches -> "Серверный доступ выдан на другой адрес или порт."
                 binding == null && serverSelected -> "В ссылке нет привязки ${provider.uppercase()}."
-                serverSelected && declaredBound != null && provider !in declaredBound ->
+                serverSelected && declaredBound != null && (
+                    provider == "both" && ("vk" !in declaredBound || "max" !in declaredBound) ||
+                        provider != "both" && provider !in declaredBound
+                    ) ->
                     "В ссылке конфига не указан серверный аккаунт ${provider.uppercase()}. Если владелец привязал его позже, нажмите «Проверить привязку»."
                 else -> null
             }

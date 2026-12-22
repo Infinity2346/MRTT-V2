@@ -304,7 +304,7 @@ internal fun ServerMonitoringSection(server: ManagedServer) {
                             saveFileLauncher.launch("mrtt_server_stats_$stamp.txt")
                         }
                     },
-                ) { Text("Скачать статистику", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                ) { Text("Сохранить отчёт (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
             statusMessage?.let { msg ->
                 Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
@@ -452,9 +452,9 @@ internal fun ServerMonitoringSection(server: ManagedServer) {
                         )
                         Text(
                             if (t.loggingEnabled)
-                                "Запись ВКЛ · строк в буфере: ${t.logLinesCount}"
+                                "Запись ВКЛ · ${t.logLinesCount} строк"
                             else
-                                "Запись ВЫКЛ · включите, чтобы записывать все события, ошибки, RAWCONF и TURN",
+                                "Запись всех событий и ошибок сервера",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

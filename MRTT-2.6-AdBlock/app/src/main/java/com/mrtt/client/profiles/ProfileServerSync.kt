@@ -101,11 +101,11 @@ internal object ProfileServerSync {
                 JSONObject(resp.body?.string().orEmpty())
             }
 
-            val provider = statusJson.optString("provider").takeIf { it == "vk" || it == "max" || it == "both" }.orEmpty()
+            val provider = statusJson.optString("provider").takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }.orEmpty()
             val boundArr = statusJson.optJSONArray("bound_providers")
             val boundList = if (boundArr != null) {
                 (0 until boundArr.length()).mapNotNull { i ->
-                    boundArr.optString(i).takeIf { it == "vk" || it == "max" }
+                    boundArr.optString(i).takeIf { it == "vk" || it == "max" || it == "ok" }
                 }
             } else {
                 emptyList()

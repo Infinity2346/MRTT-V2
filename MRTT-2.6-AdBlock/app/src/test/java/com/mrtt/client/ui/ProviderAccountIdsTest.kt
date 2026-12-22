@@ -29,6 +29,8 @@ class ProviderAccountIdsTest {
         assertEquals("max-1-akkaunt", deriveServerAccountId("max", "1 аккаунт", setOf("vk-1-akkaunt")))
         assertEquals("vk-vtoroy-akkaunt", deriveServerAccountId("vk", "Второй аккаунт", emptySet()))
         assertEquals("max-rabochiy", deriveServerAccountId("max", "Рабочий", emptySet()))
+        assertEquals("ok-1-akkaunt", deriveServerAccountId("ok", "1 аккаунт", emptySet()))
+        assertEquals("ok-account", deriveServerAccountId("ok", "🔥✨", emptySet()))
         assertEquals("vk-account", deriveServerAccountId("vk", "🔥✨", emptySet()))
 
         // Does not overwrite an already taken ID (same or other provider).

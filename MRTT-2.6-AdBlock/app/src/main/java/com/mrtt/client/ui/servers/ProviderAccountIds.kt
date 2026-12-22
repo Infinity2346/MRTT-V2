@@ -69,7 +69,7 @@ internal fun deriveServerAccountId(
     if (PROVIDER_ACCOUNT_ID_REGEX.matches(label) && label !in existingIds) {
         return label
     }
-    val prefix = if (provider == "vk") "vk" else "max"
+    val prefix = if (provider == "vk" || provider == "ok") provider else "max"
     val slugBuilder = StringBuilder(label.length + 8)
     var lastDash = false
     for (ch in label.lowercase(Locale.ROOT)) {

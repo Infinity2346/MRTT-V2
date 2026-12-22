@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,13 +24,23 @@ import (
 
 // ==================== Мониторинг и серверные логи ====================
 
-const maxServerLogLines = 4000
+const (
+	maxServerLogLines = 4000
+	logChunkLines     = 250
+)
 
 var serverDebugLogEnabled atomic.Bool
 
+type logChunk struct {
+	gz    []byte
+	count int
+}
+
 type serverLogRing struct {
 	mu      sync.Mutex
-	lines   []string
+	chunks  []logChunk // сжатые gzip-блоки старых строк (~48x экономия RAM)
+	lines   []string   // последние горячие строки (< logChunkLines)
+	total   int
 	dropped int64
 	partial string
 }
@@ -40,6 +52,67 @@ var serverLogCapture = &serverLogRing{}
 func initServerLogCapture() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	log.SetOutput(io.MultiWriter(os.Stderr, serverLogCapture))
+}
+
+// tuneServerMemory keeps Go heap compact on small VPS nodes (e.g. 512MB-1GB RAM)
+// without overriding explicit GOGC / GOMEMLIMIT environment settings.
+func tuneServerMemory() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		memTotal, _, _, _, _, _ := readMemInfo()
+		if memTotal > 0 {
+			limit := int64(float64(memTotal) * 0.55)
+			const minLimit = 128 << 20
+			const maxLimit = 2 << 30
+			if limit < minLimit {
+				limit = minLimit
+			}
+			if limit > maxLimit {
+				limit = maxLimit
+			}
+			debug.SetMemoryLimit(limit)
+		}
+	}
+	// Периодически возвращаем освободившуюся память ОС, если Go держит >16 МБ idle-heap.
+	go func() {
+		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
+		var ms runtime.MemStats
+		for range ticker.C {
+			runtime.ReadMemStats(&ms)
+			if ms.HeapIdle > ms.HeapReleased+16<<20 {
+				debug.FreeOSMemory()
+			}
+		}
+	}()
+}
+
+func compressLogLines(lines []string) []byte {
+	var buf bytes.Buffer
+	gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	for i, line := range lines {
+		if i > 0 {
+			_, _ = gz.Write([]byte{'\n'})
+		}
+		_, _ = io.WriteString(gz, line)
+	}
+	_ = gz.Close()
+	return buf.Bytes()
+}
+
+func decompressLogChunk(data []byte) []string {
+	gzr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	defer gzr.Close()
+	raw, err := io.ReadAll(gzr)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	return strings.Split(string(raw), "\n")
 }
 
 func (r *serverLogRing) Write(p []byte) (int, error) {
@@ -56,12 +129,27 @@ func (r *serverLogRing) Write(p []byte) (int, error) {
 		if line == "" {
 			continue
 		}
-		if len(r.lines) >= maxServerLogLines {
-			copy(r.lines, r.lines[1:])
-			r.lines[len(r.lines)-1] = line
-			r.dropped++
-		} else {
-			r.lines = append(r.lines, line)
+		r.lines = append(r.lines, line)
+		r.total++
+		if len(r.lines) >= logChunkLines {
+			r.chunks = append(r.chunks, logChunk{
+				gz:    compressLogLines(r.lines),
+				count: len(r.lines),
+			})
+			r.lines = r.lines[:0]
+		}
+		for r.total > maxServerLogLines {
+			if len(r.chunks) > 0 {
+				r.total -= r.chunks[0].count
+				r.dropped += int64(r.chunks[0].count)
+				r.chunks = r.chunks[1:]
+			} else if len(r.lines) > 0 {
+				r.lines = r.lines[1:]
+				r.total--
+				r.dropped++
+			} else {
+				break
+			}
 		}
 	}
 	return len(p), nil
@@ -70,26 +158,52 @@ func (r *serverLogRing) Write(p []byte) (int, error) {
 func (r *serverLogRing) snapshot(limit int) ([]string, int, int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	total := len(r.lines)
+	total := r.total
 	if limit <= 0 || limit > total {
 		limit = total
 	}
-	start := total - limit
-	out := make([]string, limit)
-	copy(out, r.lines[start:])
+	if limit == 0 {
+		return []string{}, 0, r.dropped
+	}
+	// Сначала берём только те сжатые блоки, которые реально попадают в хвост limit.
+	needFromChunks := limit - len(r.lines)
+	out := make([]string, 0, limit)
+	if needFromChunks > 0 && len(r.chunks) > 0 {
+		startChunk := len(r.chunks)
+		acc := 0
+		for startChunk > 0 && acc < needFromChunks {
+			startChunk--
+			acc += r.chunks[startChunk].count
+		}
+		var chunkLines []string
+		for _, ch := range r.chunks[startChunk:] {
+			chunkLines = append(chunkLines, decompressLogChunk(ch.gz)...)
+		}
+		if len(chunkLines) > needFromChunks {
+			chunkLines = chunkLines[len(chunkLines)-needFromChunks:]
+		}
+		out = append(out, chunkLines...)
+	}
+	tail := r.lines
+	if len(tail) > limit {
+		tail = tail[len(tail)-limit:]
+	}
+	out = append(out, tail...)
 	return out, total, r.dropped
 }
 
 func (r *serverLogRing) stats() (int, int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.lines), r.dropped
+	return r.total, r.dropped
 }
 
 func (r *serverLogRing) clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.chunks = nil
 	r.lines = nil
+	r.total = 0
 	r.partial = ""
 	r.dropped = 0
 }

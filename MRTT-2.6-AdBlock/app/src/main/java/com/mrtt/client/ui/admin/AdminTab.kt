@@ -1145,14 +1145,16 @@ private fun PasswordDetailsSheet(
             val emptyAccount = if (bindingsLoaded) "нет" else "…"
             val vkDetails = accounts["vk"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccount }
             val maxDetails = accounts["max"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccount }
+            val okDetails = accounts["ok"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccount }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 InfoStat(label = "Аккаунты VK", value = vkDetails, modifier = Modifier.weight(1f))
                 InfoStat(label = "Аккаунты MAX", value = maxDetails, modifier = Modifier.weight(1f))
+                InfoStat(label = "OK (Beta)", value = okDetails, modifier = Modifier.weight(1f))
             }
-            if (accounts.isNotEmpty() && (defaultProvider == "vk" || defaultProvider == "max" || defaultProvider == "both")) {
+            if (accounts.isNotEmpty() && (defaultProvider == "vk" || defaultProvider == "max" || defaultProvider == "ok" || defaultProvider == "both")) {
                 InfoStat(label = "Сервис по умолчанию", value = formatProviderLabel(defaultProvider))
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -1267,17 +1269,17 @@ internal fun serverAccessJson(
         access.put("auto", 1)
     } else {
         val validBound = boundProviders
-            ?.mapNotNull { it.takeIf { p -> p == "vk" || p == "max" } }
+            ?.mapNotNull { it.takeIf { p -> p == "vk" || p == "max" || p == "ok" } }
             ?.distinct()
-            ?.sortedBy { if (it == "vk") 0 else 1 }
+            ?.sortedBy { when (it) { "vk" -> 0; "max" -> 1; "ok" -> 2; else -> 3 } }
         val effectiveProvider = if (validBound != null) {
             when {
-                provider == "both" && validBound.size >= 2 -> "both"
+                provider == "both" && "vk" in validBound && "max" in validBound -> "both"
                 provider != null && provider in validBound -> provider
                 else -> validBound.firstOrNull()
             }
         } else {
-            provider?.takeIf { it == "vk" || it == "max" || it == "both" }
+            provider?.takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }
         }
         if (effectiveProvider != null) access.put("prov", effectiveProvider)
         if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
@@ -1295,7 +1297,7 @@ internal fun adminProfileProvider(
 ): String? {
     defaults[password]?.let { return it }
     return runCatching {
-        org.json.JSONObject(currentAccess).optString("prov").takeIf { it == "vk" || it == "max" || it == "both" }
+        org.json.JSONObject(currentAccess).optString("prov").takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }
     }.getOrNull()
 }
 
@@ -1449,7 +1451,7 @@ private fun ApplyAccountsToAllCard(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     val allByProvider = buildMap<String, List<String>> {
-                        for (prov in listOf("vk", "max")) {
+                        for (prov in listOf("vk", "max", "ok")) {
                             val ids = available.filterValues { it == prov }.keys.sorted()
                             if (ids.isNotEmpty()) put(prov, ids)
                         }

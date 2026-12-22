@@ -268,6 +268,7 @@ func main() {
 	}
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	tuneServerMemory()
 	log.Println("══════════════════════════════════════════")
 	log.Println("   MRTT Server")
 	log.Println("══════════════════════════════════════════")

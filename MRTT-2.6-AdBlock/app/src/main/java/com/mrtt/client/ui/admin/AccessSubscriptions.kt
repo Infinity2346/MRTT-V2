@@ -63,7 +63,7 @@ private fun effectiveSubscriptionAccounts(
 ): Map<String, Set<String>> {
     val merged = linkedMapOf<String, MutableSet<String>>()
     fun addList(provider: String, ids: List<String>) {
-        if (provider != "vk" && provider != "max") return
+        if (provider != "vk" && provider != "max" && provider != "ok") return
         for (id in ids) {
             if (id.isNotBlank()) merged.getOrPut(provider) { linkedSetOf() }.add(id)
         }
@@ -644,7 +644,9 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                     val bound = if (memberKnown || part.accounts.isNotEmpty()) memberAccounts.keys else null
                     val provider = if (bound == null || bound.isNotEmpty()) {
                         val validBoundProvider: (String) -> Boolean = { p ->
-                            bound == null || (if (p == "both") bound.size >= 2 else p in bound)
+                            bound == null || (if (p == "both") {
+                                "vk" in bound && "max" in bound
+                            } else p in bound)
                         }
                         providers[node]?.defaults?.get(member.password)?.takeIf { it.isNotBlank() && validBoundProvider(it) }
                             ?: part.provider.takeIf(validBoundProvider)

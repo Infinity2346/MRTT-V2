@@ -112,19 +112,19 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 		return registry, errors.New("неверный реестр привязок TURN")
 	}
 	for provider, socket := range registry.Sockets {
-		if (provider != "vk" && provider != "max") || !filepath.IsAbs(socket) {
+		if !isValidBindingProvider(provider) || !filepath.IsAbs(socket) {
 			return registry, errors.New("неверный адаптер привязки TURN")
 		}
 	}
 	return registry, nil
 }
 
-// boundProvidersForPasswordID returns active bound providers ("vk", "max") for a config.
+// boundProvidersForPasswordID returns active bound providers for a config.
 func boundProvidersForPasswordID(registry bindingRegistry, passwordID string, now int64) []string {
 	if passwordID == "" {
 		return nil
 	}
-	var hasVK, hasMAX bool
+	var hasVK, hasMAX, hasOK bool
 	for _, g := range registry.Grants {
 		if g.PasswordID != passwordID || g.Account == "" || g.Peer == "" || g.ExpiresAt <= now {
 			continue
@@ -134,6 +134,8 @@ func boundProvidersForPasswordID(registry bindingRegistry, passwordID string, no
 			hasVK = true
 		case "max":
 			hasMAX = true
+		case "ok":
+			hasOK = true
 		}
 	}
 	var out []string
@@ -143,16 +145,44 @@ func boundProvidersForPasswordID(registry bindingRegistry, passwordID string, no
 	if hasMAX {
 		out = append(out, "max")
 	}
+	if hasOK {
+		out = append(out, "ok")
+	}
 	return out
+}
+
+// Dual mode is deliberately VK + MAX. OK is a separate transport and must not
+// make an arbitrary pair of providers look like the existing dual-mode pair.
+func hasDualBindingProviders(bound []string) bool {
+	var hasVK, hasMAX bool
+	for _, provider := range bound {
+		switch provider {
+		case "vk":
+			hasVK = true
+		case "max":
+			hasMAX = true
+		}
+	}
+	return hasVK && hasMAX
 }
 
 func effectiveDefaultProvider(workerLimitsPath, passwordID string, bound []string, fallback string) string {
 	if def := readDefaultProvider(workerLimitsPath, passwordID); def != "" {
 		if def == "both" {
-			if len(bound) >= 2 {
+			if hasDualBindingProviders(bound) {
 				return "both"
 			}
 			if len(bound) == 1 {
+				return bound[0]
+			}
+			if len(bound) > 1 {
+				if fallback != "" {
+					for _, provider := range bound {
+						if provider == fallback {
+							return fallback
+						}
+					}
+				}
 				return bound[0]
 			}
 			return "both"
@@ -248,7 +278,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		var altGrant bindingGrant
 		var altKey string
 		var altOK bool
-		if request.AltGrant != "" && (request.AltProvider == "vk" || request.AltProvider == "max") && request.AltProvider != request.Provider {
+		if request.AltGrant != "" && isValidBindingProvider(request.AltProvider) && request.AltProvider != request.Provider {
 			if altSecret, decErr := base64.RawURLEncoding.Strict().DecodeString(request.AltGrant); decErr == nil {
 				altGrant, altKey, altOK = lookupGrant(altSecret, request.AltProvider)
 			}
@@ -268,11 +298,14 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 		boundProviders := boundProvidersForPasswordID(registry, grant.PasswordID, now)
 		defaultProvider := effectiveDefaultProvider(workerLimitsPath, grant.PasswordID, boundProviders, grant.Provider)
+		dualMode := defaultProvider == "both" && primaryOK && altOK &&
+			((primaryGrant.Provider == "vk" && altGrant.Provider == "max") ||
+				(primaryGrant.Provider == "max" && altGrant.Provider == "vk"))
 		// If the admin switched the config's default provider on the server and
 		// the client supplied a valid alternate grant for that provider, follow
 		// the server automatically so existing links keep working seamlessly.
 		// In "both" mode, keep the provider requested by this client slot.
-		if primaryOK && altOK && defaultProvider != "both" && defaultProvider == altGrant.Provider {
+		if primaryOK && altOK && !dualMode && defaultProvider == altGrant.Provider {
 			grant, profile = altGrant, altKey
 		}
 		socket := registry.Sockets[grant.Provider]
@@ -283,12 +316,12 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 		if request.CallSession != "" {
 			decoded, err := base64.RawURLEncoding.Strict().DecodeString(request.CallSession)
-			if grant.Provider == "vk" && (err != nil || len(decoded) != 16) {
+			if (grant.Provider == "vk" || grant.Provider == "ok") && (err != nil || len(decoded) != 16) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if grant.Provider != "vk" {
-				// Ignore VK call_session after auto-switching to MAX.
+			if grant.Provider != "vk" && grant.Provider != "ok" {
+				// Ignore call_session after auto-switching to MAX.
 				request.CallSession = ""
 			}
 		}
@@ -352,7 +385,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				}
 				return l, gSocket, http.StatusOK, nil
 			}
-			if (g.Provider != "max" && g.Provider != "vk") || accountProvider == nil {
+			if !isValidBindingProvider(g.Provider) || accountProvider == nil {
 				return bindingLease{}, "", http.StatusServiceUnavailable, errors.New("provider unavailable")
 			}
 			startIdx := 0
@@ -381,7 +414,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 
 				providerGrant := g
 				providerGrant.Account = accID
-				if g.Provider == "vk" {
+				if g.Provider == "vk" || g.Provider == "ok" {
 					providerGrant.callSlot = request.CallSlot
 					if callSession != "" {
 						providerGrant.callSession = accID + ":" + key + ":" + callSession
@@ -419,13 +452,13 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		lease, usedSocket, statusCode, err := tryGrantLease(grant, profile, request.CallSession)
 		// In "both" mode, if all accounts of the requested provider failed, fail over
 		// seamlessly to the alternate provider so the tunnel stays up.
-		if err != nil && defaultProvider == "both" && primaryOK && altOK && r.Context().Err() == nil {
+		if err != nil && dualMode && r.Context().Err() == nil {
 			fbGrant, fbKey := altGrant, altKey
 			if profile == altKey {
 				fbGrant, fbKey = primaryGrant, primaryKey
 			}
 			fbSession := ""
-			if fbGrant.Provider == "vk" {
+			if fbGrant.Provider == "vk" || fbGrant.Provider == "ok" {
 				fbSession = request.CallSession
 			}
 			if fbLease, fbSocket, fbStatus, fbErr := tryGrantLease(fbGrant, fbKey, fbSession); fbErr == nil {
@@ -477,6 +510,19 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					stage = "call-missing"
 				}
 				w.Header().Set("MRTT-MAX-Stage", stage)
+			}
+			if grant.Provider == "ok" {
+				stage := "turn"
+				var okErr *okBindingError
+				switch {
+				case errors.Is(err, errCallsGone):
+					stage = "call-missing"
+				case errors.As(err, &okErr):
+					stage = okErr.stage
+				case err != nil:
+					stage = "adapter"
+				}
+				w.Header().Set("MRTT-OK-Stage", stage)
 			}
 			// Error text names the refused step only; tokens never enter these errors.
 			fmt.Fprintf(os.Stderr, "%s binding failed: %v\n", strings.ToUpper(grant.Provider), err)

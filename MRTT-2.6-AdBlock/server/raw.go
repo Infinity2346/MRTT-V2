@@ -41,9 +41,9 @@ import (
 const (
 	downlinkMaxDwellMS     = 100
 	downlinkPrioThreshold  = 128
-	downlinkPrioBuf        = 512
-	downlinkWorkerBuf      = 4096
-	downlinkOrderedBuf     = downlinkWorkerBuf * 2
+	downlinkPrioBuf        = 128
+	downlinkWorkerBuf      = 256
+	downlinkOrderedBuf     = 512
 	downlinkPinUDPMax      = 600
 	downlinkPinIdleMS      = 30_000
 	downlinkPinMax         = 16384
@@ -103,7 +103,9 @@ type downlinkWorker struct {
 // долю downlink до idleTimeout (90 с): после пробуждения клиент поднимал
 // новые потоки, а половина входящего трафика ещё полторы минуты уходила в
 // мёртвые relay.
-const downlinkStaleAfter = 6 * time.Second
+// 12 с переживает потерю одного keepalive (раз в 5 с) на мобильной сети без
+// ложного простоя, но всё равно быстро обходит умершие relay до idleTimeout (90 с).
+const downlinkStaleAfter = 12 * time.Second
 
 func (w *downlinkWorker) noteRx(now time.Time) { w.lastRx.Store(now.UnixMilli()) }
 
@@ -466,6 +468,12 @@ func (r *rawRouter) downlinkLoop() {
 			return
 		}
 		pkt := buf[:n]
+		if n <= 256 {
+			small := getBufForSize(n)
+			copy(small, pkt)
+			putBuf2048(buf)
+			pkt = small
+		}
 		if len(pkt) < 20 || pkt[0]>>4 != 4 {
 			putBuf2048(pkt)
 			continue // короткий пакет или не IPv4 — raw-режим IPv6 не поддерживает, как и WG-путь
@@ -670,7 +678,7 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 		// aggregate bandwidth (20+ MB/s for Chrome downloads & YouTube 4K)!
 		if cs.supportsReorder && len(cs.workers) > 1 && 5+len(pkt) <= 2048 {
 			seq := cs.dlSeq
-			framed := getBuf2048()[:5+len(pkt)]
+			framed := getBufForSize(5 + len(pkt))
 			framed[0] = 0xF1
 			binary.BigEndian.PutUint32(framed[1:5], seq)
 			copy(framed[5:], pkt)
@@ -1121,7 +1129,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	// ни keepalive (клиент шлёт keepalive каждые 15с — см. keepaliveInterval
 	// в session.go), вместо того чтобы просто бесконечно перевзводить дедлайн.
 	const (
-		idleTimeout         = 90 * time.Second
+		idleTimeout         = 150 * time.Second
 		readTimeout         = 20 * time.Second
 		readDeadlineRefresh = 5 * time.Second
 	)
