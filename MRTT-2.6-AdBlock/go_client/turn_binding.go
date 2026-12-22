@@ -447,6 +447,12 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		vkStage := resp.Header.Get("MRTT-VK-Stage")
 		maxStage := resp.Header.Get("MRTT-MAX-Stage")
 		okStage := resp.Header.Get("MRTT-OK-Stage")
+		okDetail := ""
+		if raw := resp.Header.Get("MRTT-OK-Detail"); raw != "" {
+			if dec, decErr := url.PathUnescape(raw); decErr == nil {
+				okDetail = dec
+			}
+		}
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
 		_ = resp.Body.Close()
 
@@ -505,6 +511,9 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 				}
 			}
 			if reqProvider == "ok" {
+				if okDetail != "" {
+					log.Printf("[ПРИВЯЗКА] OK (Beta), этап %q: %s", okStage, okDetail)
+				}
 				switch okStage {
 				case "call-token":
 					return "", "", nil, errors.New("OK (Beta): не удалось получить call-токен (войдите в OK заново)")

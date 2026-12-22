@@ -150,7 +150,8 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                                         "both" -> Icon(painterResource(R.drawable.ic_provider_vk_max), null,
                                             tint = androidx.compose.ui.graphics.Color.Unspecified,
                                             modifier = Modifier.width(36.dp).height(18.dp))
-                                        else -> Icon(painterResource(if (id == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
+                                        else -> Icon(painterResource(if (id == "vk") R.drawable.ic_provider_vk else R.drawable.ic_provider_max), null,
+                                            tint = androidx.compose.ui.graphics.Color.Unspecified)
                                     }
                                 },
                                 label = {

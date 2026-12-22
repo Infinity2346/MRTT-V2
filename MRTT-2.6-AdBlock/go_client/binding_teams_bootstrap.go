@@ -70,59 +70,58 @@ func exchangeBindingOverConn(ctx context.Context, activeConn net.Conn, grant str
 	}, nil
 }
 
-// requestViaBootstrapCascade runs free, zero-config, no-MDTT bootstrap methods
-// in parallel when direct HTTPS (:56002) is blocked:
-//   - Direct UDP + RTP-obfs AEAD (:56000) — bypasses TCP/TLS SNI filters without any third-party domain;
-//   - Anonymous VK Teams TURN (:56000) — bypasses direct foreign-IP UDP blocks via whitelisted VK/Mail.ru TURN.
-// Whichever succeeds first wins immediately and cancels the other.
+// requestViaBootstrapCascade получает креды привязки, когда прямой HTTPS (:56002) недоступен.
+// Методы идут строго по очереди, от самого простого к самому «тяжёлому»:
+//  1. прямой UDP + RTP-obfs до сервера (:56000), без сторонних доменов;
+//  2. анонимный VK Teams TURN (:56000), обход блокировок прямого UDP через TURN из белого списка;
+//  3. Яндекс Маяк: для белых списков, когда до сервера не достучаться ничем другим.
+//     Маяк даёт начальные креды, с ними клиент уже обращается к серверу за воркерами и кредами.
+// Первый успешный метод завершает каскад; следующие не запускаются.
 func (b *turnBinding) requestViaBootstrapCascade(ctx context.Context, grant string, body []byte) (*http.Response, error) {
-	raceCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
-	defer cancel()
-
 	b.mu.Lock()
 	hasBeacon := b.beaconURL != "" && b.beaconKey != ""
 	b.mu.Unlock()
 
-	type res struct {
-		resp *http.Response
-		err  error
+	type stage struct {
+		name    string
+		timeout time.Duration
+		run     func(context.Context) (*http.Response, error)
 	}
-	count := 2
+	stages := []stage{
+		{"прямой UDP", 6 * time.Second, func(c context.Context) (*http.Response, error) {
+			return b.requestViaDirectUDPBootstrap(c, grant, body)
+		}},
+		{"VK Teams TURN", 9 * time.Second, func(c context.Context) (*http.Response, error) {
+			return b.requestViaTeamsBootstrap(c, grant, body)
+		}},
+	}
 	if hasBeacon {
-		count = 3
+		stages = append(stages, stage{"Яндекс Маяк", 20 * time.Second, func(c context.Context) (*http.Response, error) {
+			return b.requestViaYandexBeacon(c, grant, body)
+		}})
 	}
-	ch := make(chan res, count)
 
-	if hasBeacon {
-		go func() {
-			r, err := b.requestViaYandexBeacon(raceCtx, grant, body)
-			ch <- res{r, err}
-		}()
-	}
-	go func() {
-		r, err := b.requestViaDirectUDPBootstrap(raceCtx, grant, body)
-		ch <- res{r, err}
-	}()
-	go func() {
-		r, err := b.requestViaTeamsBootstrap(raceCtx, grant, body)
-		ch <- res{r, err}
-	}()
-
-	var firstErr error
-	for i := 0; i < count; i++ {
-		r := <-ch
-		if r.err == nil && r.resp != nil {
-			cancel()
-			return r.resp, nil
+	var failures []string
+	for _, st := range stages {
+		if ctx.Err() != nil {
+			break
 		}
-		if firstErr == nil {
-			firstErr = r.err
+		stageCtx, cancel := context.WithTimeout(ctx, st.timeout)
+		resp, err := st.run(stageCtx)
+		cancel()
+		if err == nil && resp != nil {
+			return resp, nil
 		}
+		if err == nil {
+			err = errors.New("пустой ответ")
+		}
+		log.Printf("[TURN] Запасной путь «%s» не удался: %v", st.name, err)
+		failures = append(failures, st.name+": "+err.Error())
 	}
-	if firstErr == nil {
-		firstErr = errors.New("all no-MDTT bootstrap methods failed")
+	if len(failures) == 0 {
+		return nil, errors.New("запасные пути получения кредов недоступны")
 	}
-	return nil, firstErr
+	return nil, errors.New(strings.Join(failures, "; "))
 }
 
 // requestViaDirectUDPBootstrap sends the /api/turn-binding request directly to

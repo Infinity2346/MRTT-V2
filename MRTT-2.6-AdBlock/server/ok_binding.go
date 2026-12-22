@@ -185,15 +185,25 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 	if deviceID == "" {
 		deviceID = newCallID()
 	}
-	loginWith := func(appKey string) (string, error) {
-		data, _ := json.Marshal(map[string]any{
-			"auth_token":     tokenRes.Token,
+	type loginAttempt struct {
+		appKey string
+		method string
+		auth   bool
+	}
+	loginWith := func(at loginAttempt) (string, error) {
+		session := map[string]any{
 			"device_id":      deviceID,
 			"client_type":    "SDK_JS",
 			"client_version": "1.1",
 			"version":        3,
-		})
-		login, err := p.postProviderCalls(ctx, endpoint, origin, appKey, "auth.anonymLogin", url.Values{
+		}
+		if at.auth {
+			session["auth_token"] = tokenRes.Token
+		} else {
+			session["version"] = 2
+		}
+		data, _ := json.Marshal(session)
+		login, err := p.postProviderCalls(ctx, endpoint, origin, at.appKey, at.method, url.Values{
 			"session_data": {string(data)},
 			"device_id":    {deviceID},
 		})
@@ -202,34 +212,48 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 		}
 		var sessionKey string
 		if json.Unmarshal(login["session_key"], &sessionKey) != nil || sessionKey == "" {
-			return "", errors.New("OK: no authenticated Calls session")
+			return "", errors.New("нет session_key в ответе")
 		}
 		return sessionKey, nil
 	}
-
-	appKey := "CGMMEJLGDIHBABABA"
-	sessionKey, err := loginWith(appKey)
-	if err != nil {
-		// Fallback to OK/MAX Calls application key if portal key differs.
-		if altKey := "CNHIJPLGDIHBABABA"; true {
-			if sk, altErr := loginWith(altKey); altErr == nil {
-				appKey = altKey
-				sessionKey = sk
-				err = nil
-			}
-		}
+	// Порядок: авторизованный вход с обоими ключами приложения, затем запасные варианты.
+	attempts := []loginAttempt{
+		{"CGMMEJLGDIHBABABA", "auth.anonymLogin", true},
+		{"CNHIJPLGDIHBABABA", "auth.anonymLogin", true},
+		{"CGMMEJLGDIHBABABA", "auth.login", true},
+		{"CGMMEJLGDIHBABABA", "auth.anonymLogin", false},
 	}
-	if err != nil && cached {
+	appKey := attempts[0].appKey
+	var sessionKey string
+	var attemptErrs []string
+	tryLogin := func() bool {
+		attemptErrs = attemptErrs[:0]
+		for i, at := range attempts {
+			sk, lerr := loginWith(at)
+			if lerr == nil {
+				appKey = at.appKey
+				sessionKey = sk
+				return true
+			}
+			msg := lerr.Error()
+			if len(msg) > 90 {
+				msg = msg[:90]
+			}
+			attemptErrs = append(attemptErrs, fmt.Sprintf("#%d %s", i+1, msg))
+		}
+		return false
+	}
+	if !tryLogin() && cached {
 		// Cached call token may have expired: refresh once and retry.
 		p.clearCachedOK(grant.Account)
 		if freshRes, fErr := p.fetchOKCallToken(ctx, account); fErr == nil {
 			tokenRes = freshRes
 			p.putCachedOKToken(grant.Account, tokenRes)
-			sessionKey, err = loginWith(appKey)
+			tryLogin()
 		}
 	}
-	if err != nil {
-		return lease, err
+	if sessionKey == "" {
+		return lease, fmt.Errorf("OK: вход в Calls не удался (%s)", strings.Join(attemptErrs, "; "))
 	}
 
 	post := func(method string, values url.Values) (map[string]json.RawMessage, error) {

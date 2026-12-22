@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -495,6 +496,14 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					stage = "adapter"
 				}
 				w.Header().Set("MRTT-OK-Stage", stage)
+				if err != nil {
+					// Причина без токенов: помогает понять, какой шаг OK отказал.
+					detail := err.Error()
+					if len(detail) > 300 {
+						detail = detail[:300]
+					}
+					w.Header().Set("MRTT-OK-Detail", url.PathEscape(detail))
+				}
 			}
 			// Error text names the refused step only; tokens never enter these errors.
 			fmt.Fprintf(os.Stderr, "%s binding failed: %v\n", strings.ToUpper(grant.Provider), err)

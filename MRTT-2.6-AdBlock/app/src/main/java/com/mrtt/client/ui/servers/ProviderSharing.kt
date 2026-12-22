@@ -372,7 +372,7 @@ internal fun ProviderAccountFields(
                         modifier = Modifier.weight(1f),
                         shape = CircleShape,
                         leadingIcon = if (provider == "ok") null else ({
-                            Icon(painterResource(if (provider == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
+                            Icon(painterResource(if (provider == "vk") R.drawable.ic_provider_vk else R.drawable.ic_provider_max), null, tint = androidx.compose.ui.graphics.Color.Unspecified)
                         }),
                         label = { Text(chipText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
@@ -398,7 +398,7 @@ internal fun ProviderAccountFields(
                         Text("OK", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary, modifier = Modifier.width(24.dp))
                     } else {
-                        Icon(painterResource(if (provider == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
+                        Icon(painterResource(if (provider == "vk") R.drawable.ic_provider_vk else R.drawable.ic_provider_max), null, tint = androidx.compose.ui.graphics.Color.Unspecified)
                     }
                     Column(Modifier.weight(1f).padding(start = 10.dp)) {
                         Text(shownName, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
