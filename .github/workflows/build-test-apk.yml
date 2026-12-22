@@ -22,20 +22,20 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v5
 
-      - name: Prepare requested MRTT 2.6.1-63 source archive and apply temporary compatibility patch
+      - name: Prepare updated MRTT 2.6.1 source archive and apply temporary compatibility patch
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          archive=/tmp/MRTT-V2-mrtt-2.6.1-63-fixed.zip
+          archive=/tmp/MRTT-V2-mrtt-2.6.1.zip
           gh api -H 'Accept: application/vnd.github.raw' \
-            "repos/${GITHUB_REPOSITORY}/contents/MRTT-V2-mrtt-2.6.1-63-fixed.zip?ref=main" > "$archive"
-          printf '%s  %s\n' '70c35e8c420716ce1bcb1c9aa5bb1f5916485331ffc4bdd81a1c0e72ee76d08b' "$archive" | sha256sum -c -
-          rm -rf /tmp/mrtt-rebuild-63
-          mkdir -p /tmp/mrtt-rebuild-63
-          unzip -q "$archive" -d /tmp/mrtt-rebuild-63
-          archive_source=/tmp/mrtt-rebuild-63/MRTT-V2-mrtt-2.6.1-63/MRTT-2.6-AdBlock
+            "repos/${GITHUB_REPOSITORY}/contents/MRTT-V2-mrtt-2.6.1.zip?ref=main" > "$archive"
+          printf '%s  %s\n' 'ac216011341c432947053b69cc0164d1a4cf298b8344931b8a1cd5c0ed674870' "$archive" | sha256sum -c -
+          rm -rf /tmp/mrtt-rebuild-current
+          mkdir -p /tmp/mrtt-rebuild-current
+          unzip -q "$archive" -d /tmp/mrtt-rebuild-current
+          archive_source=/tmp/mrtt-rebuild-current/MRTT-V2-mrtt-2.6.1-63/MRTT-2.6-AdBlock
           test -f "$archive_source/app/build.gradle.kts"
           rm -rf MRTT-2.6-AdBlock
           cp -a "$archive_source" MRTT-2.6-AdBlock
@@ -523,128 +523,7 @@ jobs:
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MRTT-${{ env.APP_VERSION }}-PATCHED-APKs
+          name: MRTT-${{ env.APP_VERSION }}-PATCHED-APKs-current
           path: dist/*
           if-no-files-found: error
           retention-days: 14
-
-      - name: Publish & verify GitHub Release
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/mrtt-v2' || startsWith(github.ref, 'refs/heads/arena/')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: mrtt-${{ env.APP_VERSION }}-${{ github.run_number }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          {
-            cat <<EOF
-          ## MRTT ${APP_VERSION} (AdBlock) — сборка ${GITHUB_RUN_NUMBER}
-
-          Релиз собран из \`MRTT-2.6-AdBlock\` (\`app.mrtt\`, \`versionCode ${APP_VERSION_CODE}\`, ветка \`${GITHUB_REF_NAME}\`, коммит \`${GITHUB_SHA}\`).
-
-          ### Что изменено в этой сборке
-          - **Полноценный AdBlock без VPN-туннеля, при работающем туннеле (\`direct_exit.go\`, \`AppModes.kt\`, \`TunnelManager.kt\`, \`RawTunVpnService.kt\`):**
-            - Приложения «Только AdBlock» теперь входят в VPN-интерфейс — их DNS-запросы перехватываются и фильтруются, пока включён туннель, — но их обычный трафик **не идёт через удалённый узел**: пакеты потока завершаются локальным gvisor-стеком и выходят в сеть напрямую сокетом процесса MRTT (он исключён из собственного VPN). Обещание режима «без VPN» сохраняется, блокировка рекламы больше не прерывается при включённом туннеле и включается сама после его отключения.
-            - Новый протокол \`FLOW_OWNER\`: Go-клиент спрашивает у Android UID нового потока (как \`DNS_OWNER\`); «прямой» ответ — только если **все** пакеты UID-а в режиме ADBLOCK; при таймауте, переполнении буфера или неизвестном владельце поток уходит в туннель — ошибка всегда в безопасную сторону, утечки прямого выхода не бывает.
-            - Все четыре режима (VPN + AdBlock / Только VPN / Только AdBlock / Напрямую) применяются без перезапуска приложения; индивидуальный DNS работает в любом режиме, где есть DNS-фильтрация.
-          - **Индивидуальный DNS приложений без потерь (\`app_dns.go\`, \`dns_chain.go\`):**
-            - Крупные DNS-ответы уходят IP-фрагментами вместо ответа с флагом TC: приложение больше не повторяет запрос по TCP:53 — именно повтор уводил запрос в общий DNS туннеля и ломал назначенный DNS приложения.
-            - DNS-кэш с уважением TTL в каждой цепочке резолвера: кэш изолирован по построению (у каждого индивидуального DNS — свой экземпляр цепочки), повторные запросы приложений отвечаются мгновенно и никогда не подменяют чужой DNS.
-          - **Мгновенная синхронизация настроек (\`ProfilesStore.kt\`, \`MainActivity.kt\`):** правки владельца в подписке (провайдер, балансировщик, ссылки) подтягиваются при возврате в приложение — без ручного обновления и перезапуска (не чаще раза в 5 минут; режим «Никогда» уважается).
-          - **Тесты:** Go — фрагментация DNS-ответов, кэш (попадание, изоляция между цепочками, TTL), прямой выход (очередь потока, таймаут владельца, SYN-ACK от стека, IP-фрагменты); Kotlin — план маршрутизации с \`directExit\`, режимы ADBLOCK/DIRECT.
-          - **Сохраняется всё из сборок 39–44:** правки конфига VK/MAX применяются сразу (сборка 44), сквозная диагностика \`[DNS-APP]\` (сборка 43), форс-маршруты DNS в белом списке, wildcard-поиск владельца сокета, таймаут 400 мс, возобновление локального фильтра после туннеля.
-
-          ### Изменения предыдущих сборок (2.6.1)
-          - **Сборка 44 (vc 303):** правки конфига VK/MAX применяются сразу, без повторного импорта ссылки (\`AdminTab.kt\`, \`ProfilesStore.kt\`, \`TurnBindings.kt\`, \`SettingsTab.kt\`): смена аккаунтов и сервиса по умолчанию в админ-панели сразу обновляет локально импортированные конфиги этого сервера; повторный импорт свежей ссылки обновляет существующий профиль с тем же адресом и паролем на месте, без дубликатов; запись серверной привязки создаётся автоматически при подключении и при открытии экрана «Транспорт»; кнопка «Готово» в окне входа MAX перенесена прямо под статус.
-          - **Сборка 43 (vc 302):** сквозная диагностика отдельного DNS — строки \`[DNS-APP]\` видны всегда, без подробных логов: старт (\`TunnelManager.kt\`), подтверждение движка (\`main.go\`, \`app_dns.go\`) и результат запроса (применён / timeout / нет своего DNS / UID не найден); читать по этапам — нет строки 1 → переопределение не сохранилось, есть 1 без 2 → команда не дошла до Go, есть 1–2 без 3 → DNS-запросы не доходят до туннеля (маршрутизация или DoH).
-          - **Сборка 42 (vc 301):** возвращено обещание «Только AdBlock — без VPN» (приложение снова всегда мимо туннеля), честные тексты на экране AdBlock и в описании режима (Android — только один VPN: пока туннель запущен, локальный фильтр и отдельный DNS для таких приложений невозможны, включаются сами после отключения), предупреждение в диалоге для отдельного DNS у режима «Только AdBlock».
-          - **Сборка 41 (vc 300):** попытка включать приложения «Только AdBlock» в туннель (отменена в сборке 42), форс-маршруты DNS-серверов VPN в БС, диагностика \`[DNS-APP]\` (успех/откат), тесты.
-          - **Сборка 39 (vc 299):** исправлено применение отдельного DNS для приложения: повторный поиск владельца UDP-сокета с wildcard-адресом \`0.0.0.0\` при точном несовпадении (сокеты \`sendto\` без \`connect()\`), таймаут ожидания ответа владельца 150 → 400 мс (регрессионный тест \`TestQueryDNSOwnerAcceptsDelayedAnswer\`), лог \`[DNS-APP] UID владельца DNS-запроса не найден\` при неудаче поиска, при перегрузке запрос уходит обычному DNS туннеля вместо отбрасывания.
-          - **Сборка 38 (vc 298):** исправлен режим «Только AdBlock (без VPN-туннеля)» для приложений (\`LocalAdBlock.kt\`, \`ExceptionsTab.kt\`, \`AppModeDialog.kt\`): выбор режима теперь сам включает главный AdBlock и запускает локальный фильтр (с запросом разрешения VPN), режим сохраняется при работающем туннеле и фильтр автоматически запускается после его отключения (\`markResumeAfterTunnel\`/\`onRevoke\`), смена режима/списка применяется к работающему фильтру сразу, поколение TUN защищает от гонок перезапуска.
-          - **Сборка 37 (vc 297):** новые приложения сразу появляются в поиске без перезапуска MRTT (\`AppCache.refresh\`, системные события пакетов \`PACKAGE_ADDED\`/\`REMOVED\`/\`REPLACED\`, \`ON_RESUME\`, кнопка \`↻\`) и несколько аккаунтов VK/MAX с русскими названиями (изолированные профили WebView \`MULTI_PROFILE\`, \`account-labels.json\`, кеш \`web_token\` по cookiesHash, кнопки «Новый вход»/«Сменить», счётчики \`VK (N)\`/\`MAX (N)\`).
-          - **Сборка 36 (vc 296):** добавлены пресеты \`Xbox DNS\` (\`111.88.96.54\`/\`.55\`) и \`Xbox DNS (DoH)\` (\`https://xbox-dns.ru/dns-query\`), а также отдельный DNS для каждого приложения (через туннель \`netstack\` для публичных DNS с fail-closed \`SERVFAIL\`, напрямую для «Оператор» и локальных адресов, плюс поддержка в локальном режиме «Без VPN-туннеля»).
-          - **Сборка 35 (vc 295):** поддержка лёгких официальных списков и полных баз \`MetaCubeX/meta-rules-dat\` (\`geoip-ru\`, \`geosite-category-ru\`, \`GeoIP\`, \`GeoSite\`, парсер \`.list\`, зеркало jsDelivr, загрузка через \`TunnelHttpConnection.route\`), фильтрация зарубежных CDN из \`geoip:ru\`, строгий 100% РФ фильтр и параллельный резолв для \`geosite:category-ru\`, расширенный лимит \`excludeRoute\` до 4 096 со ступенчатым снижением на Android 13+, кнопка «Геобазы».
-          - **Сборка 33 (vc 294):** мгновенная загрузка списка приложений (без \`GET_META_DATA\`, 2 этапа, ленивые иконки с \`LruCache\`), исправлен доменный ЧС (нативный \`excludeRoute\` на Android 13+, бинарный поиск дополнения на Android 9–12, быстрый HTTP/2 DoH-резолвер с дедлайном 6 с, защита YouTube/Telegram/DNS), 18 строго 100% российских пресетов в «RU домены».
-          - **Сборка 31 (vc 293):** исправлен баг с работой AdBlock при выключенном главном тумблере (удаление \`adblock.list\`, \`MRTT_ADBLOCK_ENABLED\`/\`ADBLOCK_ON\`/\`OFF\`, отмена скрытого автовключения, \`seenDefaults\`, синхронизация экранов, БС в «Без VPN-туннеля»).
-          - **Сборка 30 (vc 292):** атомарное сохранение режима приложения (\`Только AdBlock\` / \`Напрямую\`), 39 вариантов DNS (20 UDP + 17 DoH + оператор/свой), отображение привязок VK/MAX через Admin API и в профилях/подписках, исправление подхватывания серверного аккаунта на новых конфигах/подписках, светящаяся точка \`BoundAccountDot\`.
-          - **Сборки 21–28:** надёжное извлечение ассетов деплоя с резервным чтением \`ZipFile\` (\`ApkIntegrity.kt\`), встроенная диагностика APK/подписи, \`-ldflags=-s -w\` для \`server-linux-*\` (−10,8 МБ), каноническая подпись v1+v2+v3 (\`--v1-signer-name CERT\`), Liquid Glass-панель и белый список (БС) по умолчанию.
-
-          ### Подпись APK
-          - Схемы: **v1 (JAR) + v2 + v3**
-          - Источник ключа: \`${SIGNING_SOURCE}\`
-          - SHA-256 сертификата: \`${SIGNING_SHA256}\`
-          - **Важно:** если после скачивания Android или MT Manager пишет, что подписи нет или она неверна, **не переподписывайте** файл — сначала сверьте его SHA-256 с таблицей ниже (битая загрузка ломает подписи и архив одновременно, а переподпись маскирует битые байты внутри \`assets/*\`).
-          *(Если ранее было установлено приложение с другой подписью — например, переподписанное \`*_sign.apk\`, — перед установкой его нужно удалить.)*
-
-          | Файл | Назначение |
-          |---|---|
-          | \`MRTT-${APP_VERSION}-universal.apk\` | Универсальный APK для любого устройства |
-          | \`MRTT-${APP_VERSION}-arm64-v8a.apk\` | Современные 64-битные Android-смартфоны |
-          | \`MRTT-${APP_VERSION}-armeabi-v7a.apk\` | 32-битные ARM-устройства |
-          | \`MRTT-${APP_VERSION}-x86_64.apk\` | Планшеты и эмуляторы x86_64 |
-          | \`SHA256SUMS.txt\` | Контрольные суммы SHA-256 |
-
-          ### Контрольные суммы SHA-256
-          EOF
-            printf '\n```text\n'
-            cat dist/SHA256SUMS.txt
-            printf '```\n'
-          } > "$RUNNER_TEMP/notes.md"
-
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            rel_out="$(gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber 2>&1)" || {
-              echo "::error title=Release upload failed::$(printf '%s' "$rel_out" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-          else
-            rel_out="$(gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "MRTT ${APP_VERSION} · сборка ${GITHUB_RUN_NUMBER}" \
-              --notes-file "$RUNNER_TEMP/notes.md" \
-              --latest 2>&1)" || {
-              echo "::error title=Release create failed::$(printf '%s' "$rel_out" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-          fi
-
-          # Re-download published assets from GitHub Releases and verify SHA-256 + unzip + signatures.
-          dl="$RUNNER_TEMP/verify-release"
-          rm -rf "$dl"
-          mkdir -p "$dl"
-          dl_ok=0
-          for attempt in 1 2 3; do
-            if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D "$dl" --clobber 2>"$RUNNER_TEMP/dl.err"; then
-              dl_ok=1
-              break
-            fi
-            sleep 5
-          done
-          if [ "$dl_ok" != "1" ]; then
-            echo "::error title=Post-publish download failed::$(tr '\n' '|' < "$RUNNER_TEMP/dl.err" | cut -c1-2000)"
-            exit 1
-          fi
-          (cd "$dl" && sha256sum -c SHA256SUMS.txt) || {
-            echo "::error title=Post-publish SHA-256 mismatch::Downloaded release files differ from uploaded SHA256SUMS.txt"
-            exit 1
-          }
-          APKSIGNER="$BUILD_TOOLS/apksigner"
-          for apk in "$dl"/*.apk; do
-            unzip -tq "$apk" >/dev/null 2>&1 || {
-              echo "::error title=Post-publish ZIP corrupt::$(basename "$apk")"
-              exit 1
-            }
-            "$APKSIGNER" verify --min-sdk-version 21 --max-sdk-version 23 "$apk" >/dev/null 2>&1 || {
-              echo "::error title=Post-publish v1 verify failed::$(basename "$apk")"
-              exit 1
-            }
-            "$APKSIGNER" verify --min-sdk-version 24 --max-sdk-version 27 "$apk" >/dev/null 2>&1 || {
-              echo "::error title=Post-publish v2 verify failed::$(basename "$apk")"
-              exit 1
-            }
-            "$APKSIGNER" verify --min-sdk-version 28 "$apk" >/dev/null 2>&1 || {
-              echo "::error title=Post-publish v3 verify failed::$(basename "$apk")"
-              exit 1
-            }
-          done
-          echo "::notice title=Release published & verified::https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG} | $(tr '\n' ';' < "$dl/SHA256SUMS.txt" | cut -c1-3000)"
