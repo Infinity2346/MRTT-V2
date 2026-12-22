@@ -286,7 +286,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                     val item = items.getJSONObject(index)
                     val members = item.getJSONArray("members")
                     AccessSubscription(item.getString("id"), item.getString("name"),
-                        List(members.length(), members::getString).toSet(), item.strings("accounts"),
+                        List(members.length(), members::getString).toSet(), item.multiStrings("accounts_multi", "accounts"),
                         item.optString("provider", "vk"), legacy = true)
                 }
             }
@@ -726,7 +726,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                             if (distinctBindings.size > 1) {
                                 fragment.members.forEach { member ->
                                     val summary = formatBoundAccountsSummary(
-                                        perMember[member.password].orEmpty().mapValues { setOf(it.value) },
+                                        perMember[member.password].orEmpty().mapValues { (_, ids) -> ids.toSet() },
                                         nodeLabels,
                                     ).ifEmpty { "нет" }
                                     Text(
