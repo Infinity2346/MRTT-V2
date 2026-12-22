@@ -47,7 +47,7 @@ object AdminApiClient {
         /** Группа конфига (её правило маршрутизации), пусто — без группы. */
         val groupId: String = "",
         /** Привязки серверных аккаунтов (vk/max -> id); null — старый сервер без этого поля или ошибка чтения. */
-        val bindings: Map<String, String>? = null,
+        val bindings: Map<String, List<String>>? = null,
     )
 
     sealed class Result<out T> {
@@ -196,16 +196,38 @@ object AdminApiClient {
             directPort = o.optInt("direct_port", 0),
             groupId = o.optString("group_id", ""),
             bindings = if (o.optBoolean("bindings_known", false)) {
-                o.optJSONObject("bindings")?.let { obj ->
-                    buildMap {
-                        val keys = obj.keys()
+                val multi = o.optJSONObject("bindings_multi")
+                val single = o.optJSONObject("bindings")
+                when {
+                    multi != null -> buildMap<String, List<String>> {
+                        val keys = multi.keys()
                         while (keys.hasNext()) {
                             val key = keys.next()
-                            val value = obj.optString(key, "")
-                            if (value.isNotBlank()) put(key, value)
+                            val arr = multi.optJSONArray(key)
+                            if (arr != null) {
+                                val ids = buildList {
+                                    for (i in 0 until arr.length()) {
+                                        val v = arr.optString(i, "")
+                                        if (v.isNotBlank()) add(v)
+                                    }
+                                }.distinct()
+                                if (ids.isNotEmpty()) put(key, ids)
+                            } else {
+                                val v = multi.optString(key, "")
+                                if (v.isNotBlank()) put(key, listOf(v))
+                            }
                         }
                     }
-                }.orEmpty()
+                    single != null -> buildMap<String, List<String>> {
+                        val keys = single.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            val value = single.optString(key, "")
+                            if (value.isNotBlank()) put(key, listOf(value))
+                        }
+                    }
+                    else -> emptyMap()
+                }
             } else null,
         )
     }

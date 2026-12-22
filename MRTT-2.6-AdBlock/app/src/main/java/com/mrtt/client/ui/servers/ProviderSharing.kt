@@ -7,6 +7,7 @@ import android.os.PersistableBundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.*
@@ -315,6 +316,8 @@ internal fun ProviderAccountFields(
     usageKnown: Boolean = false,
     onChanged: () -> Unit = {},
     onAccountList: (Result<Map<String, String>>?) -> Unit,
+    onAddToAllConfigs: ((id: String, provider: String) -> Unit)? = null,
+    bulkBusy: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -416,11 +419,20 @@ internal fun ProviderAccountFields(
                         Icon(Icons.Filled.DeleteOutline, "Удалить аккаунт")
                     }
                 }
-                OutlinedButton(
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = enabled && !busy && !removing && !renaming,
-                    onClick = { refreshAccount = provider to id },
-                ) { Text("Обновить вход") }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        enabled = enabled && !busy && !removing && !renaming && !bulkBusy,
+                        onClick = { refreshAccount = provider to id },
+                    ) { Text("Обновить вход", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    if (onAddToAllConfigs != null) {
+                        FilledTonalButton(
+                            modifier = Modifier.weight(1f),
+                            enabled = enabled && !busy && !removing && !renaming && !bulkBusy,
+                            onClick = { onAddToAllConfigs(id, provider) },
+                        ) { Text("Ко всем конфигам", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
             } else Row {
                 val chipLabel = "${provider.uppercase()} · $shownName"
                 FilterChip(
@@ -592,15 +604,105 @@ internal fun ProviderAccountFields(
     }
 }
 
+internal fun normalizeAccountBindings(raw: Map<String, List<String>>): Map<String, List<String>> =
+    buildMap {
+        for ((provider, ids) in raw) {
+            if (provider != "vk" && provider != "max") continue
+            val clean = ids.filter(String::isNotBlank).distinct()
+            if (clean.isNotEmpty()) put(provider, clean)
+        }
+    }
+
+internal fun resolveChosenProvider(provider: String, accounts: Map<String, List<String>>): String {
+    val norm = normalizeAccountBindings(accounts)
+    if (norm.isEmpty()) return "vk"
+    val hasVk = norm["vk"].orEmpty().isNotEmpty()
+    val hasMax = norm["max"].orEmpty().isNotEmpty()
+    return when {
+        provider == "both" && hasVk && hasMax -> "both"
+        provider == "vk" && hasVk -> "vk"
+        provider == "max" && hasMax -> "max"
+        hasVk && hasMax -> "both"
+        hasVk -> "vk"
+        else -> "max"
+    }
+}
+
+internal fun formatProviderLabel(provider: String): String = when (provider) {
+    "both" -> "VK + MAX"
+    "max" -> "MAX"
+    "vk" -> "VK"
+    else -> provider.uppercase()
+}
+
+internal data class ConfigBindingBatchItem(
+    val password: String,
+    val label: String,
+    val accounts: Map<String, List<String>>,
+    val days: Int,
+    val defaultProvider: String?,
+    val clearDefault: Boolean,
+)
+
 /**
- * Применяет привязки аккаунтов VK/MAX и сервис по умолчанию за ОДНО SSH-подключение,
+ * Применяет привязки и сервис по умолчанию сразу ко многим конфигам за ОДНО SSH-подключение
+ * (вместо N отдельных SSH-рукопожатий — в 10–30 раз быстрее на большом списке конфигов).
+ * Возвращает список имён конфигов, которые не удалось обновить.
+ */
+internal suspend fun applyConfigBindingsBatch(
+    context: Context,
+    server: ManagedServer,
+    items: List<ConfigBindingBatchItem>,
+): List<String> {
+    if (items.isEmpty()) return emptyList()
+    val host = PeerAddress.host(server.ip).removeSurrounding("[", "]")
+    val address = if (':' in host) "[$host]" else host
+    val peer = "$address:${if (server.manualPortsEnabled) server.dtlsPort else 56000}"
+    return withContext(Dispatchers.IO) {
+        val failed = mutableListOf<String>()
+        ManagedServerSSH.connect(context, server).use { ssh ->
+            for (item in items) {
+                try {
+                    val flatIds = normalizeAccountBindings(item.accounts).values.flatten().distinct()
+                    val body = JSONObject().put("accounts", JSONArray(flatIds)).put("peer", peer)
+                        .put("days", if (item.days <= 0) 365 else item.days.coerceAtMost(365))
+                        .put("password", item.password)
+                    val payload = body.toString().toByteArray()
+                    try {
+                        ssh.runRoot(issueBindingCommand(flatIds.isEmpty()), payload)
+                    } finally {
+                        payload.fill(0)
+                    }
+                    if (item.defaultProvider != null || item.clearDefault) {
+                        val provValue = if (item.clearDefault) "" else item.defaultProvider.orEmpty()
+                        val defBody = JSONObject().put("op", "default").put("password", item.password).put("provider", provValue)
+                        val defPayload = defBody.toString().toByteArray()
+                        try {
+                            ssh.runRoot("/usr/local/bin/mrtt-server --worker-limits", defPayload)
+                        } finally {
+                            defPayload.fill(0)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    failed += item.label.ifBlank { item.password.take(6) + "…" }
+                }
+            }
+        }
+        failed
+    }
+}
+
+/**
+ * Применяет привязки аккаунтов VK/MAX (любое число аккаунтов) и сервис по умолчанию за ОДНО SSH-подключение,
  * вместо двух раздельных SSH-рукопожатий (ускоряет сохранение конфига в 2–3 раза).
  */
 internal suspend fun applyConfigBindingsAndDefault(
     context: Context,
     server: ManagedServer,
     password: String,
-    accounts: Map<String, String>?,
+    accounts: Map<String, List<String>>?,
     days: Int,
     defaultProvider: String?,
     clearDefault: Boolean,
@@ -614,11 +716,12 @@ internal suspend fun applyConfigBindingsAndDefault(
     withContext(Dispatchers.IO) {
         ManagedServerSSH.connect(context, server).use { ssh ->
             if (accounts != null) {
-                val body = JSONObject().put("accounts", JSONArray(accounts.values.toList())).put("peer", peer)
+                val flatIds = normalizeAccountBindings(accounts).values.flatten().distinct()
+                val body = JSONObject().put("accounts", JSONArray(flatIds)).put("peer", peer)
                     .put("days", if (days <= 0) 365 else days.coerceAtMost(365)).put("password", password)
                 val payload = body.toString().toByteArray()
                 try {
-                    ssh.runRoot(issueBindingCommand(accounts.isEmpty()), payload)
+                    ssh.runRoot(issueBindingCommand(flatIds.isEmpty()), payload)
                 } finally {
                     payload.fill(0)
                 }
@@ -644,20 +747,21 @@ internal suspend fun applyConfigBindingsAndDefault(
 internal suspend fun bindConfigAccounts(
     context: Context,
     server: ManagedServer,
-    accounts: Map<String, String>,
+    accounts: Map<String, List<String>>,
     days: Int,
     password: String,
 ) {
     val host = PeerAddress.host(server.ip).removeSurrounding("[", "]")
     val address = if (':' in host) "[$host]" else host
     val peer = "$address:${if (server.manualPortsEnabled) server.dtlsPort else 56000}"
+    val flatIds = normalizeAccountBindings(accounts).values.flatten().distinct()
     withContext(Dispatchers.IO) {
-        val body = JSONObject().put("accounts", JSONArray(accounts.values.toList())).put("peer", peer)
+        val body = JSONObject().put("accounts", JSONArray(flatIds)).put("peer", peer)
             .put("days", if (days <= 0) 365 else days.coerceAtMost(365)).put("password", password)
         ManagedServerSSH.connect(context, server).use { ssh ->
             val payload = body.toString().toByteArray()
             try {
-                ssh.runRoot(issueBindingCommand(accounts.isEmpty()), payload)
+                ssh.runRoot(issueBindingCommand(flatIds.isEmpty()), payload)
             } finally {
                 payload.fill(0)
             }
@@ -675,8 +779,8 @@ internal fun issueBindingCommand(noAccounts: Boolean): String {
     return if (noAccounts) "if [ ! -d /etc/mrtt/max-accounts ] || [ ! -e /etc/mrtt/max.key ]; then echo '{}'; exit 0; fi; $issue" else issue
 }
 
-/** Какой аккаунт VK/MAX сервер выдаёт каждому конфигу; порядок совпадает с [passwords]. */
-internal suspend fun configBindings(context: Context, server: ManagedServer, passwords: List<String>): List<Map<String, String>> =
+/** Какие аккаунты VK/MAX сервер выдаёт каждому конфигу; порядок совпадает с [passwords]. */
+internal suspend fun configBindings(context: Context, server: ManagedServer, passwords: List<String>): List<Map<String, List<String>>> =
     withContext(Dispatchers.IO) {
         if (passwords.isEmpty()) return@withContext emptyList()
         ManagedServerSSH.connect(context, server).use { ssh ->
@@ -686,7 +790,28 @@ internal suspend fun configBindings(context: Context, server: ManagedServer, pas
             } finally {
                 payload.fill(0)
             }
-            List(reply.length()) { i -> reply.getJSONObject(i).let { item -> item.keys().asSequence().associateWith(item::getString) } }
+            List(reply.length()) { i ->
+                val item = reply.getJSONObject(i)
+                buildMap<String, List<String>> {
+                    val keys = item.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val arr = item.optJSONArray(key)
+                        if (arr != null) {
+                            val ids = buildList {
+                                for (j in 0 until arr.length()) {
+                                    val v = arr.optString(j, "")
+                                    if (v.isNotBlank()) add(v)
+                                }
+                            }.distinct()
+                            if (ids.isNotEmpty()) put(key, ids)
+                        } else {
+                            val v = item.optString(key, "")
+                            if (v.isNotBlank()) put(key, listOf(v))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -727,16 +852,16 @@ internal suspend fun listServerAccounts(context: Context, server: ManagedServer)
 }
 
 /**
- * Два слота: аккаунт VK и аккаунт MAX, каждый можно оставить пустым, и сервис,
- * который выбирает ссылка конфига. [selected] — провайдер → ID аккаунта.
+ * Мультивыбор аккаунтов VK и MAX для конфига/подписки и режим транспорта
+ * (VK, MAX или одновременный VK + MAX). [selected] — провайдер → список ID аккаунтов.
  */
 @Composable
 internal fun AccountSlots(
     server: ManagedServer,
-    selected: Map<String, String>,
+    selected: Map<String, List<String>>,
     defaultProvider: String,
     enabled: Boolean,
-    onSelected: (Map<String, String>) -> Unit,
+    onSelected: (Map<String, List<String>>) -> Unit,
     onDefaultProvider: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -763,29 +888,113 @@ internal fun AccountSlots(
 internal fun AccountSlotFields(
     loaded: Map<String, String>?,
     error: String?,
-    selected: Map<String, String>,
+    selected: Map<String, List<String>>,
     defaultProvider: String,
     enabled: Boolean,
-    onSelected: (Map<String, String>) -> Unit,
+    onSelected: (Map<String, List<String>>) -> Unit,
     onDefaultProvider: (String) -> Unit,
     labels: Map<String, String> = emptyMap(),
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        for ((provider, title) in listOf("vk" to "Аккаунт VK", "max" to "Аккаунт MAX")) {
+    val normSelected = remember(selected) { normalizeAccountBindings(selected) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (loaded != null && loaded.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    modifier = Modifier.weight(1f),
+                    enabled = enabled,
+                    onClick = {
+                        val allByProvider = buildMap<String, List<String>> {
+                            for (provider in listOf("vk", "max")) {
+                                val ids = loaded.filterValues { it == provider }
+                                    .keys
+                                    .sortedWith(compareBy<String> { displayAccountName(it, labels).lowercase(Locale.getDefault()) }.thenBy { it })
+                                if (ids.isNotEmpty()) put(provider, ids)
+                            }
+                        }
+                        onSelected(allByProvider)
+                        if ("vk" in allByProvider && "max" in allByProvider) {
+                            onDefaultProvider("both")
+                        } else if ("vk" in allByProvider) {
+                            onDefaultProvider("vk")
+                        } else if ("max" in allByProvider) {
+                            onDefaultProvider("max")
+                        }
+                    },
+                ) { Text("Добавить все аккаунты", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                if (normSelected.isNotEmpty()) {
+                    TextButton(
+                        enabled = enabled,
+                        onClick = { onSelected(emptyMap()) },
+                    ) { Text("Убрать все") }
+                }
+            }
+        }
+        for ((provider, title) in listOf("vk" to "Аккаунты VK", "max" to "Аккаунты MAX")) {
             val providerIds = loaded.orEmpty()
                 .filterValues { it == provider }
                 .keys
                 .sortedWith(compareBy<String> { displayAccountName(it, labels).lowercase(Locale.getDefault()) }.thenBy { it })
-            val currentId = selected[provider].orEmpty()
-            val missingOption = if (currentId.isNotEmpty() && loaded != null && currentId !in providerIds) {
-                listOf(currentId to "${displayAccountName(currentId, labels)} (нет на сервере)")
-            } else emptyList()
-            val options = listOf("" to "Нет") + providerIds.map { it to displayAccountName(it, labels) } + missingOption
-            MrttChoice(title, currentId, options, enabled && loaded != null) { id ->
-                onSelected(if (id.isEmpty()) selected - provider else selected + (provider to id))
+            val currentIds = normSelected[provider].orEmpty()
+            val missingIds = if (loaded != null) currentIds.filter { it !in providerIds } else emptyList()
+            val allShown = providerIds.map { it to displayAccountName(it, labels) } +
+                missingIds.map { it to "${displayAccountName(it, labels)} (нет на сервере)" }
+
+            Text(
+                if (currentIds.isNotEmpty()) "$title (${currentIds.size})" else title,
+                style = MaterialTheme.typography.titleSmall,
+            )
+            if (allShown.isEmpty()) {
+                Text(
+                    if (loaded == null) "Загрузка…" else "Нет аккаунтов ${provider.uppercase()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    allShown.chunked(2).forEach { pair ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pair.forEach { (id, shownLabel) ->
+                                val isSelected = id in currentIds
+                                FilterChip(
+                                    selected = isSelected,
+                                    enabled = enabled && loaded != null,
+                                    onClick = {
+                                        val nextList = if (isSelected) currentIds - id else currentIds + id
+                                        val nextMap = if (nextList.isEmpty()) {
+                                            normSelected - provider
+                                        } else {
+                                            normSelected + (provider to nextList)
+                                        }
+                                        onSelected(nextMap)
+                                    },
+                                    leadingIcon = if (isSelected) ({
+                                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    }) else null,
+                                    label = { Text(shownLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (pair.size == 1) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
             }
         }
-        MrttChoice("Сервис по умолчанию", defaultProvider, listOf("vk" to "VK", "max" to "MAX"), enabled, onSelect = onDefaultProvider)
+        val providerOptions = listOf(
+            "vk" to "VK",
+            "max" to "MAX",
+            "both" to "VK + MAX (одновременно)",
+        )
+        MrttChoice("Сервис по умолчанию", defaultProvider, providerOptions, enabled, onSelect = onDefaultProvider)
+        if (defaultProvider == "both") {
+            Text(
+                "Одновременная работа: чётные группы потоков берут TURN у VK, нечётные — у MAX, с автоматическим резервированием.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         if (error != null || loaded?.isEmpty() == true) {
             Text(
                 error ?: "Аккаунтов на сервере пока нет. Добавьте их во вкладке «Аккаунты».",

@@ -14,25 +14,52 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 type bindingGrant struct {
-	Provider    string `json:"provider"`
-	Account     string `json:"account"`
-	Peer        string `json:"peer"`
-	ExpiresAt   int64  `json:"expires_at"`
-	PasswordID  string `json:"password_id,omitempty"`
+	Provider    string   `json:"provider"`
+	Account     string   `json:"account"`
+	Accounts    []string `json:"accounts,omitempty"`
+	Peer        string   `json:"peer"`
+	ExpiresAt   int64    `json:"expires_at"`
+	PasswordID  string   `json:"password_id,omitempty"`
 	callSlot    int
 	callSession string
 }
 
+// accountList returns all unique non-empty account IDs attached to this grant.
+func (g bindingGrant) accountList() []string {
+	if len(g.Accounts) == 0 {
+		if g.Account == "" {
+			return nil
+		}
+		return []string{g.Account}
+	}
+	seen := make(map[string]bool, len(g.Accounts)+1)
+	out := make([]string, 0, len(g.Accounts))
+	for _, id := range g.Accounts {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 && g.Account != "" {
+		return []string{g.Account}
+	}
+	return out
+}
+
 // sameBinding — the grant names the same binding, whatever its term.
 func (g bindingGrant) sameBinding(other bindingGrant) bool {
-	g.ExpiresAt, other.ExpiresAt = 0, 0
-	return g == other
+	return g.Provider == other.Provider &&
+		g.Account == other.Account &&
+		g.Peer == other.Peer &&
+		g.PasswordID == other.PasswordID &&
+		slices.Equal(g.accountList(), other.accountList())
 }
 
 type bindingRegistry struct {
@@ -121,6 +148,15 @@ func boundProvidersForPasswordID(registry bindingRegistry, passwordID string, no
 
 func effectiveDefaultProvider(workerLimitsPath, passwordID string, bound []string, fallback string) string {
 	if def := readDefaultProvider(workerLimitsPath, passwordID); def != "" {
+		if def == "both" {
+			if len(bound) >= 2 {
+				return "both"
+			}
+			if len(bound) == 1 {
+				return bound[0]
+			}
+			return "both"
+		}
 		for _, p := range bound {
 			if p == def {
 				return def
@@ -235,7 +271,8 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		// If the admin switched the config's default provider on the server and
 		// the client supplied a valid alternate grant for that provider, follow
 		// the server automatically so existing links keep working seamlessly.
-		if primaryOK && altOK && defaultProvider == altGrant.Provider {
+		// In "both" mode, keep the provider requested by this client slot.
+		if primaryOK && altOK && defaultProvider != "both" && defaultProvider == altGrant.Provider {
 			grant, profile = altGrant, altKey
 		}
 		socket := registry.Sockets[grant.Provider]
@@ -255,7 +292,6 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				request.CallSession = ""
 			}
 		}
-		account := grant.Provider + ":" + grant.Account
 		report := request.bindingWorkerReport
 		hasReport := report.Device != "" && len(report.Device) <= 96 && report.Demand > 0 &&
 			report.Demand <= maxBindingWorkers && report.Active >= 0 && report.Active <= report.Demand
@@ -286,41 +322,125 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		accountMu.Lock()
-		if inFlight[account] >= 16 {
-			accountMu.Unlock()
+
+		errAccountBusy := errors.New("account busy")
+		tryGrantLease := func(g bindingGrant, key string, callSession string) (bindingLease, string, int, error) {
+			gSocket := registry.Sockets[g.Provider]
+			accounts := g.accountList()
+			if len(accounts) == 0 {
+				return bindingLease{}, gSocket, http.StatusForbidden, errors.New("no accounts in grant")
+			}
+			if gSocket != "" {
+				accKey := g.Provider + ":" + g.Account
+				accountMu.Lock()
+				if inFlight[accKey] >= 16 {
+					accountMu.Unlock()
+					return bindingLease{}, gSocket, http.StatusTooManyRequests, errAccountBusy
+				}
+				inFlight[accKey]++
+				accountMu.Unlock()
+				defer func() {
+					accountMu.Lock()
+					if inFlight[accKey]--; inFlight[accKey] == 0 {
+						delete(inFlight, accKey)
+					}
+					accountMu.Unlock()
+				}()
+				l, lErr := requestBindingLease(r.Context(), gSocket, g)
+				if lErr != nil || !validBindingLease(l, g) {
+					return bindingLease{}, gSocket, http.StatusBadGateway, lErr
+				}
+				return l, gSocket, http.StatusOK, nil
+			}
+			if (g.Provider != "max" && g.Provider != "vk") || accountProvider == nil {
+				return bindingLease{}, "", http.StatusServiceUnavailable, errors.New("provider unavailable")
+			}
+			startIdx := 0
+			if len(accounts) > 1 {
+				startIdx = request.CallSlot % len(accounts)
+			}
+			var lastErr error
+			lastStatus := http.StatusBadGateway
+			allBusy := true
+			for offset := 0; offset < len(accounts); offset++ {
+				if r.Context().Err() != nil {
+					return bindingLease{}, "", http.StatusBadGateway, r.Context().Err()
+				}
+				accID := accounts[(startIdx+offset)%len(accounts)]
+				accKey := g.Provider + ":" + accID
+				accountMu.Lock()
+				if inFlight[accKey] >= 16 {
+					accountMu.Unlock()
+					lastErr = errAccountBusy
+					lastStatus = http.StatusTooManyRequests
+					continue
+				}
+				inFlight[accKey]++
+				accountMu.Unlock()
+				allBusy = false
+
+				providerGrant := g
+				providerGrant.Account = accID
+				if g.Provider == "vk" {
+					providerGrant.callSlot = request.CallSlot
+					if callSession != "" {
+						providerGrant.callSession = accID + ":" + key + ":" + callSession
+					}
+				} else {
+					providerGrant.callSlot = 0
+					providerGrant.callSession = ""
+				}
+				l, lErr := accountProvider.lease(r.Context(), providerGrant)
+
+				accountMu.Lock()
+				if inFlight[accKey]--; inFlight[accKey] == 0 {
+					delete(inFlight, accKey)
+				}
+				accountMu.Unlock()
+
+				if lErr == nil && validBindingLease(l, g) {
+					debugLogf("[TURN] Выдан lease provider=%s account=%s slot=%d urls=%d", g.Provider, accID, request.CallSlot, len(l.URLs))
+					return l, "", http.StatusOK, nil
+				}
+				debugLogf("[TURN] Ошибка provider=%s account=%s slot=%d: %v", g.Provider, accID, request.CallSlot, lErr)
+				lastErr = lErr
+				if errors.Is(lErr, errMAXLogin) {
+					lastStatus = http.StatusConflict
+				} else {
+					lastStatus = http.StatusBadGateway
+				}
+			}
+			if allBusy {
+				return bindingLease{}, "", http.StatusTooManyRequests, errAccountBusy
+			}
+			return bindingLease{}, "", lastStatus, lastErr
+		}
+
+		lease, usedSocket, statusCode, err := tryGrantLease(grant, profile, request.CallSession)
+		// In "both" mode, if all accounts of the requested provider failed, fail over
+		// seamlessly to the alternate provider so the tunnel stays up.
+		if err != nil && defaultProvider == "both" && primaryOK && altOK && r.Context().Err() == nil {
+			fbGrant, fbKey := altGrant, altKey
+			if profile == altKey {
+				fbGrant, fbKey = primaryGrant, primaryKey
+			}
+			fbSession := ""
+			if fbGrant.Provider == "vk" {
+				fbSession = request.CallSession
+			}
+			if fbLease, fbSocket, fbStatus, fbErr := tryGrantLease(fbGrant, fbKey, fbSession); fbErr == nil {
+				grant, profile, lease, usedSocket, statusCode, err = fbGrant, fbKey, fbLease, fbSocket, fbStatus, nil
+			}
+		}
+		if statusCode == http.StatusTooManyRequests {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		inFlight[account]++
-		accountMu.Unlock()
-		defer func() {
-			accountMu.Lock()
-			if inFlight[account]--; inFlight[account] == 0 {
-				delete(inFlight, account)
-			}
-			accountMu.Unlock()
-		}()
-
-		var lease bindingLease
-		switch {
-		case socket != "":
-			lease, err = requestBindingLease(r.Context(), socket, grant)
-		case (grant.Provider == "max" || grant.Provider == "vk") && accountProvider != nil:
-			providerGrant := grant
-			// MAX fetches a fresh lease per group for the same conversation.
-			if grant.Provider == "vk" {
-				providerGrant.callSlot = request.CallSlot
-			}
-			if request.CallSession != "" {
-				providerGrant.callSession = grant.Account + ":" + profile + ":" + request.CallSession
-			}
-			lease, err = accountProvider.lease(r.Context(), providerGrant)
-		default:
+		if statusCode == http.StatusServiceUnavailable {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if errors.Is(err, errMAXLogin) {
+		if statusCode == http.StatusConflict || errors.Is(err, errMAXLogin) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
@@ -369,7 +489,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		// config meanwhile) keeps its lease under the current term; a replaced
 		// account, peer or config, a revoked grant or a moved socket does not.
 		if err != nil || !fresh.sameBinding(grant) ||
-			current.Sockets[grant.Provider] != socket || time.Now().Unix() >= fresh.ExpiresAt || !fresh.passwordActive() {
+			current.Sockets[grant.Provider] != usedSocket || time.Now().Unix() >= fresh.ExpiresAt || !fresh.passwordActive() {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -386,7 +506,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		lease.Provider = grant.Provider
 		lease.BoundProviders = boundProvidersForPasswordID(current, fresh.PasswordID, time.Now().Unix())
 		lease.DefaultProvider = effectiveDefaultProvider(workerLimitsPath, fresh.PasswordID, lease.BoundProviders, grant.Provider)
-		if socket == "" {
+		if usedSocket == "" {
 			if grant.Provider == "max" {
 				lease.MAXLeaseSlots = vkCallSlots
 			} else {

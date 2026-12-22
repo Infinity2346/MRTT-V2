@@ -540,4 +540,8 @@ func registerManageAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/yandex-beacon/connect", handleAdminYandexBeaconConnect)
 	mux.HandleFunc("/admin/yandex-beacon/rotate", handleAdminYandexBeaconRotate)
 	mux.HandleFunc("/admin/yandex-beacon/disconnect", handleAdminYandexBeaconDisconnect)
+	mux.HandleFunc("/admin/monitoring", handleAdminMonitoring)
+	mux.HandleFunc("/admin/logs", handleAdminLogs)
+	mux.HandleFunc("/admin/logs/toggle", handleAdminLogsToggle)
+	mux.HandleFunc("/admin/logs/clear", handleAdminLogsClear)
 }

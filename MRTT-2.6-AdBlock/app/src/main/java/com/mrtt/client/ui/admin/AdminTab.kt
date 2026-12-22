@@ -114,8 +114,8 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     AdminApiClient.configureServer(deployIp, serverPort, adminCertPin)
 
     var passwords by remember { mutableStateOf<List<AdminApiClient.AdminPassword>>(emptyList()) }
-    // Какие аккаунты VK/MAX сервер выдаёт каждому конфигу (пароль → провайдер → аккаунт).
-    var bindings by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
+    // Какие аккаунты VK/MAX сервер выдаёт каждому конфигу (пароль → провайдер → список аккаунтов).
+    var bindings by remember { mutableStateOf<Map<String, Map<String, List<String>>>>(emptyMap()) }
     var bindingsLoaded by remember { mutableStateOf(false) }
     var bindingsError by remember { mutableStateOf<String?>(null) }
     val allAccountLabels by ServerAccountLabels.flow().collectAsState()
@@ -158,7 +158,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
         isLoading = true
         errorMessage = null
         scope.launch {
-            var refreshedBindings: Map<String, Map<String, String>>? = null
+            var refreshedBindings: Map<String, Map<String, List<String>>>? = null
             when (val result = AdminApiClient.listPasswords(deployIp, serverPort, adminToken)) {
                 is AdminApiClient.Result.Success -> {
                     passwords = result.value
@@ -345,11 +345,13 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
 
                 if (providerAction == "accounts" || section == 2) {
                     var accountList by remember(server.id) { mutableStateOf<Result<Map<String, String>>?>(null) }
+                    var bulkSingleBusy by remember(server.id) { mutableStateOf(false) }
+                    var bulkSingleMessage by remember(server.id) { mutableStateOf("") }
                     val usageCounts = remember(bindings, passwords) {
                         buildMap<String, Int> {
                             for (entry in passwords) {
                                 val accs = bindings[entry.password] ?: entry.bindings.orEmpty()
-                                for (id in accs.values) put(id, (get(id) ?: 0) + 1)
+                                for (id in accs.values.flatten().distinct()) put(id, (get(id) ?: 0) + 1)
                             }
                         }
                     }
@@ -368,7 +370,53 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             usageKnown = usageKnown,
                             onChanged = { refresh() },
                             onAccountList = { accountList = it },
+                            bulkBusy = bulkSingleBusy,
+                            onAddToAllConfigs = if (passwords.isNotEmpty()) ({ accId, accProvider ->
+                                bulkSingleBusy = true
+                                bulkSingleMessage = ""
+                                scope.launch {
+                                    val shown = displayAccountName(accId, accountLabels)
+                                    try {
+                                        val nowSec = System.currentTimeMillis() / 1000
+                                        val batch = passwords.map { entry ->
+                                            val currentAccs = bindings[entry.password] ?: entry.bindings.orEmpty()
+                                            val mergedList = (currentAccs[accProvider].orEmpty() + accId).distinct()
+                                            val nextAccs = currentAccs + (accProvider to mergedList)
+                                            val days = if (entry.expiresAt == 0L) 365 else
+                                                ((entry.expiresAt - nowSec + 86_399) / 86_400).coerceIn(1, 365).toInt()
+                                            val existingDefault = workerLimits.defaults[entry.password].orEmpty()
+                                            ConfigBindingBatchItem(
+                                                password = entry.password,
+                                                label = entry.label,
+                                                accounts = nextAccs,
+                                                days = days,
+                                                defaultProvider = if (existingDefault.isBlank()) accProvider else null,
+                                                clearDefault = false,
+                                            )
+                                        }
+                                        val failed = applyConfigBindingsBatch(context, server, batch)
+                                        if (failed.size < passwords.size) refresh()
+                                        bulkSingleMessage = if (failed.isEmpty()) {
+                                            "Аккаунт «$shown» добавлен ко всем конфигам (${passwords.size})."
+                                        } else {
+                                            "Аккаунт «$shown» добавлен: ${passwords.size - failed.size} из ${passwords.size}. Ошибка: ${failed.joinToString()}."
+                                        }
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        bulkSingleMessage = "Не удалось подключиться по SSH для добавления аккаунта «$shown»."
+                                    } finally {
+                                        bulkSingleBusy = false
+                                    }
+                                }
+                            }) else null,
                         )
+                        if (bulkSingleBusy) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                        if (bulkSingleMessage.isNotEmpty()) {
+                            Text(bulkSingleMessage, style = MaterialTheme.typography.bodySmall)
+                        }
                         ApplyAccountsToAllCard(server, passwords, accountList, accountLabels) { refresh() }
                     }
                 } else {
@@ -520,15 +568,16 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             is AdminApiClient.Result.Failure -> failure = result.message
                             is AdminApiClient.Result.Success -> {
                                 val entry = result.value
-                                val chosenProvider = if (provider in accounts) provider else accounts.keys.firstOrNull() ?: "vk"
+                                val normAccounts = normalizeAccountBindings(accounts)
+                                val chosenProvider = resolveChosenProvider(provider, normAccounts)
                                 try {
                                     if (exit.isNotEmpty()) setConfigExit(context, server, entry.password, exit)
-                                    if (accounts.isNotEmpty()) {
+                                    if (normAccounts.isNotEmpty()) {
                                         applyConfigBindingsAndDefault(
                                             context = context,
                                             server = server,
                                             password = entry.password,
-                                            accounts = accounts,
+                                            accounts = normAccounts,
                                             days = lifetime,
                                             defaultProvider = chosenProvider,
                                             clearDefault = false,
@@ -542,9 +591,9 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                                 }
                                 // Окно деталей сразу показывает привязанные аккаунты и строит ссылку с верным bound/prov,
                                 // не дожидаясь завершения фонового refresh().
-                                bindings = bindings + (entry.password to accounts)
+                                bindings = bindings + (entry.password to normAccounts)
                                 bindingsLoaded = true
-                                workerLimits = if (accounts.isNotEmpty()) {
+                                workerLimits = if (normAccounts.isNotEmpty()) {
                                     workerLimits.copy(defaults = workerLimits.defaults + (entry.password to chosenProvider))
                                 } else {
                                     workerLimits.copy(defaults = workerLimits.defaults - entry.password)
@@ -603,19 +652,21 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                     } else {
                         apiSaved = true
                         // Объединяем привязку аккаунтов и смену провайдера в ОДНУ SSH-сессию.
-                        val accountsChanged = entryKnownBindings && accounts != entryInitialAccounts
-                        val chosenProvider = if (accounts.isNotEmpty()) {
-                            if (provider in accounts) provider else accounts.keys.first()
+                        val normAccounts = normalizeAccountBindings(accounts)
+                        val normInitial = normalizeAccountBindings(entryInitialAccounts)
+                        val accountsChanged = entryKnownBindings && normAccounts != normInitial
+                        val chosenProvider = if (normAccounts.isNotEmpty()) {
+                            resolveChosenProvider(provider, normAccounts)
                         } else null
                         val needSetDefault = entryKnownBindings && chosenProvider != null &&
                             chosenProvider != workerLimits.defaults[entry.password]
-                        val needClearDefault = entryKnownBindings && accounts.isEmpty() &&
+                        val needClearDefault = entryKnownBindings && normAccounts.isEmpty() &&
                             workerLimits.defaults[entry.password].orEmpty().isNotEmpty()
                         applyConfigBindingsAndDefault(
                             context = context,
                             server = server,
                             password = entry.password,
-                            accounts = if (accountsChanged) accounts else null,
+                            accounts = if (accountsChanged) normAccounts else null,
                             days = days ?: remaining,
                             defaultProvider = if (needSetDefault) chosenProvider else null,
                             clearDefault = needClearDefault,
@@ -627,7 +678,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             } else if (needClearDefault) {
                                 workerLimits = workerLimits.copy(defaults = workerLimits.defaults - entry.password)
                             }
-                            bindings = bindings + (entry.password to accounts)
+                            bindings = bindings + (entry.password to normAccounts)
                         }
                         editEntry = null
                         refresh()
@@ -706,7 +757,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
 @Composable
 private fun AdminPasswordCard(
     entry: AdminApiClient.AdminPassword,
-    accounts: Map<String, String>,
+    accounts: Map<String, List<String>>,
     accountLabels: Map<String, String> = emptyMap(),
     bindingsLoaded: Boolean = true,
     exit: String,
@@ -770,9 +821,11 @@ private fun AdminPasswordCard(
 
         // Настройки конфига отдельными строками на всю ширину: ничего не обрезается.
         val emptyAccountLabel = if (bindingsLoaded) "нет" else "…"
+        val vkNames = accounts["vk"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccountLabel }
+        val maxNames = accounts["max"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccountLabel }
         Row(Modifier.fillMaxWidth()) {
-            InfoStat(label = "Аккаунт VK", value = accounts["vk"]?.let { displayAccountName(it, accountLabels) } ?: emptyAccountLabel, modifier = Modifier.weight(1f))
-            InfoStat(label = "Аккаунт MAX", value = accounts["max"]?.let { displayAccountName(it, accountLabels) } ?: emptyAccountLabel, modifier = Modifier.weight(1f))
+            InfoStat(label = "Аккаунты VK", value = vkNames, modifier = Modifier.weight(1f))
+            InfoStat(label = "Аккаунты MAX", value = maxNames, modifier = Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth()) {
             InfoStat(label = "Выход по умолчанию", value = exit, modifier = Modifier.weight(1f))
@@ -871,7 +924,7 @@ private fun StatusChip(text: String, color: Color) {
 }
 
 @Composable
-private fun InfoStat(label: String, value: String, modifier: Modifier = Modifier) {
+internal fun InfoStat(label: String, value: String, modifier: Modifier = Modifier) {
     Column(modifier = modifier) {
         Text(
             label,
@@ -912,13 +965,13 @@ private fun PasswordFormSheet(
     saving: Boolean = false,
     failure: String = "",
     onDismiss: () -> Unit,
-    initialAccounts: Map<String, String> = emptyMap(),
+    initialAccounts: Map<String, List<String>> = emptyMap(),
     bindingsLoaded: Boolean = true,
     bindingsError: String? = null,
     exits: List<ServerExit> = emptyList(),
     initialExit: String = "",
     initialDefault: String = "",
-    onSubmit: (label: String, days: Int?, maxDevices: Int, accounts: Map<String, String>, provider: String, exit: String) -> Unit,
+    onSubmit: (label: String, days: Int?, maxDevices: Int, accounts: Map<String, List<String>>, provider: String, exit: String) -> Unit,
 ) {
     val isEdit = existing != null
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1033,7 +1086,7 @@ private fun PasswordDetailsSheet(
     peerPort: Int,
     adminPassword: String,
     access: String,
-    accounts: Map<String, String> = emptyMap(),
+    accounts: Map<String, List<String>> = emptyMap(),
     accountLabels: Map<String, String> = emptyMap(),
     bindingsLoaded: Boolean = true,
     defaultProvider: String = "",
@@ -1088,15 +1141,17 @@ private fun PasswordDetailsSheet(
                 )
             }
             val emptyAccount = if (bindingsLoaded) "нет" else "…"
+            val vkDetails = accounts["vk"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccount }
+            val maxDetails = accounts["max"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccount }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                InfoStat(label = "Аккаунт VK", value = accounts["vk"]?.let { displayAccountName(it, accountLabels) } ?: emptyAccount, modifier = Modifier.weight(1f))
-                InfoStat(label = "Аккаунт MAX", value = accounts["max"]?.let { displayAccountName(it, accountLabels) } ?: emptyAccount, modifier = Modifier.weight(1f))
+                InfoStat(label = "Аккаунты VK", value = vkDetails, modifier = Modifier.weight(1f))
+                InfoStat(label = "Аккаунты MAX", value = maxDetails, modifier = Modifier.weight(1f))
             }
-            if (accounts.isNotEmpty() && (defaultProvider == "vk" || defaultProvider == "max")) {
-                InfoStat(label = "Сервис по умолчанию", value = defaultProvider.uppercase())
+            if (accounts.isNotEmpty() && (defaultProvider == "vk" || defaultProvider == "max" || defaultProvider == "both")) {
+                InfoStat(label = "Сервис по умолчанию", value = formatProviderLabel(defaultProvider))
             }
             Spacer(modifier = Modifier.height(4.dp))
 
@@ -1214,9 +1269,13 @@ internal fun serverAccessJson(
             ?.distinct()
             ?.sortedBy { if (it == "vk") 0 else 1 }
         val effectiveProvider = if (validBound != null) {
-            provider?.takeIf { it in validBound } ?: validBound.firstOrNull()
+            when {
+                provider == "both" && validBound.size >= 2 -> "both"
+                provider != null && provider in validBound -> provider
+                else -> validBound.firstOrNull()
+            }
         } else {
-            provider?.takeIf { it == "vk" || it == "max" }
+            provider?.takeIf { it == "vk" || it == "max" || it == "both" }
         }
         if (effectiveProvider != null) access.put("prov", effectiveProvider)
         if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
@@ -1234,7 +1293,7 @@ internal fun adminProfileProvider(
 ): String? {
     defaults[password]?.let { return it }
     return runCatching {
-        org.json.JSONObject(currentAccess).optString("prov").takeIf { it == "vk" || it == "max" }
+        org.json.JSONObject(currentAccess).optString("prov").takeIf { it == "vk" || it == "max" || it == "both" }
     }.getOrNull()
 }
 
@@ -1248,7 +1307,7 @@ internal fun adminProfileProvider(
 internal suspend fun syncLocalProfilesFromAdmin(
     context: Context,
     server: ManagedServer,
-    bindings: Map<String, Map<String, String>>,
+    bindings: Map<String, Map<String, List<String>>>,
     defaults: Map<String, String>,
 ) {
     if (bindings.isEmpty()) return
@@ -1311,7 +1370,7 @@ private fun exitLabel(state: ExitState, password: String, entryHost: String): St
     return "${exit.name} [${exit.host}]"
 }
 
-/** Один выбор аккаунтов VK/MAX и сервиса по умолчанию для всех конфигов сервера сразу. */
+/** Выбор любого числа аккаунтов VK/MAX и режима транспорта для всех конфигов сервера сразу. */
 @Composable
 private fun ApplyAccountsToAllCard(
     server: ManagedServer,
@@ -1322,50 +1381,85 @@ private fun ApplyAccountsToAllCard(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var accounts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var provider by remember { mutableStateOf("vk") }
+    var accounts by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    var provider by remember { mutableStateOf("both") }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     val available = accountList?.getOrNull()
     LaunchedEffect(available) {
-        if (available != null) accounts = accounts.filter { (provider, id) -> available[id] == provider }
+        if (available != null) {
+            accounts = normalizeAccountBindings(
+                accounts.mapValues { (prov, ids) -> ids.filter { available[it] == prov } }
+            )
+        }
     }
+
+    fun runBulkApply(targetAccounts: Map<String, List<String>>, targetProvider: String) {
+        busy = true
+        message = ""
+        scope.launch {
+            val norm = normalizeAccountBindings(targetAccounts)
+            val chosenProvider = if (norm.isNotEmpty()) resolveChosenProvider(targetProvider, norm) else null
+            try {
+                val nowSec = System.currentTimeMillis() / 1000
+                val batch = configs.map { entry ->
+                    val days = if (entry.expiresAt == 0L) 365 else
+                        ((entry.expiresAt - nowSec + 86_399) / 86_400).coerceIn(1, 365).toInt()
+                    ConfigBindingBatchItem(
+                        password = entry.password,
+                        label = entry.label,
+                        accounts = norm,
+                        days = days,
+                        defaultProvider = chosenProvider,
+                        clearDefault = norm.isEmpty(),
+                    )
+                }
+                val failed = applyConfigBindingsBatch(context, server, batch)
+                if (failed.size < configs.size) onApplied()
+                message = if (failed.isEmpty()) "Применено к конфигам: ${configs.size}"
+                else "Применено: ${configs.size - failed.size} из ${configs.size}. Не применено: ${failed.joinToString()}. " +
+                    "Проверьте SSH и обновите MRTT на сервере."
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                message = "Не удалось подключиться по SSH. Проверьте доступ к VPS."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Для всех конфигов", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         val loadError = if (accountList?.isFailure == true) "Не удалось загрузить список аккаунтов VPS." else null
         AccountSlotFields(available, loadError, accounts, provider, !busy && available != null, { accounts = it }, { provider = it }, labels = accountLabels)
-        Button(enabled = !busy && configs.isNotEmpty() && available != null && accounts.all { (provider, id) -> available[id] == provider },
-            shape = CircleShape, modifier = Modifier.fillMaxWidth(), onClick = {
-            busy = true
-            scope.launch {
-                // Итог по каждому конфигу: при обрыве SSH на середине раньше было
-                // неизвестно, какие конфиги уже получили новые аккаунты.
-                val failed = mutableListOf<String>()
-                try {
-                    for (entry in configs) {
-                        try {
-                            val days = if (entry.expiresAt == 0L) 365 else
-                                ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
-                            bindConfigAccounts(context, server, accounts, days, entry.password)
-                            if (accounts.isNotEmpty()) {
-                                val chosenProvider = if (provider in accounts) provider else accounts.keys.first()
-                                setConfigDefaultProvider(context, server, entry.password, chosenProvider)
-                            } else {
-                                clearConfigDefaultProvider(context, server, entry.password)
-                            }
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            failed += entry.label.ifBlank { entry.password.take(6) + "…" }
+        val allValid = available != null && accounts.all { (prov, ids) -> ids.all { available[it] == prov } }
+        Button(
+            enabled = !busy && configs.isNotEmpty() && allValid,
+            shape = CircleShape,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { runBulkApply(accounts, provider) },
+        ) { Text(if (busy) "Применяем…" else "Применить выбранные ко всем конфигам") }
+        if (available != null && available.isNotEmpty()) {
+            FilledTonalButton(
+                enabled = !busy && configs.isNotEmpty(),
+                shape = CircleShape,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    val allByProvider = buildMap<String, List<String>> {
+                        for (prov in listOf("vk", "max")) {
+                            val ids = available.filterValues { it == prov }.keys.sorted()
+                            if (ids.isNotEmpty()) put(prov, ids)
                         }
                     }
-                    if (failed.size < configs.size) onApplied()
-                    message = if (failed.isEmpty()) "Применено к конфигам: ${configs.size}"
-                    else "Применено: ${configs.size - failed.size} из ${configs.size}. Не применено: ${failed.joinToString()}. " +
-                        "Проверьте SSH и обновите MRTT на сервере."
-                } finally { busy = false }
-            }
-        }) { Text(if (busy) "Применяем…" else "Применить ко всем конфигам") }
+                    val allMode = if ("vk" in allByProvider && "max" in allByProvider) "both"
+                    else allByProvider.keys.firstOrNull() ?: "vk"
+                    accounts = allByProvider
+                    provider = allMode
+                    runBulkApply(allByProvider, allMode)
+                },
+            ) { Text("Добавить все аккаунты ко всем конфигам") }
+        }
         if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
     }
 }

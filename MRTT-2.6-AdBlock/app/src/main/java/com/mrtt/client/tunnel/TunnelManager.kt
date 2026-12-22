@@ -854,10 +854,19 @@ object TunnelManager {
                 SmartAiEngine.ensureInitialized(appContext)
                 env["MRTT_SMART_AI"] = if (SmartAiEngine.isEnabled()) "1" else "0"
                 if (binding != null) {
+                    val tb = TurnBindings(appContext)
                     val altBinding = runCatching {
-                        TurnBindings(appContext).alternateForProfile(params.profileId, params.peer, binding)
+                        tb.alternateForProfile(params.profileId, params.peer, binding)
                     }.getOrNull()
-                    binding.applyTo(env, context.applicationInfo.nativeLibraryDir, altBinding)
+                    val selectedProvider = runCatching {
+                        tb.providerForProfile(params.profileId, params.peer)
+                    }.getOrDefault(binding.provider)
+                    binding.applyTo(
+                        env,
+                        context.applicationInfo.nativeLibraryDir,
+                        altBinding,
+                        bothMode = selectedProvider == "both",
+                    )
                     if (binding.hasDnsTunnel) SettingsStore(context).mdttResolvers().takeIf(String::isNotBlank)
                         ?.let { env["MRTT_DNS_TUNNEL_RESOLVERS"] = it }
                 }
@@ -1245,9 +1254,10 @@ object TunnelManager {
                                     val changed = TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
                                     val active = currentParams
                                     if (changed && running.value && active != null && active.profileId == profileId) {
+                                        val provLabel = if (syncedProvider == "both") "VK + MAX" else syncedProvider.uppercase()
                                         updateLog(
                                             "binding_sync_restart",
-                                            "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
+                                            "[СИНК] Сервер переключил транспорт на $provLabel — переподключаюсь…",
                                             2,
                                             false,
                                         )

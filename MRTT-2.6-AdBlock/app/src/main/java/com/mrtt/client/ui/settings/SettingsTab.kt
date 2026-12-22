@@ -103,7 +103,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     var pendingSource by remember(profileId, endpoint) { mutableStateOf<Boolean?>(null) }
     var savingSource by remember(profileId, endpoint) { mutableStateOf(false) }
     val serverSelected = pendingSource ?: savedServerSelected
-    val binding = bindings?.takeIf { serverSelected }?.grants?.firstOrNull { it.provider == provider }
+    val binding = bindings?.takeIf { serverSelected }?.let { b ->
+        if (provider == "both") b.active else b.grants.firstOrNull { it.provider == provider }
+    }
     val bindingMatches = bindings?.active?.peer == endpoint
     var message by remember(profileId, endpoint) { mutableStateOf("") }
     var loginBusy by remember { mutableStateOf(false) }
@@ -129,15 +131,27 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     ) {
         AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Транспорт", style = MaterialTheme.typography.titleMedium)
+            val providerChoices = if (serverSelected) {
+                listOf("vk" to "VK", "max" to "MAX", "both" to "VK + MAX")
+            } else {
+                listOf("vk" to "VK", "max" to "MAX")
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("vk" to "VK", "max" to "MAX").forEach { (id, label) ->
+                providerChoices.forEach { (id, label) ->
                     FilterChip(
                         selected = provider == id, enabled = enabled, shape = CircleShape,
                         modifier = Modifier.weight(1f),
-                        leadingIcon = {
+                        leadingIcon = if (id == "both") null else ({
                             Icon(painterResource(if (id == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
+                        }),
+                        label = {
+                            Text(
+                                label,
+                                fontWeight = if (provider == id) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         },
-                        label = { Text(label, fontWeight = if (provider == id) FontWeight.Bold else FontWeight.Medium) },
                         onClick = {
                             if (provider != id) scope.launch {
                                 store.saveTransportProvider(profileId, id)

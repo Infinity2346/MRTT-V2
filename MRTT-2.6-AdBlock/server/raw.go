@@ -46,7 +46,7 @@ const (
 	downlinkOrderedBuf     = downlinkWorkerBuf * 2
 	downlinkPinUDPMax      = 600
 	downlinkPinIdleMS      = 30_000
-	downlinkPinMax         = 4096
+	downlinkPinMax         = 16384
 	downlinkPinSweepMS     = 5_000
 	downlinkPinBurstBytes  = 32 * 1024
 	downlinkPinRefillPerMS = 128
@@ -422,7 +422,7 @@ func newRawRouter() (*rawRouter, error) {
 		}
 	}
 	// Дефолтный txqueuelen=500 на Linux TUN мал для всплесков downlink/uplink.
-	_, _ = runCmd("ip", "link", "set", "txqueuelen", "4096", "dev", rawIfaceName)
+	_, _ = runCmd("ip", "link", "set", "txqueuelen", "16384", "dev", rawIfaceName)
 
 	if !noNAT {
 		// In Docker /proc/sys is read-only: the installer enables forwarding on the host, so write only when it is off.
@@ -991,16 +991,19 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	}
 	n, err := clientConn.Read(buf)
 	if err != nil {
+		debugLogf("[RAW] Закрытие до handshake (%v): %v", clientConn.RemoteAddr(), err)
 		return
 	}
 	clientConn.SetReadDeadline(time.Time{})
 
 	first := string(buf[:n])
 	if first == "PING" {
+		debugLogf("[RAW] PING от %v", clientConn.RemoteAddr())
 		clientConn.Write([]byte("PONG"))
 		return
 	}
 	if strings.HasPrefix(first, "BINDING:") {
+		debugLogf("[RAW] BINDING proxy от %v", clientConn.RemoteAddr())
 		handleBindingProxy(ctx, clientConn, strings.TrimPrefix(first, "BINDING:"))
 		return
 	}
@@ -1028,12 +1031,14 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		password = parts[1]
 	}
 	if !connectionCredentialMatches(clientConn, password) {
+		debugLogf("[RAW] Отказ wrong_password для device=%s от %v", deviceID, clientConn.RemoteAddr())
 		clientConn.Write([]byte("DENIED:wrong_password"))
 		return
 	}
 
 	if isGetConf {
 		if denial := remoteSubscriptionAdmission(ctx, password, deviceID); denial != "" {
+			debugLogf("[RAW] Отказ admission=%s для device=%s", denial, deviceID)
 			clientConn.Write([]byte(denial))
 			return
 		}
@@ -1043,6 +1048,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	assignedIP, routing, denial := authorizeRawLocked(wireDeviceID, password, isGetConf)
 	if denial != "" {
 		dbMutex.Unlock()
+		debugLogf("[RAW] Отказ authorize=%s для device=%s (getConf=%v)", denial, wireDeviceID, isGetConf)
 		clientConn.Write([]byte(denial))
 		return
 	}
@@ -1121,7 +1127,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	)
 	lastActivity := time.Now()
 	var readDeadlineSetAt time.Time
-	configRetries := 2
+	configRetries := 5
 	for {
 		select {
 		case <-ctx.Done():

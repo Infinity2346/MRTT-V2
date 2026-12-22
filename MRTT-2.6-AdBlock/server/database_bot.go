@@ -624,7 +624,7 @@ func saveDatabase(database *Database) error {
 }
 
 func saveDatabaseWithDirSync(database *Database, syncDir func(*os.File) error) error {
-	data, err := json.MarshalIndent(database, "", "  ")
+	data, err := json.Marshal(database)
 	if err != nil {
 		log.Printf("[DB] Ошибка сериализации: %v", err)
 		return err

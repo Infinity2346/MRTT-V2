@@ -119,11 +119,12 @@ type adminPasswordView struct {
 	SubscriptionSlots []string `json:"subscription_slots,omitempty"`
 	GroupID           string   `json:"group_id,omitempty"`
 	// Старые версии приложения эти поля игнорируют.
-	DiagKey       string            `json:"diag_key,omitempty"`
-	RawPort       int               `json:"raw_port,omitempty"`
-	DirectPort    int               `json:"direct_port,omitempty"`
-	Bindings      map[string]string `json:"bindings,omitempty"`
-	BindingsKnown bool              `json:"bindings_known,omitempty"`
+	DiagKey       string              `json:"diag_key,omitempty"`
+	RawPort       int                 `json:"raw_port,omitempty"`
+	DirectPort    int                 `json:"direct_port,omitempty"`
+	Bindings      map[string]string   `json:"bindings,omitempty"`
+	BindingsMulti map[string][]string `json:"bindings_multi,omitempty"`
+	BindingsKnown bool                `json:"bindings_known,omitempty"`
 }
 
 func attachPasswordBindings(path string, views ...*adminPasswordView) {
@@ -136,7 +137,7 @@ func attachPasswordBindings(path string, views ...*adminPasswordView) {
 			passwords[i] = view.Password
 		}
 	}
-	listed, err := lookupConfigBindings(path, passwords)
+	listed, err := lookupConfigBindingsMulti(path, passwords)
 	if err != nil {
 		log.Printf("[TURN] Не удалось прочитать привязки конфигов: %v", err)
 		return
@@ -147,7 +148,16 @@ func attachPasswordBindings(path string, views ...*adminPasswordView) {
 		}
 		view.BindingsKnown = true
 		if len(listed[i]) > 0 {
-			view.Bindings = listed[i]
+			view.BindingsMulti = listed[i]
+			first := make(map[string]string, len(listed[i]))
+			for provider, ids := range listed[i] {
+				if len(ids) > 0 {
+					first[provider] = ids[0]
+				}
+			}
+			if len(first) > 0 {
+				view.Bindings = first
+			}
 		}
 	}
 }

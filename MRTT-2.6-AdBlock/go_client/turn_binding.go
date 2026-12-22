@@ -32,6 +32,7 @@ type turnBinding struct {
 	grant         string
 	altProvider   string
 	altGrant      string
+	bothMode      bool
 	peer          string
 	callSession   string
 	lastSyncKey   string
@@ -47,6 +48,8 @@ type turnBinding struct {
 	requestSlot  chan struct{}
 	leases       [maxVKCallSlots]bindingLeaseCache
 	callSlots    atomic.Int32
+	vkCallSlots  atomic.Int32
+	maxCallSlots atomic.Int32
 	workers      bindingClientBudget
 	allocateOnce sync.Once
 	allocateTick <-chan time.Time
@@ -127,14 +130,6 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		// A stall past it restarts MDTT (noteResult) within the start window.
 		client.Timeout = 45 * time.Second
 	}
-	var callSession string
-	if provider == "vk" {
-		var id [16]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			return nil, err
-		}
-		callSession = base64.RawURLEncoding.EncodeToString(id[:])
-	}
 	altProvider := os.Getenv("MRTT_BINDING_ALT_PROVIDER")
 	altGrant := os.Getenv("MRTT_BINDING_ALT_GRANT")
 	os.Unsetenv("MRTT_BINDING_ALT_GRANT")
@@ -144,6 +139,15 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		}
 	} else {
 		altProvider, altGrant = "", ""
+	}
+	bothMode := os.Getenv("MRTT_BINDING_BOTH") == "1" && altProvider != "" && altGrant != ""
+	var callSession string
+	if provider == "vk" || altProvider == "vk" {
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return nil, err
+		}
+		callSession = base64.RawURLEncoding.EncodeToString(id[:])
 	}
 	var relayEndpoint string
 	var relayClient *http.Client
@@ -161,7 +165,7 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 	return &turnBinding{
 		provider: provider, endpoint: endpoint, relayEndpoint: relayEndpoint,
 		beaconURL: beaconURL, beaconKey: beaconKey, grant: grant,
-		altProvider: altProvider, altGrant: altGrant,
+		altProvider: altProvider, altGrant: altGrant, bothMode: bothMode,
 		peer: peer, callSession: callSession, client: client, relayClient: relayClient, dns: dns,
 		requestSlot: make(chan struct{}, 4),
 	}, nil
@@ -173,35 +177,92 @@ func (b *turnBinding) currentProvider() string {
 	return b.provider
 }
 
+func (b *turnBinding) isBothMode() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.bothMode && b.altProvider != "" && b.altGrant != ""
+}
+
 func (b *turnBinding) currentCallSession() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.callSession
 }
 
+func (b *turnBinding) slotTarget(slot int) (reqProvider string, callSlot int, callSession string) {
+	b.mu.Lock()
+	both := b.bothMode && b.altProvider != "" && b.altGrant != ""
+	prov := b.provider
+	session := b.callSession
+	b.mu.Unlock()
+
+	if both {
+		if slot%2 == 0 {
+			reqProvider = "vk"
+			callSlot = slot / 2
+			if limit := int(b.vkCallSlots.Load()); limit > 0 && callSlot >= limit {
+				callSlot = callSlot % limit
+			}
+			callSession = session
+		} else {
+			reqProvider = "max"
+			callSlot = slot / 2
+			if limit := int(b.maxCallSlots.Load()); limit > 0 && callSlot >= limit {
+				callSlot = callSlot % limit
+			}
+			callSession = ""
+		}
+		return reqProvider, callSlot, callSession
+	}
+	reqProvider = prov
+	callSlot = slot
+	if limit := int(b.callSlots.Load()); limit > 0 && callSlot >= limit {
+		callSlot = 0
+	}
+	if reqProvider == "vk" {
+		callSession = session
+	}
+	return reqProvider, callSlot, callSession
+}
+
 func (b *turnBinding) applyServerSync(actualProvider, defaultProvider string, boundProviders []string) {
 	target := defaultProvider
-	if target != "vk" && target != "max" {
+	if target != "vk" && target != "max" && target != "both" {
 		target = actualProvider
 	}
 	var switched bool
 	var emitLine string
 
 	b.mu.Lock()
-	if (target == "vk" || target == "max") && target == b.altProvider && b.altGrant != "" {
-		b.provider, b.altProvider = b.altProvider, b.provider
-		b.grant, b.altGrant = b.altGrant, b.grant
-		if b.provider == "vk" && b.callSession == "" {
+	if target == "both" && b.altProvider != "" && b.altGrant != "" {
+		if !b.bothMode {
+			b.bothMode = true
+			switched = true
+		}
+		if b.callSession == "" {
 			var id [16]byte
 			if _, err := rand.Read(id[:]); err == nil {
 				b.callSession = base64.RawURLEncoding.EncodeToString(id[:])
 			}
-		} else if b.provider == "max" {
-			b.callSession = ""
 		}
-		switched = true
+	} else if target == "vk" || target == "max" {
+		if b.bothMode {
+			b.bothMode = false
+			switched = true
+		}
+		if target == b.altProvider && b.altGrant != "" {
+			b.provider, b.altProvider = b.altProvider, b.provider
+			b.grant, b.altGrant = b.altGrant, b.grant
+			if b.provider == "vk" && b.callSession == "" {
+				var id [16]byte
+				if _, err := rand.Read(id[:]); err == nil {
+					b.callSession = base64.RawURLEncoding.EncodeToString(id[:])
+				}
+			}
+			switched = true
+		}
 	}
-	if target == "vk" || target == "max" {
+	if target == "vk" || target == "max" || target == "both" {
 		var cleanBound []string
 		for _, p := range boundProviders {
 			if p == "vk" || p == "max" {
@@ -224,7 +285,11 @@ func (b *turnBinding) applyServerSync(actualProvider, defaultProvider string, bo
 			b.leases[i].refreshUntil = time.Time{}
 			b.leases[i].mu.Unlock()
 		}
-		fmt.Printf("[СИНК] Сервер переключил транспорт на %s (ссылка остаётся прежней)\n", strings.ToUpper(target))
+		label := strings.ToUpper(target)
+		if target == "both" {
+			label = "VK + MAX"
+		}
+		fmt.Printf("[СИНК] Сервер переключил транспорт на %s (ссылка остаётся прежней)\n", label)
 	}
 	if emitLine != "" {
 		fmt.Println(emitLine)
@@ -273,7 +338,7 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 			return "", "", nil, ctx.Err()
 		}
 	}
-	if slot >= int(b.callSlots.Load()) {
+	if !b.isBothMode() && slot >= int(b.callSlots.Load()) {
 		slot = 0
 	}
 	cache := &b.leases[slot]
@@ -308,9 +373,11 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 			cache.refreshErr = requestErr
 		}
 	}()
+	reqProvider, callSlot, callSession := b.slotTarget(slot)
 	report := b.workers.report(false)
-	report.CallSlot = slot
-	report.CallSession = b.currentCallSession()
+	report.Provider = reqProvider
+	report.CallSlot = callSlot
+	report.CallSession = callSession
 	resp, err := b.request(ctx, report)
 	if err != nil {
 		var startErr *mdttStartError
@@ -328,18 +395,18 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return "", "", nil, errors.New("на сервере к этому конфигу не привязан аккаунт " + strings.ToUpper(b.provider) +
+		return "", "", nil, errors.New("на сервере к этому конфигу не привязан аккаунт " + strings.ToUpper(reqProvider) +
 			": выберите его в настройках конфига на экране сервера")
 	case http.StatusConflict:
-		if b.provider == "max" {
+		if reqProvider == "max" {
 			return "", "", nil, errors.New("MAX отклонил сессию привязки: владелец сервера должен заново привязать аккаунт")
 		}
 		return "", "", nil, errors.New("сессия серверной привязки недоступна")
 	case http.StatusBadGateway:
-		if b.provider == "vk" {
+		if reqProvider == "vk" {
 			return "", "", nil, vkBindingRefusal(resp.Header.Get("MRTT-VK-Stage"))
 		}
-		if b.provider == "max" {
+		if reqProvider == "max" {
 			switch resp.Header.Get("MRTT-MAX-Stage") {
 			case "socket":
 				return "", "", nil, errors.New("MAX: выход с VPS к WebSocket MAX недоступен")
@@ -397,12 +464,23 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		return "", "", nil, errors.New("сервер выдал неполный или просроченный TURN-доступ")
 	}
 	b.applyServerSync(result.Provider, result.DefaultProvider, result.BoundProviders)
-	activeProv := b.currentProvider()
-	if activeProv == "vk" {
-		b.callSlots.Store(max(1, result.VKCallSlots))
+	usedProv := result.Provider
+	if usedProv != "vk" && usedProv != "max" {
+		usedProv = reqProvider
 	}
-	if activeProv == "max" {
-		b.callSlots.Store(max(1, result.MAXLeaseSlots))
+	if usedProv == "vk" {
+		slots := max(1, result.VKCallSlots)
+		b.vkCallSlots.Store(slots)
+		if !b.isBothMode() {
+			b.callSlots.Store(slots)
+		}
+	}
+	if usedProv == "max" {
+		slots := max(1, result.MAXLeaseSlots)
+		b.maxCallSlots.Store(slots)
+		if !b.isBothMode() {
+			b.callSlots.Store(slots)
+		}
 		b.workers.apply(result.FairWorkers)
 	}
 	if b.dns != nil {
@@ -452,9 +530,16 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 		endpoint = viaDNS
 	}
 	b.mu.Lock()
-	payload.Provider, payload.Peer = b.provider, b.peer
-	grant := b.grant
-	payload.AltProvider, payload.AltGrant = b.altProvider, b.altGrant
+	var grant string
+	if payload.Provider != "" && payload.Provider == b.altProvider && b.altGrant != "" {
+		grant = b.altGrant
+		payload.AltProvider, payload.AltGrant = b.provider, b.grant
+	} else {
+		payload.Provider = b.provider
+		grant = b.grant
+		payload.AltProvider, payload.AltGrant = b.altProvider, b.altGrant
+	}
+	payload.Peer = b.peer
 	hasBootstrap := b.tp != nil && b.peerAddr != nil
 	skipDirect := b.dns == nil && (hasBootstrap || b.relayEndpoint != "") && time.Now().Before(b.directBlockedUntil)
 	b.mu.Unlock()

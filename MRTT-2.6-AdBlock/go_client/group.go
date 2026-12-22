@@ -177,7 +177,7 @@ const (
 
 func quotaRefreshMode() int {
 	switch {
-	case activeTurnBinding != nil && activeTurnBinding.provider == "max":
+	case activeTurnBinding != nil && !activeTurnBinding.isBothMode() && activeTurnBinding.currentProvider() == "max":
 		return quotaModeMAXBinding
 	case activeTurnBinding != nil:
 		return quotaModeVKBinding

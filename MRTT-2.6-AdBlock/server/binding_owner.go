@@ -48,8 +48,8 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 		Days     int      `json:"days"`
 		Password string   `json:"password"`
 	}
-	if json.NewDecoder(io.LimitReader(input, 4096)).Decode(&request) != nil ||
-		len(request.Accounts) > 2 || request.Days < 1 || request.Days > 365 ||
+	if json.NewDecoder(io.LimitReader(input, 16384)).Decode(&request) != nil ||
+		len(request.Accounts) > 64 || request.Days < 1 || request.Days > 365 ||
 		len(request.Password) == 0 || len(request.Password) > 256 {
 		return nil, errors.New("invalid binding request")
 	}
@@ -79,10 +79,16 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 			delete(registry.Grants, key)
 		}
 	}
+	byProvider := make(map[string][]string)
+	seenAccount := make(map[string]bool, len(request.Accounts))
 	for _, id := range request.Accounts {
 		if !maxAccountID.MatchString(id) {
 			return nil, errors.New("invalid account ID")
 		}
+		if seenAccount[id] {
+			continue
+		}
+		seenAccount[id] = true
 		account, err := s.load(id)
 		if err != nil {
 			return nil, err
@@ -91,13 +97,16 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 		if account.Transport == "vk" {
 			provider = "vk"
 		}
-		if result[provider] != "" || registry.Sockets[provider] != "" {
-			return nil, errors.New("expected one built-in account per provider")
+		if registry.Sockets[provider] != "" {
+			return nil, errors.New("external adapter configured for provider")
 		}
+		byProvider[provider] = append(byProvider[provider], id)
+	}
+	for provider, ids := range byProvider {
 		secret := bindingSecret(provider, request.Password)
 		digest := sha256.Sum256(secret[:])
 		registry.Grants[hex.EncodeToString(digest[:])] = bindingGrant{
-			Provider: provider, Account: id, Peer: request.Peer,
+			Provider: provider, Account: ids[0], Accounts: ids, Peer: request.Peer,
 			ExpiresAt: now.Add(time.Duration(request.Days) * 24 * time.Hour).Unix(), PasswordID: passwordID,
 		}
 		result[provider] = base64.RawURLEncoding.EncodeToString(secret[:])
@@ -260,23 +269,40 @@ func migrateBindingKeys(path string) error {
 }
 
 // listConfigBindings answers, for each config password in the request (same order),
-// which VK/MAX account the server issues TURN from, so the app shows and keeps the choice.
-func listConfigBindings(path string, input io.Reader) ([]map[string]string, error) {
+// which VK/MAX accounts the server issues TURN from, so the app shows and keeps the choice.
+func listConfigBindings(path string, input io.Reader) ([]map[string][]string, error) {
 	var request struct {
 		Passwords []string `json:"passwords"`
 	}
 	if json.NewDecoder(io.LimitReader(input, 1<<20)).Decode(&request) != nil || len(request.Passwords) > 4096 {
 		return nil, errors.New("invalid binding list request")
 	}
-	return lookupConfigBindings(path, request.Passwords)
+	return lookupConfigBindingsMulti(path, request.Passwords)
 }
 
 func lookupConfigBindings(path string, passwords []string) ([]map[string]string, error) {
-	result := make([]map[string]string, len(passwords))
+	multi, err := lookupConfigBindingsMulti(path, passwords)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]map[string]string, len(multi))
+	for i, m := range multi {
+		result[i] = make(map[string]string, len(m))
+		for provider, ids := range m {
+			if len(ids) > 0 {
+				result[i][provider] = ids[0]
+			}
+		}
+	}
+	return result, nil
+}
+
+func lookupConfigBindingsMulti(path string, passwords []string) ([]map[string][]string, error) {
+	result := make([]map[string][]string, len(passwords))
 	byID := make(map[string][]int, len(passwords))
 	byDigest := make(map[string][]int, len(passwords)*2)
 	for i, password := range passwords {
-		result[i] = map[string]string{}
+		result[i] = map[string][]string{}
 		if password == "" {
 			continue
 		}
@@ -299,7 +325,8 @@ func lookupConfigBindings(path string, passwords []string) ([]map[string]string,
 	}
 	now := time.Now().Unix()
 	for key, grant := range registry.Grants {
-		if grant.Account == "" || grant.ExpiresAt <= now {
+		accounts := grant.accountList()
+		if len(accounts) == 0 || grant.ExpiresAt <= now {
 			continue
 		}
 		var indices []int
@@ -309,7 +336,7 @@ func lookupConfigBindings(path string, passwords []string) ([]map[string]string,
 			indices = byDigest[key]
 		}
 		for _, i := range indices {
-			result[i][grant.Provider] = grant.Account
+			result[i][grant.Provider] = accounts
 		}
 	}
 	return result, nil
@@ -331,8 +358,28 @@ func (s *maxAccountStore) removeAccount(path, id string) error {
 		return err
 	}
 	for key, grant := range registry.Grants {
-		if grant.Account == id && registry.Sockets[grant.Provider] == "" {
+		if registry.Sockets[grant.Provider] != "" {
+			continue
+		}
+		list := grant.accountList()
+		filtered := make([]string, 0, len(list))
+		removed := false
+		for _, acc := range list {
+			if acc == id {
+				removed = true
+			} else {
+				filtered = append(filtered, acc)
+			}
+		}
+		if !removed {
+			continue
+		}
+		if len(filtered) == 0 {
 			delete(registry.Grants, key)
+		} else {
+			grant.Account = filtered[0]
+			grant.Accounts = filtered
+			registry.Grants[key] = grant
 		}
 	}
 	if err := writeBindingRegistry(path, registry); err != nil {

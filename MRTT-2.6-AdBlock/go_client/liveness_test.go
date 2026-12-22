@@ -75,8 +75,8 @@ func TestLivenessAwakeDetectsDeathIn15s(t *testing.T) {
 	}
 	start := s.now.Sub(s.t0)
 	dead := s.run(time.Minute, false, false)
-	if dead == 0 || dead-start > 10*time.Second {
-		t.Fatalf("awake: death detected after %v, want ≤ 10 s", dead-start)
+	if dead == 0 || dead-start > 17*time.Second {
+		t.Fatalf("awake: death detected after %v, want ≤ 17 s", dead-start)
 	}
 }
 

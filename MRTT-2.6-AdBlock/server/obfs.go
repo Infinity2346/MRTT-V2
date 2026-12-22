@@ -374,7 +374,7 @@ func obfsIsRTPPacket(wire []byte) bool {
 // net.core.rmem_max/wmem_max уже подняты sysctl'ом (см. enableBBR). При
 // сотнях одновременных клиентов на одном сокете дефолтный буфер — источник
 // молчаливых ENOBUFS-дропов под всплеском нагрузки.
-const socketBufSize = 16 * 1024 * 1024
+const socketBufSize = 32 * 1024 * 1024
 
 // listenWrapped поднимает UDP-листенер с RTP-obfs. name — "dtls", "direct"
 // или "raw": попадает в ответы на диагностические пробы и в журнал.
@@ -382,7 +382,7 @@ func listenWrapped(name string, addr *net.UDPAddr, keys *wrapKeyStore) (dtlsnet.
 	if keys == nil {
 		return nil, errors.New("wrap: no active keys")
 	}
-	lc := pionudp.ListenConfig{ReadBufferSize: socketBufSize, WriteBufferSize: socketBufSize, Backlog: 512}
+	lc := pionudp.ListenConfig{ReadBufferSize: socketBufSize, WriteBufferSize: socketBufSize, Backlog: 8192}
 	inner, err := lc.Listen("udp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("wrap: udp listen: %w", err)

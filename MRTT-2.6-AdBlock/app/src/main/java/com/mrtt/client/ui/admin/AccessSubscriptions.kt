@@ -43,7 +43,7 @@ private data class AccessSubscription(
     val id: String,
     val name: String,
     val sources: Set<String>,
-    val accounts: Map<String, String> = emptyMap(),
+    val accounts: Map<String, List<String>> = emptyMap(),
     val provider: String = "vk",
     val members: List<AdminApiClient.AdminPassword> = emptyList(),
     val enabled: Boolean = true,
@@ -54,33 +54,65 @@ private data class AccessSubscription(
     val devices: List<String> = emptyList(),
     val admission: JSONObject? = null,
     val nodes: List<String> = emptyList(),
-    val memberBindings: Map<String, Map<String, String>> = emptyMap(),
+    val memberBindings: Map<String, Map<String, List<String>>> = emptyMap(),
 )
 
 private fun effectiveSubscriptionAccounts(
     subscription: AccessSubscription,
-    extraMemberBindings: Map<String, Map<String, String>> = emptyMap(),
+    extraMemberBindings: Map<String, Map<String, List<String>>> = emptyMap(),
 ): Map<String, Set<String>> {
     val merged = linkedMapOf<String, MutableSet<String>>()
-    fun add(provider: String, id: String) {
-        if ((provider == "vk" || provider == "max") && id.isNotBlank()) {
-            merged.getOrPut(provider) { linkedSetOf() }.add(id)
+    fun addList(provider: String, ids: List<String>) {
+        if (provider != "vk" && provider != "max") return
+        for (id in ids) {
+            if (id.isNotBlank()) merged.getOrPut(provider) { linkedSetOf() }.add(id)
         }
     }
     val memberPasswords = subscription.members.mapTo(hashSetOf()) { it.password }
     val resolved = subscription.memberBindings + extraMemberBindings.filterKeys { it in memberPasswords }
     if (subscription.members.isNotEmpty() && resolved.size == subscription.members.size) {
-        resolved.values.forEach { it.forEach(::add) }
+        resolved.values.forEach { it.forEach(::addList) }
     } else {
-        subscription.accounts.forEach(::add)
-        resolved.values.forEach { it.forEach(::add) }
+        subscription.accounts.forEach(::addList)
+        resolved.values.forEach { it.forEach(::addList) }
     }
     return merged
 }
 
-private fun JSONObject.strings(name: String): Map<String, String> = optJSONObject(name)?.let { obj ->
-    obj.keys().asSequence().associateWith(obj::getString)
-}.orEmpty()
+private fun JSONObject.multiStrings(multiName: String, singleName: String): Map<String, List<String>> {
+    val multi = optJSONObject(multiName)
+    if (multi != null) {
+        return buildMap {
+            val keys = multi.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val arr = multi.optJSONArray(key)
+                if (arr != null) {
+                    val ids = buildList {
+                        for (i in 0 until arr.length()) {
+                            val v = arr.optString(i, "")
+                            if (v.isNotBlank()) add(v)
+                        }
+                    }.distinct()
+                    if (ids.isNotEmpty()) put(key, ids)
+                } else {
+                    val v = multi.optString(key, "")
+                    if (v.isNotBlank()) put(key, listOf(v))
+                }
+            }
+        }
+    }
+    return optJSONObject(singleName)?.let { obj ->
+        buildMap {
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val v = obj.optString(key, "")
+                if (v.isNotBlank()) put(key, listOf(v))
+            }
+        }
+    }.orEmpty()
+}
 
 private suspend fun ManagedServer.subscriptions(body: JSONObject? = null): List<AccessSubscription> {
     AdminApiClient.configureServer(ip, apiPort, adminCertPin)
@@ -96,7 +128,7 @@ private suspend fun ManagedServer.subscriptions(body: JSONObject? = null): List<
         val parsedMembers = configs.map(AdminApiClient::parsePassword)
         val memberBindings = parsedMembers.mapNotNull { member -> member.bindings?.let { member.password to it } }.toMap()
         AccessSubscription(item.getString("id"), item.getString("name"),
-            configs.map { it.getString("source") }.toSet(), item.strings("accounts"),
+            configs.map { it.getString("source") }.toSet(), item.multiStrings("accounts_multi", "accounts"),
             item.optString("provider", "vk"), parsedMembers, item.getBoolean("enabled"),
             groupId = item.optString("group_id"), maxDevices = item.optInt("max_devices"),
             expiresAt = item.optLong("expires_at").takeUnless { item.isNull("expires_at") },
@@ -157,10 +189,21 @@ internal suspend fun removeServerSubscriptions(deleted: ManagedServer, servers: 
 
 private data class NodeProfiles(val server: ManagedServer, val profiles: List<AdminApiClient.AdminPassword>?, val error: String? = null)
 
-private fun AccessSubscription.request(operation: String) = JSONObject()
-    .put("op", operation).put("id", id).put("name", name).put("sources", JSONArray(sources.toList()))
-    .put("accounts", JSONObject(accounts)).put("provider", provider).put("enabled", enabled)
-    .put("group_id", groupId)
+private fun AccessSubscription.request(operation: String): JSONObject {
+    val norm = normalizeAccountBindings(accounts)
+    val singleObj = JSONObject()
+    val multiObj = JSONObject()
+    for ((prov, ids) in norm) {
+        if (ids.isNotEmpty()) {
+            singleObj.put(prov, ids.first())
+            multiObj.put(prov, JSONArray(ids))
+        }
+    }
+    return JSONObject()
+        .put("op", operation).put("id", id).put("name", name).put("sources", JSONArray(sources.toList()))
+        .put("accounts", singleObj).put("accounts_multi", multiObj).put("provider", provider).put("enabled", enabled)
+        .put("group_id", groupId)
+}
 
 @Composable
 internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedServer>, profiles: List<AdminApiClient.AdminPassword>, exits: ExitState,
@@ -168,7 +211,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var subscriptions by remember(server.id) { mutableStateOf<List<AccessSubscription>?>(null) }
-    var memberBindings by remember(server.id) { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
+    var memberBindings by remember(server.id) { mutableStateOf<Map<String, Map<String, List<String>>>>(emptyMap()) }
     val allAccountLabels by ServerAccountLabels.flow().collectAsState()
     val accountLabels = allAccountLabels[server.id].orEmpty()
     var previousSubscriptions by remember(server.id) { mutableStateOf<List<AccessSubscription>>(emptyList()) }
@@ -197,7 +240,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
     suspend fun reloadSubscriptions(): List<AccessSubscription> {
         val list = server.subscriptions()
         subscriptions = list
-        val apiMap = buildMap<String, Map<String, String>> {
+        val apiMap = buildMap<String, Map<String, List<String>>> {
             list.forEach { putAll(it.memberBindings) }
         }
         val missing = list.flatMap { sub -> sub.members.filter { it.bindings == null }.map { it.password } }.distinct()
@@ -217,17 +260,20 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
     suspend fun applyDefaults(node: ManagedServer, subscription: AccessSubscription) {
         // Не наследуем аккаунты исходных конфигов: если в подписке аккаунт не выбран,
         // участники подписки остаются без серверной привязки.
-        val accounts = subscription.accounts
+        val accounts = normalizeAccountBindings(subscription.accounts)
+        val chosenProvider = if (accounts.isNotEmpty()) resolveChosenProvider(subscription.provider, accounts) else null
         for (entry in subscription.members) {
             val remaining = entry.expiresAt - System.currentTimeMillis() / 1000
             val days = if (entry.expiresAt == 0L) 365 else ((remaining + 86_399) / 86_400).coerceIn(1, 365).toInt()
-            bindConfigAccounts(context, node, accounts, days, entry.password)
-            if (accounts.isNotEmpty()) {
-                val provider = if (subscription.provider in accounts) subscription.provider else accounts.keys.first()
-                setConfigDefaultProvider(context, node, entry.password, provider)
-            } else {
-                clearConfigDefaultProvider(context, node, entry.password)
-            }
+            applyConfigBindingsAndDefault(
+                context = context,
+                server = node,
+                password = entry.password,
+                accounts = accounts,
+                days = days,
+                defaultProvider = chosenProvider,
+                clearDefault = accounts.isEmpty(),
+            )
         }
     }
 
@@ -321,8 +367,8 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
     }
 
     if (bulk) {
-        var accounts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-        var provider by remember { mutableStateOf("vk") }
+        var accounts by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+        var provider by remember { mutableStateOf("both") }
         MrttDialog(onDismissRequest = { if (!saving) bulk = false }, title = { Text("Для всех подписок") },
             text = { AccountSlots(server, accounts, provider, !saving, { accounts = it }, { provider = it }) },
             confirmButton = {
@@ -331,8 +377,8 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         for (subscription in subscriptions.orEmpty()) {
                             val fragments = linkedSubscriptions(server, servers, subscription)
                             for ((node, fragment) in fragments) {
-                                val nextAccounts = if (node.id == server.id) accounts else fragment.accounts
-                                val chosenProvider = if (provider in nextAccounts) provider else nextAccounts.keys.firstOrNull() ?: "vk"
+                                val nextAccounts = if (node.id == server.id) normalizeAccountBindings(accounts) else fragment.accounts
+                                val chosenProvider = resolveChosenProvider(provider, nextAccounts)
                                 val updated = fragment.copy(accounts = nextAccounts, provider = chosenProvider)
                                 applyDefaults(node, updated)
                                 node.subscriptions(updated.request("defaults"))
@@ -484,8 +530,8 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         val sortedNodes = JSONArray(nodes.map { it.address() })
                         for (node in nodes) {
                             val old = current.entries.firstOrNull { it.key.id == node.id }?.value
-                            val nodeAccounts = accountsByNode[node.id].orEmpty()
-                            val chosenProvider = if (provider in nodeAccounts) provider else nodeAccounts.keys.firstOrNull() ?: "vk"
+                            val nodeAccounts = normalizeAccountBindings(accountsByNode[node.id].orEmpty())
+                            val chosenProvider = resolveChosenProvider(provider, nodeAccounts)
                             val updated = (old ?: initial).copy(
                                 name = name.trim(), sources = selectedSources[node.id].orEmpty(),
                                 accounts = nodeAccounts, provider = chosenProvider,
@@ -554,7 +600,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
         var fragments by remember(subscription.id) { mutableStateOf<Map<ManagedServer, AccessSubscription>?>(null) }
         var loadError by remember(subscription.id) { mutableStateOf("") }
         var providers by remember(subscription.id) { mutableStateOf<Map<ManagedServer, WorkerLimitState>>(emptyMap()) }
-        var nodeBindings by remember(subscription.id) { mutableStateOf<Map<String, Map<String, Map<String, String>>>>(emptyMap()) }
+        var nodeBindings by remember(subscription.id) { mutableStateOf<Map<String, Map<String, Map<String, List<String>>>>>(emptyMap()) }
         LaunchedEffect(subscription.id) {
             try {
                 val linked = linkedSubscriptions(server, servers, subscription)
@@ -597,8 +643,11 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                     val memberAccounts = if (memberKnown) knownNodeBindings[member.password].orEmpty() else part.accounts
                     val bound = if (memberKnown || part.accounts.isNotEmpty()) memberAccounts.keys else null
                     val provider = if (bound == null || bound.isNotEmpty()) {
-                        providers[node]?.defaults?.get(member.password)?.takeIf { it.isNotBlank() && (bound == null || it in bound) }
-                            ?: part.provider.takeIf { bound == null || it in bound }
+                        val validBoundProvider: (String) -> Boolean = { p ->
+                            bound == null || (if (p == "both") bound.size >= 2 else p in bound)
+                        }
+                        providers[node]?.defaults?.get(member.password)?.takeIf { it.isNotBlank() && validBoundProvider(it) }
+                            ?: part.provider.takeIf(validBoundProvider)
                             ?: bound?.firstOrNull()
                     } else null
                     member.label to accessProfileLink(member, node.ip, port, serverAccessJson(node, provider, bound, stableLink = true))

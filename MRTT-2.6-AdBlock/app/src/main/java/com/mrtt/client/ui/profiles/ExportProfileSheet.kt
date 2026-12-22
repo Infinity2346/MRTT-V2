@@ -51,7 +51,7 @@ fun ExportProfileSheet(
                 val exportPeer = PeerAddress.ensurePort(profile.peer, serverDtlsPort)
                 val saved = TurnBindings(context).options(profile.id, exportPeer)
                 val preferred = SettingsStore(context).transportProvider(profile.id).first()
-                val binding = if (saved != null && preferred != null && saved.grants.any { it.provider == preferred })
+                val binding = if (saved != null && preferred != null && saved.supportsProvider(preferred))
                     saved.copy(selected = preferred) else saved
                 LegacyMrttLink.shareProfile(profile.copy(peer = exportPeer), binding)
             }

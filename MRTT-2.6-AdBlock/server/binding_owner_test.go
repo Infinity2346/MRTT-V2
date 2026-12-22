@@ -68,7 +68,9 @@ func TestIssueProfileWithBothProviders(t *testing.T) {
 	}
 	registry, _ = readBindingRegistry(path)
 	listed, err := listConfigBindings(path, strings.NewReader(`{"passwords":["other","client-password"]}`))
-	if err != nil || len(listed) != 2 || len(listed[0]) != 0 || listed[1]["vk"] != "vk1" || listed[1]["max"] != "max1" {
+	if err != nil || len(listed) != 2 || len(listed[0]) != 0 ||
+		len(listed[1]["vk"]) != 1 || listed[1]["vk"][0] != "vk1" ||
+		len(listed[1]["max"]) != 1 || listed[1]["max"][0] != "max1" {
 		t.Fatalf("config bindings not reported: %v %v", listed, err)
 	}
 	previousDB := db
@@ -86,8 +88,8 @@ func TestIssueProfileWithBothProviders(t *testing.T) {
 		}
 	}
 	before, _ := os.ReadFile(path)
-	if _, err := store.issueBindings(path, strings.NewReader(`{"accounts":["vk1","vk1"],"peer":"example.test:56000","days":30,"password":"client-password"}`)); err == nil {
-		t.Fatal("accepted duplicate provider")
+	if _, err := store.issueBindings(path, strings.NewReader(`{"accounts":["missing-acc"],"peer":"example.test:56000","days":30,"password":"client-password"}`)); err == nil {
+		t.Fatal("accepted unknown account")
 	}
 	after, _ := os.ReadFile(path)
 	if string(before) != string(after) {

@@ -211,6 +211,7 @@ func main() {
 			*tunAddr = "10.66.67.1/24"
 		}
 	}
+	initServerLogCapture()
 	if err := configureRawNetwork(*iface, *tunAddr); err != nil {
 		log.Fatalf("[CONFIG] %v", err)
 	}
@@ -419,7 +420,7 @@ func main() {
 				}
 				server := &http.Server{
 					Addr:              *adminListen,
-					Handler:           http.MaxBytesHandler(mux, 64<<10),
+					Handler:           withGzipCompression(http.MaxBytesHandler(mux, 64<<10)),
 					ReadHeaderTimeout: 5 * time.Second,
 					ReadTimeout:       10 * time.Second,
 					WriteTimeout:      35 * time.Second,
