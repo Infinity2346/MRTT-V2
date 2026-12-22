@@ -1,0 +1,163 @@
+--- a/app/src/main/java/com/mrtt/client/ai/SmartAiChat.kt
++++ b/app/src/main/java/com/mrtt/client/ai/SmartAiChat.kt
+@@ -603,7 +603,7 @@
+             )
+         }
+         if (lower.contains("шутк") || lower.contains("пошут") || lower.contains("анекдот") || lower.contains("рассмеш")) {
+-            val llmJoke = queryLocalLlmIfLoaded(trimmed)
++            val llmJoke = queryActiveBrain(trimmed)
+             return AiChatMessage(
+                 id = UUID.randomUUID().toString().take(8),
+                 timestampMs = System.currentTimeMillis(),
+@@ -625,7 +625,7 @@
+ 
+         // 5. Свободное общение на ЛЮБЫЕ темы через живую локальную GGUF-модель (llama.cpp),
+         //    если она загружена в RAM; иначе — встроенный офлайн-ассистент.
+-        val llmReply = queryLocalLlmIfLoaded(trimmed)
++        val llmReply = queryActiveBrain(trimmed)
+         return AiChatMessage(
+             id = UUID.randomUUID().toString().take(8),
+             timestampMs = System.currentTimeMillis(),
+--- a/app/src/main/java/com/mrtt/client/ai/SmartAiEngine.kt
++++ b/app/src/main/java/com/mrtt/client/ai/SmartAiEngine.kt
+@@ -472,7 +472,7 @@
+                     fastestDnsId = effectiveRaced?.presetId.orEmpty(),
+                     fastestDnsMs = effectiveRaced?.latencyMs ?: 0,
+                     inAdAllow = inAdAllow,
+-                    repeatCount = (existing?.seenCount ?: 0) + 1,
++                    repeatCount = (existing?.hitCount ?: 0) + 1,
+                 )
+             )
+             adaptiveDecision = decision
+@@ -496,7 +496,7 @@
+             confidence = if (adSig.isAd) adSig.confidence else (0.55f + margin * 0.88f).coerceIn(0.55f, 0.98f)
+ 
+             // Непрерывное online-дообучение нейросети прямо на реальном трафике!
+-            if (cfg.learningEnabled) {
++            if (cfg.selfLearningEnabled) {
+                 net.trainOnline(
+                     f = features,
+                     targetRussian = decision.trainTargetRussian,
+@@ -1100,7 +1100,7 @@
+             }
+             AiProposalKind.ADBLOCK_TOGGLE -> {
+                 val adBlock = AdBlock(context.filesDir)
+-                val prevOn = adBlock.status().activeReady
++                val prevOn = adBlock.status().enabled
+                 pushSnapshot(
+                     AiRollbackSnapshot(
+                         timestampMs = System.currentTimeMillis(),
+--- a/app/src/main/java/com/mrtt/client/tunnel/TunnelManager.kt
++++ b/app/src/main/java/com/mrtt/client/tunnel/TunnelManager.kt
+@@ -508,7 +508,7 @@
+                 val totalWorkers = binding?.workerCount(requestedWorkers)
+                     ?: if (teamsMode) SettingsStore.teamsWorkers(requestedWorkers)
+                     else requestedWorkers.coerceIn(1, if (personalMax) PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+-                updateLog("config_info", binding?.let { "${activeBindingLabel.ifBlank { it.label }}. Запрошено потоков $totalWorkers." }
++                updateLog("config_info", binding?.let { "${it.label}. Запрошено потоков $totalWorkers." }
+                     ?: if (teamsMode) "VK Teams: потоков=$totalWorkers, звонков=${totalWorkers / SettingsStore.WORKERS_PER_VK_GROUP}"
+                     else "Аккаунт ${if (personalMax) "MAX" else "VK"}, потоков=$totalWorkers", 1)
+                 if (binding?.hasDnsTunnel == true) {
+@@ -875,7 +875,7 @@
+                     env["MRTT_DOMAIN_DNS"] = domainDnsEnv
+                     env["MRTT_APP_DNS"] = "1"
+                 }
+-                if (dns.equals("auto", ignoreCase = true)) {
++                if (params.goDnsArg.equals("auto", ignoreCase = true)) {
+                     env["MRTT_AUTO_DNS"] = "1"
+                     env["MRTT_APP_DNS"] = "1"
+                 }
+@@ -931,7 +931,7 @@
+                     isConnecting.value = false
+                     markRunning(true)
+                     stats.value = "Ожидание данных..."
+-                    startLogReader(params.profileId, binding, providerLabel)
++                    startLogReader(params.profileId, binding, providerLabel, params.goDnsArg)
+                     startWatchdog(appContext, params)
+                     true
+                 }
+@@ -941,7 +941,7 @@
+                 }
+                 if (!screenOn) writeGoCommand("SCREEN_OFF")
+                 writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
+-                val needAppDnsEngine = appDnsOverrides.isNotEmpty() || domainDnsEnv.isNotEmpty() || dns.equals("auto", ignoreCase = true)
++                val needAppDnsEngine = appDnsOverrides.isNotEmpty() || domainDnsEnv.isNotEmpty() || params.goDnsArg.equals("auto", ignoreCase = true)
+                 writeGoCommand(if (needAppDnsEngine) "APP_DNS_ON" else "APP_DNS_OFF")
+                 // Прямой выход: пока он выключен, Go не перехватывает ни один поток.
+                 writeGoCommand(if (directExitPackages.isNotEmpty()) "DIRECT_EXIT_ON" else "DIRECT_EXIT_OFF")
+@@ -1068,7 +1068,7 @@
+     }
+ 
+     @SuppressLint("StaticFieldLeak")
+-    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String) {
++    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String, goDnsArg: String) {
+         val observedProcess = process ?: return
+         val observedRawSocket = rawTunSockName
+         readerJob = scope.launch {
+@@ -1296,7 +1296,7 @@
+                                 runCatching {
+                                     val changed = TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
+                                     val active = currentParams
+-                                    if (changed && isRunning.value && active != null && active.profileId == profileId) {
++                                    if (changed && running.value && active != null && active.profileId == profileId) {
+                                         val provLabel = if (syncedProvider == "both") "VK + MAX" else syncedProvider.uppercase()
+                                         updateLog(
+                                             "binding_sync_restart",
+@@ -1645,7 +1645,7 @@
+                             }
+                             val ip = fields["IP"].orEmpty()
+                             val serverDnsCsv = fields["DNS"].orEmpty()
+-                            val dnsCsv = resolveClientTunnelDnsCsv(params.goDnsArg, serverDnsCsv)
++                            val dnsCsv = resolveClientTunnelDnsCsv(goDnsArg, serverDnsCsv)
+                             val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
+                             val rawCtx = lastContext?.get()
+                             if (ip.isEmpty() || rawCtx == null) {
+@@ -2441,7 +2441,7 @@
+     /** Вызывается фоновой синхронизацией при смене VK/MAX на сервере. */
+     fun onProfileProviderSynced(context: Context, profileId: String, syncedProvider: String) {
+         val active = currentParams
+-        if (isRunning.value && active != null && active.profileId == profileId) {
++        if (running.value && active != null && active.profileId == profileId) {
+             updateLog(
+                 "binding_sync_restart",
+                 "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
+@@ -2720,7 +2720,7 @@
+             appendLine("Транспорт: " + when {
+                 activeBindingLabel.isNotBlank() -> activeBindingLabel
+                 teamsActive -> "VK Teams"
+-                else -> "${activeProviderLabel.ifBlank { "VK" }} (${p.vkAuthMode})"
++                else -> "${activeProviderLabel.orEmpty().ifBlank { "VK" }} (${p.vkAuthMode})"
+             })
+             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
+             appendLine("DNS: ${p.goDnsArg}")
+--- a/app/src/main/java/com/mrtt/client/ui/servers/OkOwnerDialog.kt
++++ b/app/src/main/java/com/mrtt/client/ui/servers/OkOwnerDialog.kt
+@@ -40,6 +40,8 @@
+ import androidx.compose.ui.window.DialogProperties
+ import com.jcraft.jsch.JSchException
+ import com.mrtt.client.ManagedServer
++import com.mrtt.client.createIsolatedAuthWebView
++import com.mrtt.client.destroyIsolatedAuthProfile
+ import androidx.compose.ui.graphics.luminance
+ import androidx.compose.ui.graphics.toArgb
+ import kotlinx.coroutines.CancellationException
+--- a/app/src/test/java/com/mrtt/client/SmartAiScenariosTest.kt
++++ b/app/src/test/java/com/mrtt/client/SmartAiScenariosTest.kt
+@@ -127,7 +127,7 @@
+             assertEquals(AiAdAction.BLOCK, d.adAction)
+             assertTrue(d.shouldAutoBlockAd)
+ 
+-            val feats = OnDeviceDomainNet.Features(domain = domain, inRuLists = true, inAdBlock = false, inBypass = false)
++            val feats = OnDeviceDomainNet.Features(domain = domain, inRuLists = true, inAdBlockLists = false, inAdBlockAllow = false, inBypassRoutes = false)
+             repeat(8) {
+                 net.trainOnline(feats, d.trainTargetRussian, d.trainTargetAd, d.trainTargetMedia, d.trainTargetDirect, 0.12f, epochs = 1)
+             }
+@@ -442,7 +442,7 @@
+             val t0 = System.nanoTime()
+             repeat(1000) { i ->
+                 val dom = if (i % 3 == 0) "an.yandex.ru" else "site$i.ru"
+-                val feats = OnDeviceDomainNet.Features(domain = dom, inRuLists = true, inAdBlock = false, inBypass = false)
++                val feats = OnDeviceDomainNet.Features(domain = dom, inRuLists = true, inAdBlockLists = false, inAdBlockAllow = false, inBypassRoutes = false)
+                 net.predict(feats)
+                 SmartAiTrafficGuardian.evaluateScenario(
+                     SmartAiTrafficGuardian.LiveTrafficSignal(

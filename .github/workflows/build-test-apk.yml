@@ -22,6 +22,27 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v5
 
+      - name: Prepare requested MRTT 2.6.1-63 source archive and apply temporary compatibility patch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive=/tmp/MRTT-V2-mrtt-2.6.1-63-fixed.zip
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/${GITHUB_REPOSITORY}/contents/MRTT-V2-mrtt-2.6.1-63-fixed.zip?ref=main" > "$archive"
+          printf '%s  %s\n' '70c35e8c420716ce1bcb1c9aa5bb1f5916485331ffc4bdd81a1c0e72ee76d08b' "$archive" | sha256sum -c -
+          rm -rf /tmp/mrtt-rebuild-63
+          mkdir -p /tmp/mrtt-rebuild-63
+          unzip -q "$archive" -d /tmp/mrtt-rebuild-63
+          archive_source=/tmp/mrtt-rebuild-63/MRTT-V2-mrtt-2.6.1-63/MRTT-2.6-AdBlock
+          test -f "$archive_source/app/build.gradle.kts"
+          rm -rf MRTT-2.6-AdBlock
+          cp -a "$archive_source" MRTT-2.6-AdBlock
+          git apply --check --directory=MRTT-2.6-AdBlock "$GITHUB_WORKSPACE/rebuild-63-compat.patch"
+          git apply --directory=MRTT-2.6-AdBlock "$GITHUB_WORKSPACE/rebuild-63-compat.patch"
+          echo "Applied temporary compatibility patch: rebuild-63-compat.patch"
+
       - name: Set up Java
         uses: actions/setup-java@v5
         with:
@@ -207,7 +228,7 @@ jobs:
             arch="${base#app-}"
             arch="${arch%-release-unsigned.apk}"
             arch="${arch%-release.apk}"
-            out="dist/MRTT-${version}-${arch}.apk"
+            out="dist/MRTT-${version}-${arch}-patched.apk"
 
             # 1. Verify raw Gradle APK ZIP integrity BEFORE any signing/copying.
             if ! unzip -tq "$apk" >/dev/null 2>&1; then
@@ -502,7 +523,7 @@ jobs:
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MRTT-${{ env.APP_VERSION }}-APKs
+          name: MRTT-${{ env.APP_VERSION }}-PATCHED-APKs
           path: dist/*
           if-no-files-found: error
           retention-days: 14
