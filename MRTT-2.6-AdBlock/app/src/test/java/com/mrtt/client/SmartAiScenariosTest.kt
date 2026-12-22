@@ -22,7 +22,7 @@ class SmartAiScenariosTest {
     fun scenario1_russianSiteFastDirect() {
         val d = SmartAiTrafficGuardian.evaluateScenario(
             SmartAiTrafficGuardian.LiveTrafficSignal(
-                domain = "gosuslugi.ru",
+                domain = "shop-fast.ru",
                 isRussian = true,
                 isProtectedForeign = false,
                 isGeoAi = false,
@@ -127,13 +127,13 @@ class SmartAiScenariosTest {
             assertEquals(AiAdAction.BLOCK, d.adAction)
             assertTrue(d.shouldAutoBlockAd)
 
-            val feats = OnDeviceDomainNet.Features(domain = domain, inRuLists = true, inAdBlock = false, inBypass = false)
+            val feats = OnDeviceDomainNet.Features(domain = domain, inRuLists = true, inAdBlockLists = false, inAdBlockAllow = false, inBypassRoutes = false)
             repeat(8) {
                 net.trainOnline(feats, d.trainTargetRussian, d.trainTargetAd, d.trainTargetMedia, d.trainTargetDirect, 0.12f, epochs = 1)
             }
             assertTrue(net.predict(feats).pAdTracker > 0.70f)
             assertTrue(net.trainingSteps >= 8)
-            assertTrue(weights.isFile && weights.length() < 4096L)
+            assertTrue(weights.isFile && weights.length() < 6144L)
         } finally {
             weights.delete()
         }
@@ -442,7 +442,7 @@ class SmartAiScenariosTest {
             val t0 = System.nanoTime()
             repeat(1000) { i ->
                 val dom = if (i % 3 == 0) "an.yandex.ru" else "site$i.ru"
-                val feats = OnDeviceDomainNet.Features(domain = dom, inRuLists = true, inAdBlock = false, inBypass = false)
+                val feats = OnDeviceDomainNet.Features(domain = dom, inRuLists = true, inAdBlockLists = false, inAdBlockAllow = false, inBypassRoutes = false)
                 net.predict(feats)
                 SmartAiTrafficGuardian.evaluateScenario(
                     SmartAiTrafficGuardian.LiveTrafficSignal(

@@ -472,7 +472,7 @@ object SmartAiEngine {
                     fastestDnsId = effectiveRaced?.presetId.orEmpty(),
                     fastestDnsMs = effectiveRaced?.latencyMs ?: 0,
                     inAdAllow = inAdAllow,
-                    repeatCount = (existing?.seenCount ?: 0) + 1,
+                    repeatCount = (existing?.hitCount ?: 0) + 1,
                 )
             )
             adaptiveDecision = decision
@@ -496,7 +496,7 @@ object SmartAiEngine {
             confidence = if (adSig.isAd) adSig.confidence else (0.55f + margin * 0.88f).coerceIn(0.55f, 0.98f)
 
             // Непрерывное online-дообучение нейросети прямо на реальном трафике!
-            if (cfg.learningEnabled) {
+            if (cfg.selfLearningEnabled) {
                 net.trainOnline(
                     f = features,
                     targetRussian = decision.trainTargetRussian,
@@ -1100,7 +1100,7 @@ object SmartAiEngine {
             }
             AiProposalKind.ADBLOCK_TOGGLE -> {
                 val adBlock = AdBlock(context.filesDir)
-                val prevOn = adBlock.status().activeReady
+                val prevOn = adBlock.status().enabled
                 pushSnapshot(
                     AiRollbackSnapshot(
                         timestampMs = System.currentTimeMillis(),
