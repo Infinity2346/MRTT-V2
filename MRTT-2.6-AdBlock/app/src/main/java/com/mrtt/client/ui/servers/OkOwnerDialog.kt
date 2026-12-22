@@ -41,7 +41,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.jcraft.jsch.JSchException
 import com.mrtt.client.ManagedServer
-import com.mrtt.client.ManagedServerSSH
 import com.mrtt.client.createIsolatedAuthWebView
 import com.mrtt.client.destroyIsolatedAuthProfile
 import androidx.compose.ui.graphics.luminance
