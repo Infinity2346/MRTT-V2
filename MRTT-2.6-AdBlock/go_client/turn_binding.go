@@ -66,6 +66,7 @@ type bindingLeaseCache struct {
 	refreshErr   error
 	busyUntil    time.Time
 	busyErr      error
+	inFlight     chan struct{}
 }
 
 var activeTurnBinding *turnBinding
@@ -206,7 +207,7 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		beaconURL: beaconURL, beaconKey: beaconKey, grant: grant,
 		altProvider: altProvider, altGrant: altGrant, bothMode: bothMode,
 		peer: peer, callSession: callSession, client: client, relayClient: relayClient, dns: dns,
-		requestSlot: make(chan struct{}, 4),
+		requestSlot: make(chan struct{}, 10),
 	}, nil
 }
 
@@ -369,6 +370,66 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	if slot < 0 || slot >= len(b.leases) {
 		return "", "", nil, errors.New("неверный номер группы TURN")
 	}
+	// На первом старте callSlots ещё 0: слоты 1..9 ждут первого ответа слота 0,
+	// чтобы узнать реальное число слотов сервера (например 10) и не бить все разом в слот 0.
+	if !b.isBothMode() && slot > 0 && b.callSlots.Load() == 0 {
+		s0 := &b.leases[0]
+		s0.mu.Lock()
+		waitCh := s0.inFlight
+		s0.mu.Unlock()
+		if waitCh != nil {
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				return "", "", nil, ctx.Err()
+			}
+		}
+	}
+	if !b.isBothMode() && slot >= int(b.callSlots.Load()) {
+		slot = 0
+	}
+	cache := &b.leases[slot]
+	// Singleflight по слоту: если другая горутина уже запрашивает этот же слот,
+	// ждём её результат вместо отправки дублирующего HTTP-запроса на сервер.
+	for {
+		cache.mu.Lock()
+		cacheNow := time.Now()
+		if (!fresh && cacheNow.Before(cache.reuseUntil)) || (fresh && cacheNow.Before(cache.refreshUntil)) {
+			cached, err := cache.recent, cache.refreshErr
+			cache.mu.Unlock()
+			if fresh && err != nil {
+				return "", "", nil, err
+			}
+			return cached.User, cached.Pass, cloneStringSlice(cached.TurnURLs), nil
+		}
+		if cacheNow.Before(cache.busyUntil) {
+			err := cache.busyErr
+			cache.mu.Unlock()
+			return "", "", nil, err
+		}
+		if cache.inFlight != nil {
+			waitCh := cache.inFlight
+			cache.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return "", "", nil, ctx.Err()
+			}
+		}
+		flight := make(chan struct{})
+		cache.inFlight = flight
+		cache.mu.Unlock()
+		defer func() {
+			cache.mu.Lock()
+			if cache.inFlight == flight {
+				cache.inFlight = nil
+			}
+			cache.mu.Unlock()
+			close(flight)
+		}()
+		break
+	}
 	if b.requestSlot != nil {
 		select {
 		case b.requestSlot <- struct{}{}:
@@ -377,26 +438,6 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 			return "", "", nil, ctx.Err()
 		}
 	}
-	if !b.isBothMode() && slot >= int(b.callSlots.Load()) {
-		slot = 0
-	}
-	cache := &b.leases[slot]
-	cache.mu.Lock()
-	cacheNow := time.Now()
-	if (!fresh && cacheNow.Before(cache.reuseUntil)) || (fresh && cacheNow.Before(cache.refreshUntil)) {
-		cached, err := cache.recent, cache.refreshErr
-		cache.mu.Unlock()
-		if fresh && err != nil {
-			return "", "", nil, err
-		}
-		return cached.User, cached.Pass, cloneStringSlice(cached.TurnURLs), nil
-	}
-	if cacheNow.Before(cache.busyUntil) {
-		err := cache.busyErr
-		cache.mu.Unlock()
-		return "", "", nil, err
-	}
-	cache.mu.Unlock()
 	defer func() {
 		if requestErr == nil || ctx.Err() != nil {
 			return
@@ -586,7 +627,7 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	// Each group reuses its own lease when supported by the server.
 	cache.mu.Lock()
 	cache.recent = Credentials{User: result.Username, Pass: result.Password, TurnURLs: cloneStringSlice(urls)}
-	cacheNow = time.Now()
+	cacheNow := time.Now()
 	expires := time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second)
 	cache.reuseUntil = expires
 	if fresh {

@@ -148,8 +148,13 @@ func (p *accountBindingProvider) fetchOKCallToken(ctx context.Context, account m
 			}
 		}
 	}
+	keys := make([]string, 0, len(parsed))
+	for k := range parsed {
+		keys = append(keys, k)
+	}
+	debugLogf("[OK (Beta)] getCallToken ответ: keys=%v token_len=%d api_base=%v", keys, len(res.Token), res.APIBase != "")
 	if res.Token == "" {
-		return okCallTokenResult{}, errors.New("OK: в ответе getCallToken нет токена звонка")
+		return okCallTokenResult{}, fmt.Errorf("OK: в ответе getCallToken нет токена звонка (keys=%v)", keys)
 	}
 	return res, nil
 }
@@ -186,24 +191,26 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 		deviceID = newCallID()
 	}
 	type loginAttempt struct {
-		appKey string
-		method string
-		auth   bool
+		appKey     string
+		clientType string
+		version    int
+		directKey  bool
 	}
 	loginWith := func(at loginAttempt) (string, error) {
-		session := map[string]any{
-			"device_id":      deviceID,
-			"client_type":    "SDK_JS",
-			"client_version": "1.1",
-			"version":        3,
+		if at.directKey {
+			return tokenRes.Token, nil
 		}
-		if at.auth {
-			session["auth_token"] = tokenRes.Token
-		} else {
-			session["version"] = 2
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 4*time.Second)
+		defer attemptCancel()
+		session := map[string]any{
+			"auth_token":     tokenRes.Token,
+			"device_id":      deviceID,
+			"client_type":    at.clientType,
+			"client_version": "1.1",
+			"version":        at.version,
 		}
 		data, _ := json.Marshal(session)
-		login, err := p.postProviderCalls(ctx, endpoint, origin, at.appKey, at.method, url.Values{
+		login, err := p.postProviderCalls(attemptCtx, endpoint, origin, at.appKey, "auth.anonymLogin", url.Values{
 			"session_data": {string(data)},
 			"device_id":    {deviceID},
 		})
@@ -216,12 +223,15 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 		}
 		return sessionKey, nil
 	}
-	// Порядок: авторизованный вход с обоими ключами приложения, затем запасные варианты.
+	// Пробуем варианты авторизации Calls API с коротким таймаутом на каждый,
+	// чтобы один зависший вариант не съедал весь контекст.
 	attempts := []loginAttempt{
-		{"CGMMEJLGDIHBABABA", "auth.anonymLogin", true},
-		{"CNHIJPLGDIHBABABA", "auth.anonymLogin", true},
-		{"CGMMEJLGDIHBABABA", "auth.login", true},
-		{"CGMMEJLGDIHBABABA", "auth.anonymLogin", false},
+		{"CGMMEJLGDIHBABABA", "PORTAL", 3, false},
+		{"CGMMEJLGDIHBABABA", "WEB", 3, false},
+		{"CNHIJPLGDIHBABABA", "SDK_JS", 3, false},
+		{"CGMMEJLGDIHBABABA", "SDK_JS", 3, false},
+		{"CGMMEJLGDIHBABABA", "PORTAL", 2, false},
+		{"CGMMEJLGDIHBABABA", "", 0, true},
 	}
 	appKey := attempts[0].appKey
 	var sessionKey string
@@ -229,22 +239,27 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 	tryLogin := func() bool {
 		attemptErrs = attemptErrs[:0]
 		for i, at := range attempts {
+			if ctx.Err() != nil {
+				break
+			}
 			sk, lerr := loginWith(at)
 			if lerr == nil {
 				appKey = at.appKey
 				sessionKey = sk
+				if at.directKey {
+					debugLogf("[OK (Beta)] Используем токен getCallToken напрямую как session_key (после отказов: %s)", strings.Join(attemptErrs, "; "))
+				}
 				return true
 			}
 			msg := lerr.Error()
-			if len(msg) > 90 {
-				msg = msg[:90]
+			if len(msg) > 80 {
+				msg = msg[:80]
 			}
-			attemptErrs = append(attemptErrs, fmt.Sprintf("#%d %s", i+1, msg))
+			attemptErrs = append(attemptErrs, fmt.Sprintf("#%d(%s) %s", i+1, at.clientType, msg))
 		}
 		return false
 	}
 	if !tryLogin() && cached {
-		// Cached call token may have expired: refresh once and retry.
 		p.clearCachedOK(grant.Account)
 		if freshRes, fErr := p.fetchOKCallToken(ctx, account); fErr == nil {
 			tokenRes = freshRes
@@ -260,7 +275,7 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 		return p.postProviderCalls(ctx, endpoint, origin, appKey, method, values)
 	}
 
-	startNewCall := func() (string, error) {
+	startNewCall := func() (string, bindingLease, error) {
 		id := newCallID()
 		payload := `{"is_video":false,"with_join_link":false,"join_by_link":false}`
 		vals := url.Values{
@@ -276,7 +291,7 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 		}
 		call, err := post("vchat.startConversation", vals)
 		if err != nil {
-			return "", err
+			return "", bindingLease{}, err
 		}
 		for _, field := range []string{"id", "conversationId"} {
 			var returned string
@@ -285,15 +300,23 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 				break
 			}
 		}
-		return id, nil
+		directLease := parseCallsTURNParameters(call)
+		return id, directLease, nil
 	}
 
 	conversationID := callState.ID
 	if conversationID == "" {
 		stage = "start-call"
-		conversationID, err = startNewCall()
+		var directLease bindingLease
+		conversationID, directLease, err = startNewCall()
 		if err != nil {
 			return lease, err
+		}
+		directLease.ExpiresAt = min(time.Now().Add(2*time.Minute).Unix(), grant.ExpiresAt)
+		if validBindingLease(directLease, grant) {
+			callState.ID = conversationID
+			debugLogf("[OK (Beta)] Выдан TURN-доступ (из startConversation) account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(directLease.URLs))
+			return directLease, nil
 		}
 	}
 
@@ -305,9 +328,16 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 	if err != nil && errors.Is(err, errCallsGone) && callState.ID != "" {
 		// Saved OK conversation expired: start a fresh one and retry immediately.
 		stage = "start-call"
-		conversationID, err = startNewCall()
+		var directLease bindingLease
+		conversationID, directLease, err = startNewCall()
 		if err != nil {
 			return lease, err
+		}
+		directLease.ExpiresAt = min(time.Now().Add(2*time.Minute).Unix(), grant.ExpiresAt)
+		if validBindingLease(directLease, grant) {
+			callState.ID = conversationID
+			debugLogf("[OK (Beta)] Выдан TURN-доступ (после пересоздания) account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(directLease.URLs))
+			return directLease, nil
 		}
 		stage = "turn"
 		response, err = post("vchat.getConversationParams", url.Values{

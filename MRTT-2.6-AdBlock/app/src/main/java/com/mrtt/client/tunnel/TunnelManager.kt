@@ -893,7 +893,7 @@ object TunnelManager {
                     env["MRTT_DOMAIN_DNS"] = domainDnsEnv
                     env["MRTT_APP_DNS"] = "1"
                 }
-                if (params.goDnsArg.equals("auto", ignoreCase = true)) {
+                if (dns.equals("auto", ignoreCase = true)) {
                     env["MRTT_AUTO_DNS"] = "1"
                     env["MRTT_APP_DNS"] = "1"
                 }
@@ -949,7 +949,7 @@ object TunnelManager {
                     isConnecting.value = false
                     markRunning(true)
                     stats.value = "Ожидание данных..."
-                    startLogReader(params.profileId, binding, providerLabel, params.goDnsArg)
+                    startLogReader(params.profileId, binding, providerLabel)
                     startWatchdog(appContext, params)
                     true
                 }
@@ -959,7 +959,7 @@ object TunnelManager {
                 }
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
                 writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
-                val needAppDnsEngine = appDnsOverrides.isNotEmpty() || domainDnsEnv.isNotEmpty() || params.goDnsArg.equals("auto", ignoreCase = true)
+                val needAppDnsEngine = appDnsOverrides.isNotEmpty() || domainDnsEnv.isNotEmpty() || dns.equals("auto", ignoreCase = true)
                 writeGoCommand(if (needAppDnsEngine) "APP_DNS_ON" else "APP_DNS_OFF")
                 // Прямой выход: пока он выключен, Go не перехватывает ни один поток.
                 writeGoCommand(if (directExitPackages.isNotEmpty()) "DIRECT_EXIT_ON" else "DIRECT_EXIT_OFF")
@@ -1086,7 +1086,7 @@ object TunnelManager {
     }
 
     @SuppressLint("StaticFieldLeak")
-    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String, goDnsArg: String) {
+    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String) {
         val observedProcess = process ?: return
         val observedRawSocket = rawTunSockName
         readerJob = scope.launch {
@@ -1314,7 +1314,7 @@ object TunnelManager {
                                 runCatching {
                                     val changed = TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
                                     val active = currentParams
-                                    if (changed && running.value && active != null && active.profileId == profileId) {
+                                    if (changed && isRunning.value && active != null && active.profileId == profileId) {
                                         val provLabel = if (syncedProvider == "both") "VK + MAX" else syncedProvider.uppercase()
                                         updateLog(
                                             "binding_sync_restart",
@@ -1663,7 +1663,7 @@ object TunnelManager {
                             }
                             val ip = fields["IP"].orEmpty()
                             val serverDnsCsv = fields["DNS"].orEmpty()
-                            val dnsCsv = resolveClientTunnelDnsCsv(goDnsArg, serverDnsCsv)
+                            val dnsCsv = resolveClientTunnelDnsCsv(params.goDnsArg, serverDnsCsv)
                             val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
@@ -2459,7 +2459,7 @@ object TunnelManager {
     /** Вызывается фоновой синхронизацией при смене VK/MAX на сервере. */
     fun onProfileProviderSynced(context: Context, profileId: String, syncedProvider: String) {
         val active = currentParams
-        if (running.value && active != null && active.profileId == profileId) {
+        if (isRunning.value && active != null && active.profileId == profileId) {
             updateLog(
                 "binding_sync_restart",
                 "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
@@ -2738,7 +2738,7 @@ object TunnelManager {
             appendLine("Транспорт: " + when {
                 activeBindingLabel.isNotBlank() -> activeBindingLabel
                 teamsActive -> "VK Teams"
-                else -> "${activeProviderLabel.orEmpty().ifBlank { "VK" }} (${p.vkAuthMode})"
+                else -> "${activeProviderLabel.ifBlank { "VK" }} (${p.vkAuthMode})"
             })
             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
             appendLine("DNS: ${p.goDnsArg}")

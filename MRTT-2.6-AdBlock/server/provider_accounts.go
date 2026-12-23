@@ -217,6 +217,17 @@ type cachedOKToken struct {
 	expires time.Time
 }
 
+type cachedServerLease struct {
+	lease   bindingLease
+	expires time.Time
+}
+
+type leaseFlight struct {
+	done  chan struct{}
+	lease bindingLease
+	err   error
+}
+
 type accountBindingProvider struct {
 	store *maxAccountStore
 	auth  maxAuthTransport
@@ -236,6 +247,11 @@ type accountBindingProvider struct {
 	// Per-account OK callToken cache (45 s) for parallel OK (Beta) leases.
 	okCacheMu sync.Mutex
 	okTokens  map[string]cachedOKToken
+	// Short-TTL (12 s) per-(provider, account, session, slot) lease cache + singleflight
+	// so bursts of duplicate requests for the same slot do not hammer VK/MAX APIs.
+	leaseMu      sync.Mutex
+	leaseCache   map[string]cachedServerLease
+	leaseFlights map[string]*leaseFlight
 }
 
 type vkSessionCalls struct {
@@ -290,7 +306,66 @@ func (p *accountBindingProvider) clearCachedMax(accountID string) {
 	delete(p.maxTokens, accountID)
 }
 
+func (p *accountBindingProvider) leaseCacheKey(grant bindingGrant) string {
+	if grant.callSession == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s:%s:%s:%d", grant.Provider, grant.Account, grant.callSession, grant.callSlot)
+}
+
 func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) (bindingLease, error) {
+	cacheKey := p.leaseCacheKey(grant)
+	if cacheKey != "" {
+		p.leaseMu.Lock()
+		if entry, ok := p.leaseCache[cacheKey]; ok && time.Now().Before(entry.expires) {
+			p.leaseMu.Unlock()
+			return entry.lease, nil
+		}
+		if fl, ok := p.leaseFlights[cacheKey]; ok {
+			p.leaseMu.Unlock()
+			select {
+			case <-fl.done:
+				return fl.lease, fl.err
+			case <-ctx.Done():
+				return bindingLease{}, ctx.Err()
+			}
+		}
+		fl := &leaseFlight{done: make(chan struct{})}
+		if p.leaseFlights == nil {
+			p.leaseFlights = make(map[string]*leaseFlight)
+		}
+		p.leaseFlights[cacheKey] = fl
+		p.leaseMu.Unlock()
+
+		l, err := p.leaseUncached(ctx, grant)
+		fl.lease, fl.err = l, err
+		p.leaseMu.Lock()
+		delete(p.leaseFlights, cacheKey)
+		if err == nil {
+			if p.leaseCache == nil {
+				p.leaseCache = make(map[string]cachedServerLease)
+			}
+			now := time.Now()
+			if len(p.leaseCache) > 1024 {
+				for k, v := range p.leaseCache {
+					if !now.Before(v.expires) {
+						delete(p.leaseCache, k)
+					}
+				}
+			}
+			p.leaseCache[cacheKey] = cachedServerLease{
+				lease:   l,
+				expires: now.Add(12 * time.Second),
+			}
+		}
+		p.leaseMu.Unlock()
+		close(fl.done)
+		return l, err
+	}
+	return p.leaseUncached(ctx, grant)
+}
+
+func (p *accountBindingProvider) leaseUncached(ctx context.Context, grant bindingGrant) (bindingLease, error) {
 	var lease bindingLease
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -341,7 +416,7 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	if grant.Provider != accountProviderFor(account.Transport) {
 		return lease, errors.New("TURN binding: account belongs to another provider")
 	}
-	if grant.callSession != "" {
+	if grant.callSession != "" && (grant.Provider == "vk" || grant.Provider == "ok") {
 		calls := p.sessionCalls(grant.callSession)
 		if calls == nil {
 			return lease, errors.New("TURN: too many concurrent call sessions")

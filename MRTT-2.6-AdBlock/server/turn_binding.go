@@ -375,7 +375,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				accID := accounts[(startIdx+offset)%len(accounts)]
 				accKey := g.Provider + ":" + accID
 				accountMu.Lock()
-				if inFlight[accKey] >= 16 {
+				if inFlight[accKey] >= 32 {
 					accountMu.Unlock()
 					lastErr = errAccountBusy
 					lastStatus = http.StatusTooManyRequests
@@ -387,14 +387,14 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 
 				providerGrant := g
 				providerGrant.Account = accID
-				if g.Provider == "vk" {
+				if g.Provider == "vk" || g.Provider == "ok" {
 					providerGrant.callSlot = request.CallSlot
 					if callSession != "" {
 						providerGrant.callSession = accID + ":" + key + ":" + callSession
 					}
 				} else {
-					providerGrant.callSlot = 0
-					providerGrant.callSession = ""
+					providerGrant.callSlot = request.CallSlot
+					providerGrant.callSession = accID + ":" + key
 				}
 				l, lErr := accountProvider.lease(r.Context(), providerGrant)
 

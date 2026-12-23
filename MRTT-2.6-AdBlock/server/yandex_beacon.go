@@ -228,7 +228,7 @@ func (m *yandexBeaconManager) startLoop() {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				rCtx, rCancel := context.WithTimeout(ctx, 25*time.Second)
+				rCtx, rCancel := context.WithTimeout(ctx, 35*time.Second)
 				err := m.refreshOnce(rCtx)
 				rCancel()
 				if err != nil {
@@ -270,7 +270,7 @@ func (m *yandexBeaconManager) fetchBootstrapPool(ctx context.Context) ([]binding
 			}
 		}
 	}
-	poolCtx, poolCancel := context.WithTimeout(ctx, 12*time.Second)
+	poolCtx, poolCancel := context.WithTimeout(ctx, 20*time.Second)
 	defer poolCancel()
 
 	type slotResult struct {

@@ -30,6 +30,30 @@ type ObfsConfig struct {
 var aeadCache sync.Map
 var wrapCredentialBindings sync.Map
 
+var (
+	wrapAuthLogLastNano   int64
+	wrapAuthLogSuppressed int64
+)
+
+func logWrapAuthFailure(addr string, keys int) {
+	now := time.Now().UnixNano()
+	last := atomic.LoadInt64(&wrapAuthLogLastNano)
+	if now-last < int64(5*time.Second) {
+		atomic.AddInt64(&wrapAuthLogSuppressed, 1)
+		return
+	}
+	if !atomic.CompareAndSwapInt64(&wrapAuthLogLastNano, last, now) {
+		atomic.AddInt64(&wrapAuthLogSuppressed, 1)
+		return
+	}
+	suppressed := atomic.SwapInt64(&wrapAuthLogSuppressed, 0)
+	if suppressed > 0 {
+		log.Printf("[WRAP] Отказ: RTP AEAD auth failed from %s (keys=%d, ещё скрыто %d за 5 с)", addr, keys, suppressed)
+	} else {
+		log.Printf("[WRAP] Отказ: RTP AEAD auth failed from %s (keys=%d)", addr, keys)
+	}
+}
+
 const replayWindowSpan = uint64(4096 * 961)
 const replayWindowMaxEntries = 8192
 
@@ -486,7 +510,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 					serverDiag.noteAuthFailure(c.listener, addr)
 				}
 				if atomic.CompareAndSwapInt32(&c.authLog, 0, 1) {
-					log.Printf("[WRAP] Отказ: RTP AEAD auth failed from %s (keys=%d)", addr.String(), c.keys.Count())
+					logWrapAuthFailure(addr.String(), c.keys.Count())
 				}
 				return 0, addr, uErr
 			}
