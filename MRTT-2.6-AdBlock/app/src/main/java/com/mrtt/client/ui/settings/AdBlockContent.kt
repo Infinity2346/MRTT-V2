@@ -23,7 +23,6 @@ import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -71,7 +70,6 @@ import kotlinx.coroutines.withContext
 private fun kindIcon(kind: AdBlock.Kind): ImageVector = when (kind) {
     AdBlock.Kind.ADS -> Icons.Filled.Campaign
     AdBlock.Kind.TRACKERS -> Icons.Filled.Visibility
-    AdBlock.Kind.RUSSIAN -> Icons.Filled.Flag
     AdBlock.Kind.MALWARE -> Icons.Filled.BugReport
     AdBlock.Kind.CUSTOM -> Icons.Filled.Link
 }
@@ -88,8 +86,6 @@ internal fun AdBlockContent(filter: AdBlock) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var kindFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var newDomain by remember { mutableStateOf("") }
     var newAllow by remember { mutableStateOf("") }
     var listName by remember { mutableStateOf("") }
@@ -274,8 +270,7 @@ internal fun AdBlockContent(filter: AdBlock) {
 
         when (tab) {
             0 -> ListsTab(
-                status = status, busy = busy, query = query, kindFilter = kindFilter,
-                onQuery = { query = it }, onKind = { kindFilter = it },
+                status = status, busy = busy,
                 onToggle = { id, on -> perform { filter.setSource(id, on) } },
                 onRefresh = { id -> perform { filter.refresh(id) } },
                 onRemove = { id -> perform { filter.removeCustomList(id) } },
@@ -329,10 +324,6 @@ internal fun AdBlockContent(filter: AdBlock) {
 private fun ListsTab(
     status: AdBlock.Status?,
     busy: Boolean,
-    query: String,
-    kindFilter: String?,
-    onQuery: (String) -> Unit,
-    onKind: (String?) -> Unit,
     onToggle: (String, Boolean) -> Unit,
     onRefresh: (String) -> Unit,
     onRemove: (String) -> Unit,
@@ -340,32 +331,7 @@ private fun ListsTab(
 ) {
     val colors = MaterialTheme.colorScheme
     val sources = status?.sources.orEmpty()
-    val shown = sources.filter { state ->
-        (kindFilter == null || state.source.kind.name == kindFilter) &&
-            (query.isBlank() || state.source.name.contains(query, ignoreCase = true) ||
-                state.source.description.contains(query, ignoreCase = true))
-    }
     AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-            value = query,
-            onValueChange = onQuery,
-            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-            label = { Text("Поиск по спискам") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = kindFilter == null, onClick = { onKind(null) }, label = { Text("Все") })
-            AdBlock.Kind.entries.forEach { kind ->
-                FilterChip(
-                    selected = kindFilter == kind.name,
-                    onClick = { onKind(if (kindFilter == kind.name) null else kind.name) },
-                    leadingIcon = { Icon(kindIcon(kind), contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text(kind.title) },
-                )
-            }
-        }
-        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.4f))
         val masterEnabled = status?.enabled == true
         if (status != null && !masterEnabled) {
             Text(
@@ -375,8 +341,7 @@ private fun ListsTab(
             )
         }
         if (sources.isEmpty()) Text("Загрузка…", style = MaterialTheme.typography.bodySmall)
-        else if (shown.isEmpty()) Text("Ничего не найдено", style = MaterialTheme.typography.bodySmall)
-        shown.forEach { state ->
+        sources.forEach { state ->
             SourceRow(state, masterEnabled, busy, onToggle = { onToggle(state.source.id, it) },
                 onRefresh = { onRefresh(state.source.id) }, onRemove = { onRemove(state.source.id) })
             HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.2f))
@@ -645,10 +610,10 @@ private fun SourceRow(
             Text(
                 buildString {
                     append(state.source.description)
-                    if (state.downloaded) append(" · ${state.rules} правил")
-                    else append(" · не загружен")
-                    if (!state.downloaded && state.source.sizeHint.isNotEmpty()) append(" (${state.source.sizeHint})")
-                    if (state.enabled && !masterEnabled) append(" · выбран (неактивен)")
+                    append('\n')
+                    if (state.downloaded) append("Правил: ${"%,d".format(java.util.Locale.ROOT, state.rules).replace(',', ' ')}")
+                    else append("Скачается при включении")
+                    if (state.downloaded && state.missing.isNotEmpty()) append(" · не скачалось: ${state.missing.joinToString()}")
                 },
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
             )

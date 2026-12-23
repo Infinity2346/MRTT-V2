@@ -7,14 +7,15 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Каталог строго российских списков доменов (100% РФ — без зарубежных сайтов,
- * общих иностранных CDN и рекламных трекеров).
+ * Один общий список российских сайтов (без зарубежных, общих иностранных CDN и трекеров):
+ * встроенные домены, самые посещаемые в России сайты, списки MetaCubeX, hxehex и roscomvpn.
  *
  * Почему нельзя грузить сырой `MetaCubeX/category-ru.list`:
  * 1. Он использует wildcard `+.ru`, а конкретные `.ru`-домены (gosuslugi.ru,
@@ -23,16 +24,15 @@ import java.util.concurrent.ConcurrentHashMap
  *    (`.com`, `.de`, `.nl`, `.ae`, `.eu`, `.cn`, `akamaized.net`, `amazonaws.com`,
  *    `ubs.com`, `edna.io`) и рекламные/телеметрийные поддомены.
  *
- * Поэтому каждый пресет:
- * - содержит проверенные базовые домены (в порядке приоритета);
- * - при загрузке с MetaCubeX пропускает каждую строку через [isStrictlyRussianDomain]
- *   (только российские домены верхнего уровня + узкий белый список 100% российских
- *   сервисов на международных TLD вроде `vk.com`, `userapi.com`, `yastatic.net`);
- * - отбрасывает зарубежные бренды, общие CDN, рекламу и телеметрию.
+ * Поэтому каждая скачанная строка проходит через [isStrictlyRussianDomain]: только российские
+ * зоны и узкий белый список сервисов РФ в международных зонах вроде `vk.com`, `userapi.com`.
  */
 internal object RuDomainLists {
     private const val CACHE_TTL_MS = 30 * 60 * 1000L
-    private const val MAX_DOMAINS_PER_PRESET = 1_500
+    private const val MAX_DOMAINS = 8_000
+
+    /** Сколько самых посещаемых в России сайтов просматриваем (граница группы в отчёте Chrome). */
+    private const val POPULAR_RANK = 10_000
 
     /** Исключительно российские национальные и кириллические TLD (punycode). */
     internal val RUSSIAN_TLDS = setOf(
@@ -188,262 +188,81 @@ internal object RuDomainLists {
         "dnevnik.ru", "uchi.ru", "sdamgia.ru", "kaspersky.ru", "drweb.ru",
     )
 
-    data class Preset(
-        val id: String,
-        val name: String,
-        val description: String,
-        /** Ключи geosite MetaCubeX (могут быть пустыми для мгновенного встроенного списка). */
-        val remoteKeys: List<String> = emptyList(),
-        /** Проверенные базовые RU-домены в порядке приоритета (всегда доступны офлайн). */
-        val seedDomains: List<String> = emptyList(),
-    ) {
-        val supportsRefresh: Boolean get() = remoteKeys.isNotEmpty()
-    }
+    /** Сайты по темам, которых нет в [CORE_RU_DOMAINS]: регионы, вузы, клиники, магазины, СМИ. */
+    private val MORE_RU_DOMAINS: List<String> = listOf(
+        "government.ru", "kremlin.ru", "pfr.gov.ru", "gorzdrav.spb.ru", "customs.ru",
+        "rosreestr.gov.ru", "rospotrebnadzor.ru", "roskomnadzor.gov.ru", "xn--b1aew.xn--p1ai",
+        "xn--90adear.xn--p1ai", "open.ru", "otpbank.ru", "bspb.ru", "akbars.ru", "uralsib.ru",
+        "rsb.ru", "rencredit.ru", "mirpayonline.ru", "moex.ru", "sravni.ru", "bcs.ru", "finam.ru",
+        "m.vk.com", "login.vk.ru", "vk.cc", "vkuser.net", "vkuservideo.net", "vkuseraudio.com",
+        "apiok.ru", "odnoklassniki.ru", "id.mail.ru", "dzeninfra.ru", "sferum.ru", "myteam.mail.ru",
+        "plus.yandex.ru", "translate.yandex.ru", "alice.yandex.ru", "cloud.yandex.ru",
+        "hd.kinopoisk.ru", "yandexcloud.net", "sbermarket.ru", "sbermobile.ru", "sbercloud.ru",
+        "sberhealth.ru", "sberauto.ru", "sberdevices.ru", "sberlogistics.ru", "okko.ru",
+        "sberbank-ins.ru", "seller.ozon.ru", "cdn1.ozone.ru", "o3.ru", "seller.wildberries.ru",
+        "rwb.ru", "paywb.ru", "geobasket.ru", "m.avito.ru", "ru-telecom", "Операторы и связь",
+        "МТС, МегаФон, Билайн, t2, Yota, Ростелеком, Дом.ру, МГТС", "megafon", "rostelecom",
+        "login.mts.ru", "onlime.ru", "domru.ru", "ertelecom.ru", "ttk.ru", "akado.ru", "regard.ru",
+        "rivegauche.ru", "obi.ru", "petrovich.ru", "auchan.ru", "metro-cc.ru", "dixy.ru",
+        "krasnoeibeloe.ru", "rostics.ru", "burgerkingrus.ru", "rigla.ru", "366.ru", "dpd.ru",
+        "pecom.ru", "labirint.ru", "tnt-online.ru", "ctc.ru", "pass.rzd.ru", "utair.ru",
+        "onetwotrip.ru", "avtodor-tr.ru", "delimobil.ru", "belkacar.ru", "citydrive.ru",
+        "whoosh-bike.ru", "exist.ru", "emex.ru", "autodoc.ru", "vedomosti.ru", "aif.ru", "mk.ru",
+        "fontanka.ru", "sport-express.ru", "3dnews.ru", "ixbt.ru", "ferra.ru", "cnews.ru",
+        "opennet.ru", "rabota.ru", "zarplata.ru", "medsi.ru", "invitro.ru", "gemotest.ru",
+        "helix.ru", "prodoctorov.ru", "foxford.ru", "resh.edu.ru", "fipi.ru", "skillbox.ru",
+        "gb.ru", "netology.ru", "practicum.yandex.ru", "diadoc.ru", "nic.ru", "beget.ru",
+        "salute.sber.ru", "developers.sber.ru", "cloud.ru", "gptunnel.ru", "aiesa.ru",
+        "support.kaspersky.ru", "my.kaspersky.ru",
+    )
+
+    /** Встроенная часть общего списка: работает и без сети. */
+    internal val builtIn: List<String> by lazy { filterRussianDomains(CORE_RU_DOMAINS + MORE_RU_DOMAINS) }
+
+    /** Российские домены, которые в самой России заблокированы: напрямую они не откроются. */
+    private val BLOCKED_IN_RUSSIA = setOf(
+        "amdm.ru", "animespirit.ru", "bestchange.ru", "jut.su", "mangahub.ru", "novayagazeta.ru",
+        "pimpletv.ru", "seasonvar.ru", "theins.ru",
+    )
 
     data class DownloadResult(
         val domains: List<String>,
-        val fromCache: Boolean = false,
-        val offlineFallback: Boolean = false,
+        /** Скачались не все источники. */
+        val partial: Boolean = false,
     )
 
-    private val cache = ConcurrentHashMap<String, Pair<Long, List<String>>>()
+    /** Один источник: зеркала одного файла и то, как достать домен из строки. */
+    private class Remote(val urls: List<String>, val domain: (String) -> String?)
 
-    val presets: List<Preset> = listOf(
-        Preset(
-            id = "ru-core",
-            name = "Основные RU-сайты",
-            description = "Госуслуги, банки, Яндекс, VK, MAX, Ozon, WB, Авито, операторы, доставка и СМИ · мгновенно",
-            seedDomains = CORE_RU_DOMAINS,
-        ),
-        Preset(
-            id = "ru-gov",
-            name = "Госуслуги и гос. сайты",
-            description = "Госуслуги, ФНС, СФР, суды, ЕМИАС и региональные порталы РФ",
-            remoteKeys = listOf("category-gov-ru"),
-            seedDomains = listOf(
-                "gosuslugi.ru", "esia.gosuslugi.ru", "gu-st.ru", "mos.ru", "nalog.gov.ru",
-                "gov.ru", "government.ru", "kremlin.ru", "sfr.gov.ru", "pfr.gov.ru",
-                "fssp.gov.ru", "emias.mos.ru", "emias.info", "gorzdrav.spb.ru",
-                "customs.ru", "rosreestr.gov.ru", "rospotrebnadzor.ru", "roskomnadzor.gov.ru",
-                "xn--b1aew.xn--p1ai", "xn--90adear.xn--p1ai", "pochta.ru", "rzd.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-bank",
-            name = "Банки и финансы",
-            description = "Российские банки, СБП, МИР и финансовые сервисы",
-            remoteKeys = listOf("category-bank-ru"),
-            seedDomains = listOf(
-                "sberbank.ru", "online.sberbank.ru", "sber.ru", "tbank.ru", "tinkoff.ru",
-                "vtb.ru", "online.vtb.ru", "alfabank.ru", "gazprombank.ru", "raiffeisen.ru",
-                "sovcombank.ru", "psbank.ru", "rshb.ru", "open.ru", "pochtabank.ru",
-                "bank.ozon.ru", "finance.ozon.ru", "bank.yandex.ru", "pay.yandex.ru",
-                "mtsbank.ru", "mkb.ru", "otpbank.ru", "bspb.ru", "akbars.ru",
-                "uralsib.ru", "rsb.ru", "rencredit.ru", "yoomoney.ru",
-                "nspk.ru", "sbp.nspk.ru", "mironline.ru", "mirpayonline.ru",
-                "cbr.ru", "moex.ru", "banki.ru", "sravni.ru", "bcs.ru", "finam.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-social",
-            name = "VK, MAX, ОК, Mail",
-            description = "ВКонтакте, MAX, Одноклассники, Почта Mail.ru, RuStore, Дзен",
-            remoteKeys = listOf("vk", "ok", "dzen"),
-            seedDomains = listOf(
-                "vk.com", "vk.ru", "m.vk.com", "id.vk.com", "api.vk.com", "login.vk.ru",
-                "vk.me", "vk.cc", "vkvideo.ru", "vkplay.ru", "userapi.com",
-                "vk-cdn.net", "cdn-vk.net", "vkuser.net", "vkuservideo.net", "vkuseraudio.com",
-                "max.ru", "web.max.ru", "api.max.ru", "oneme.ru",
-                "ok.ru", "apiok.ru", "odnoklassniki.ru", "okcdn.ru", "mycdn.me",
-                "mail.ru", "e.mail.ru", "cloud.mail.ru", "id.mail.ru", "imgsmail.ru",
-                "rustore.ru", "dzen.ru", "dzeninfra.ru", "rutube.ru", "rtbcdn.ru",
-                "rambler.ru", "sferum.ru", "myteam.mail.ru",
-            ),
-        ),
-        Preset(
-            id = "yandex",
-            name = "Яндекс",
-            description = "Поиск, Почта, Диск, Музыка, Карты, Такси, Маркет, Еда, Кинопоиск",
-            remoteKeys = listOf("yandex"),
-            seedDomains = listOf(
-                "yandex.ru", "ya.ru", "id.yandex.ru", "passport.yandex.ru",
-                "mail.yandex.ru", "disk.yandex.ru", "music.yandex.ru", "maps.yandex.ru",
-                "taxi.yandex.ru", "go.yandex.ru", "market.yandex.ru", "eda.yandex.ru",
-                "lavka.yandex.ru", "pay.yandex.ru", "bank.yandex.ru", "plus.yandex.ru",
-                "pogoda.yandex.ru", "translate.yandex.ru", "alice.yandex.ru",
-                "cloud.yandex.ru", "kinopoisk.ru", "hd.kinopoisk.ru",
-                "yastatic.net", "yandex.net", "yandexcloud.net",
-            ),
-        ),
-        Preset(
-            id = "sber",
-            name = "Сбер",
-            description = "СберБанк, Сбер ID, Мегамаркет, Купер, Самокат, Домклик, 2ГИС",
-            remoteKeys = listOf("sber"),
-            seedDomains = listOf(
-                "sberbank.ru", "online.sberbank.ru", "sber.ru", "id.sber.ru",
-                "megamarket.ru", "kuper.ru", "sbermarket.ru", "samokat.ru",
-                "sbermobile.ru", "sbercloud.ru", "sberhealth.ru", "eapteka.ru",
-                "domclick.ru", "2gis.ru", "sberauto.ru", "sberdevices.ru",
-                "sberlogistics.ru", "okko.ru", "sberbank-ins.ru",
-            ),
-        ),
-        Preset(
-            id = "ozon",
-            name = "Ozon",
-            description = "Ozon, Ozon Банк, Ozon Seller и медиа-CDN",
-            remoteKeys = listOf("ozon"),
-            seedDomains = listOf(
-                "ozon.ru", "api.ozon.ru", "bank.ozon.ru", "finance.ozon.ru",
-                "seller.ozon.ru", "ozone.ru", "ir.ozone.ru", "cdn1.ozone.ru",
-                "o3.ru", "ozonusercontent.com",
-            ),
-        ),
-        Preset(
-            id = "wildberries",
-            name = "Wildberries",
-            description = "Wildberries, WB и серверы изображений",
-            remoteKeys = listOf("wildberries"),
-            seedDomains = listOf(
-                "wildberries.ru", "wb.ru", "seller.wildberries.ru", "wbbasket.ru",
-                "wbstatic.net", "wbcontent.net", "rwb.ru", "paywb.ru", "geobasket.ru",
-            ),
-        ),
-        Preset(
-            id = "avito",
-            name = "Авито и Юла",
-            description = "Объявления и сервисы Авито / Юла",
-            remoteKeys = listOf("avito"),
-            seedDomains = listOf("avito.ru", "m.avito.ru", "avito.st", "youla.ru"),
-        ),
-        Preset(
-            id = "ru-telecom",
-            name = "Операторы и связь",
-            description = "МТС, МегаФон, Билайн, t2, Yota, Ростелеком, Дом.ру, МГТС",
-            remoteKeys = listOf("megafon", "rostelecom"),
-            seedDomains = listOf(
-                "mts.ru", "login.mts.ru", "lk.mts.ru", "megafon.ru", "lk.megafon.ru",
-                "beeline.ru", "t2.ru", "tele2.ru", "yota.ru", "sbermobile.ru",
-                "rt.ru", "rostelecom.ru", "onlime.ru", "dom.ru", "domru.ru",
-                "ertelecom.ru", "mgts.ru", "ttk.ru", "akado.ru", "wink.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-retail",
-            name = "Магазины и доставка",
-            description = "DNS, М.Видео, Магнит, Пятёрочка, аптеки, Почта, СДЭК",
-            remoteKeys = listOf("category-retail-ru", "cdek"),
-            seedDomains = listOf(
-                "dns-shop.ru", "mvideo.ru", "eldorado.ru", "citilink.ru", "regard.ru",
-                "lamoda.ru", "goldapple.ru", "letu.ru", "rivegauche.ru", "sportmaster.ru",
-                "detmir.ru", "lemanapro.ru", "obi.ru", "petrovich.ru", "vseinstrumenti.ru",
-                "magnit.ru", "5ka.ru", "perekrestok.ru", "vkusvill.ru", "samokat.ru",
-                "kuper.ru", "auchan.ru", "metro-cc.ru", "dixy.ru", "krasnoeibeloe.ru",
-                "dodopizza.ru", "rostics.ru", "vkusnoitochka.ru", "burgerkingrus.ru",
-                "apteka.ru", "zdravcity.ru", "eapteka.ru", "rigla.ru", "366.ru",
-                "pochta.ru", "cdek.ru", "boxberry.ru", "dpd.ru", "dellin.ru", "pecom.ru",
-                "5post.ru", "chitai-gorod.ru", "labirint.ru", "litres.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-media",
-            name = "Видео, ТВ и музыка",
-            description = "Кинопоиск, Rutube, VK Видео, Иви, Wink, KION, Start, Смотрим",
-            remoteKeys = listOf("rutube", "kinopoisk", "wink", "category-entertainment-ru"),
-            seedDomains = listOf(
-                "kinopoisk.ru", "rutube.ru", "rtbcdn.ru", "vkvideo.ru",
-                "ivi.ru", "wink.ru", "kion.ru", "start.ru", "okko.ru",
-                "smotrim.ru", "1tv.ru", "ntv.ru", "matchtv.ru", "tnt-online.ru",
-                "ctc.ru", "music.yandex.ru", "dzen.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-travel",
-            name = "Транспорт, карты, авто",
-            description = "2ГИС, РЖД, авиабилеты, метро, Авто.ру, Дром, погода",
-            remoteKeys = listOf("category-travel-ru", "autoru", "2gis"),
-            seedDomains = listOf(
-                "2gis.ru", "maps.yandex.ru", "rzd.ru", "pass.rzd.ru",
-                "aeroflot.ru", "s7.ru", "uralairlines.ru", "utair.ru",
-                "tutu.ru", "aviasales.ru", "onetwotrip.ru", "ostrovok.ru", "sutochno.ru",
-                "mosmetro.ru", "transport.mos.ru", "avtodor-tr.ru",
-                "delimobil.ru", "belkacar.ru", "citydrive.ru", "whoosh-bike.ru",
-                "auto.ru", "drom.ru", "drive2.ru", "exist.ru", "emex.ru", "autodoc.ru",
-                "gismeteo.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-news",
-            name = "Новости и форумы",
-            description = "Российские СМИ, IT-издания, Пикабу, DTF, VC, 4PDA",
-            remoteKeys = listOf("category-media-ru", "category-tech-media-ru", "category-forums-ru", "4pda"),
-            seedDomains = listOf(
-                "ria.ru", "rbc.ru", "tass.ru", "lenta.ru", "gazeta.ru",
-                "kommersant.ru", "vedomosti.ru", "iz.ru", "kp.ru", "aif.ru",
-                "mk.ru", "rg.ru", "interfax.ru", "fontanka.ru", "rambler.ru",
-                "sports.ru", "sport-express.ru", "pikabu.ru", "dtf.ru", "vc.ru",
-                "4pda.to", "3dnews.ru", "ixbt.ru", "ferra.ru", "cnews.ru", "opennet.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-work",
-            name = "Работа, учёба, мед.",
-            description = "HeadHunter, Циан, ЕМИАС, Инвитро, Дневник.ру, Контур, хостинг РФ",
-            remoteKeys = listOf("headhunter", "category-medicine-ru", "category-education-ru"),
-            seedDomains = listOf(
-                "hh.ru", "hhcdn.ru", "superjob.ru", "rabota.ru", "zarplata.ru", "profi.ru",
-                "cian.ru", "domclick.ru", "emias.mos.ru", "emias.info", "gorzdrav.spb.ru",
-                "medsi.ru", "invitro.ru", "gemotest.ru", "helix.ru", "prodoctorov.ru",
-                "dnevnik.ru", "uchi.ru", "foxford.ru", "resh.edu.ru", "sdamgia.ru",
-                "fipi.ru", "skillbox.ru", "gb.ru", "netology.ru", "practicum.yandex.ru",
-                "kontur.ru", "diadoc.ru", "1c.ru", "reg.ru", "nic.ru",
-                "timeweb.ru", "selectel.ru", "beget.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-ai",
-            name = "Российский ИИ",
-            description = "Алиса, YandexGPT, Сбер Салют, Cloud.ru (только РФ)",
-            remoteKeys = listOf("category-ai-ru"),
-            seedDomains = listOf(
-                "alice.yandex.ru", "ya.ru", "salute.sber.ru",
-                "developers.sber.ru", "cloud.ru", "gptunnel.ru", "aiesa.ru",
-            ),
-        ),
-        Preset(
-            id = "kaspersky",
-            name = "Касперский и Dr.Web",
-            description = "Только российские домены (.ru), без зарубежных версий",
-            remoteKeys = listOf("kaspersky"),
-            seedDomains = listOf(
-                "kaspersky.ru", "support.kaspersky.ru", "my.kaspersky.ru", "drweb.ru",
-            ),
-        ),
-        Preset(
-            id = "ru-all",
-            name = "Все RU-сайты (полный)",
-            description = "Базовые + все категории MetaCubeX (.ru/.рф и сервисы РФ)",
-            remoteKeys = listOf(
-                "category-gov-ru",
-                "category-bank-ru",
-                "category-ecommerce-ru",
-                "category-retail-ru",
-                "category-media-ru",
-                "category-entertainment-ru",
-                "category-travel-ru",
-                "category-medicine-ru",
-                "category-education-ru",
-                "yandex",
-                "vk",
-                "sber",
-                "ozon",
-                "wildberries",
-            ),
-            seedDomains = CORE_RU_DOMAINS,
-        ),
-    )
+    private const val RAW = "https://raw.githubusercontent.com"
+    private const val CDN = "https://cdn.jsdelivr.net/gh"
 
-    fun byId(id: String): Preset? = presets.firstOrNull { it.id == id }
+    private fun domainFromListLine(line: String): String? =
+        ListParser.parse(line.removePrefix("domain:").removePrefix("full:").substringBefore(" @"), wildcardPlain = true)
+            ?.removePrefix("+.")
+
+    private val remotes: List<Remote> = listOf(
+        "category-gov-ru", "category-bank-ru", "category-ecommerce-ru", "category-retail-ru", "category-media-ru",
+        "category-entertainment-ru", "category-travel-ru", "category-medicine-ru", "category-education-ru",
+        "yandex", "vk", "sber", "ozon", "wildberries",
+    ).map { key ->
+        Remote(
+            listOf(
+                "$RAW/MetaCubeX/meta-rules-dat/meta/geo/geosite/$key.list",
+                "$CDN/MetaCubeX/meta-rules-dat@meta/geo/geosite/$key.list",
+            ),
+            ::domainFromListLine,
+        )
+    } + listOf(
+        "hxehex/russia-mobile-internet-whitelist" to "main/whitelist.txt",
+        "hydraponique/roscomvpn-geosite" to "master/data/whitelist",
+        "hydraponique/roscomvpn-geosite" to "master/data/category-ru",
+    ).map { (repo, path) ->
+        Remote(listOf("$RAW/$repo/$path", "$CDN/$repo@$path"), ::domainFromListLine)
+    }
+
+    @Volatile
+    private var cache: Pair<Long, List<String>>? = null
 
     /**
      * Проверяет, что [rawDomain] — строго российский домен (не голый TLD, не IP,
@@ -494,7 +313,7 @@ internal object RuDomainLists {
     fun filterRussianDomains(
         seed: Collection<String>,
         remote: Collection<String> = emptyList(),
-        limit: Int = MAX_DOMAINS_PER_PRESET,
+        limit: Int = MAX_DOMAINS,
     ): List<String> {
         val out = LinkedHashSet<String>()
         fun addNormalized(raw: String) {
@@ -518,51 +337,84 @@ internal object RuDomainLists {
         return out.toList()
     }
 
-    fun clearCache() {
-        cache.clear()
+    /** gosuslugi.ru и www.gosuslugi.ru → gosuslugi.ru; msk.spravka.com.ru → spravka.com.ru. */
+    internal fun siteOf(host: String): String {
+        val labels = host.lowercase(Locale.US).trimEnd('.').split('.')
+        val shared = labels.size > 2 && labels.takeLast(2).joinToString(".") in SHARED_SUFFIXES
+        return labels.takeLast(if (shared) 3 else 2).joinToString(".")
     }
 
-    /** Загружает пресет (мгновенно для встроенного или с кэшем/параллельной загрузкой для MetaCubeX). */
-    suspend fun download(id: String, forceRefresh: Boolean = false): DownloadResult = withContext(Dispatchers.IO) {
-        val preset = requireNotNull(byId(id)) { "Неизвестный список" }
-        if (preset.remoteKeys.isEmpty()) {
-            return@withContext DownloadResult(filterRussianDomains(preset.seedDomains))
-        }
-        if (!forceRefresh) {
-            val cached = cache[id]
-            if (cached != null && System.currentTimeMillis() - cached.first < CACHE_TTL_MS) {
-                return@withContext DownloadResult(cached.second, fromCache = true)
-            }
-        }
+    private val SHARED_SUFFIXES = setOf(
+        "com.ru", "org.ru", "net.ru", "msk.ru", "spb.ru", "nov.ru", "gov.ru", "edu.ru", "ac.ru", "pp.ru",
+        "int.ru", "mil.ru", "msk.su", "spb.su",
+    )
 
-        val fetched = coroutineScope {
-            preset.remoteKeys.map { key ->
-                async { runCatching { fetchRemoteKey(key) }.getOrNull() }
-            }.awaitAll()
+    /** Общий список: сначала встроенные сайты, потом самые посещаемые, потом остальные. Без поддоменов. */
+    internal fun combine(popular: Collection<String>, others: Collection<String>): List<String> {
+        val all = filterRussianDomains(builtIn + popular.map(::siteOf), others)
+        val known = all.toHashSet()
+        return all.filter { domain ->
+            siteOf(domain) !in BLOCKED_IN_RUSSIA &&
+                generateSequence(domain.substringAfter('.', "")) { it.substringAfter('.', "") }
+                    .takeWhile { it.isNotEmpty() }.none { it in known }
         }
-        val anySuccess = fetched.any { it != null }
-        val remoteDomains = fetched.asSequence().filterNotNull().flatten().toList()
-        val combined = filterRussianDomains(preset.seedDomains, remoteDomains)
-
-        if (!anySuccess && combined.isEmpty()) {
-            throw java.io.IOException("Не удалось скачать список российских доменов")
-        }
-        if (anySuccess) {
-            cache[id] = System.currentTimeMillis() to combined
-        }
-        DownloadResult(
-            domains = combined,
-            fromCache = false,
-            offlineFallback = !anySuccess,
-        )
     }
 
-    private suspend fun fetchRemoteKey(key: String): List<String> {
-        val urls = listOf(
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/$key.list",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/$key.list",
-        )
-        val connect = TunnelHttpConnection.route(limit = 4 * 1024 * 1024)
+    /** Скачивает все источники и собирает один общий список. Без сети — встроенная часть. */
+    suspend fun download(forceRefresh: Boolean = false): DownloadResult = coroutineScope {
+        cache?.takeIf { !forceRefresh && System.currentTimeMillis() - it.first < CACHE_TTL_MS }
+            ?.let { return@coroutineScope DownloadResult(it.second) }
+        val slots = Semaphore(6)
+        val popular = async(Dispatchers.IO) { slots.withPermit { attempt { fetchPopular() } } }
+        val others = remotes.map { remote ->
+            async(Dispatchers.IO) { slots.withPermit { attempt { fetch(remote.urls, 4, remote.domain) } } }
+        }.awaitAll()
+        val top = popular.await()
+        val combined = withContext(Dispatchers.Default) { combine(top.orEmpty(), others.filterNotNull().flatten()) }
+        val partial = top == null || others.any { it == null }
+        if (!partial) cache = System.currentTimeMillis() to combined
+        DownloadResult(combined, partial)
+    }
+
+    private suspend fun <T> attempt(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * Посещаемые в России сайты по открытому отчёту Chrome (CrUX). Файл выходит раз в месяц и
+     * отсортирован по посещаемости, поэтому читаем только его начало.
+     */
+    private suspend fun fetchPopular(): List<String> {
+        val month = java.time.YearMonth.now()
+        val urls = (1L..3L).map {
+            val name = month.minusMonths(it).format(java.time.format.DateTimeFormatter.ofPattern("yyyyMM"))
+            "$RAW/InternetHealthReport/crux-top-lists-country/main/data/country/ru/$name.csv.gz"
+        }
+        var more = true
+        return fetch(urls, 16, keepReading = { more }) { line ->
+            val rank = line.substringAfterLast(',').toIntOrNull()
+            if (rank != null && rank > POPULAR_RANK) more = false
+            if (rank == null || !more) null else line.substringBeforeLast(',').substringAfter("://").substringBefore(':')
+        }
+    }
+
+    private suspend fun fetch(
+        urls: List<String>,
+        limitMb: Int,
+        domain: (String) -> String?,
+    ): List<String> = fetch(urls, limitMb, { true }, domain)
+
+    private suspend fun fetch(
+        urls: List<String>,
+        limitMb: Int,
+        keepReading: () -> Boolean,
+        domain: (String) -> String?,
+    ): List<String> {
+        val connect = TunnelHttpConnection.route(limit = limitMb * 1024 * 1024)
         var lastError: Exception? = null
         for (url in urls) {
             currentCoroutineContext().ensureActive()
@@ -571,18 +423,14 @@ internal object RuDomainLists {
                 connection.connectTimeout = 8_000
                 connection.readTimeout = 15_000
                 connection.useCaches = false
-                if (connection.responseCode != 200) {
-                    throw java.io.IOException("HTTP ${connection.responseCode}")
-                }
+                if (connection.responseCode != 200) throw java.io.IOException("HTTP ${connection.responseCode}")
                 val domains = ArrayList<String>(256)
-                connection.inputStream.use { input ->
-                    input.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                        lines.forEach { line ->
-                            currentCoroutineContext().ensureActive()
-                            ListParser.parse(line, wildcardPlain = true)?.removePrefix("+.")?.let { domain ->
-                                if (isStrictlyRussianDomain(domain)) domains.add(domain)
-                            }
-                        }
+                connection.inputStream.use { raw ->
+                    val input = if (url.endsWith(".gz")) java.util.zip.GZIPInputStream(raw) else raw
+                    val reader = input.bufferedReader(Charsets.UTF_8)
+                    while (keepReading()) {
+                        val line = reader.readLine() ?: break
+                        domain(line.trim())?.let(domains::add)
                     }
                 }
                 return domains
@@ -594,6 +442,6 @@ internal object RuDomainLists {
                 connection.disconnect()
             }
         }
-        throw lastError ?: java.io.IOException("Не удалось загрузить $key")
+        throw lastError ?: java.io.IOException("Не удалось скачать список")
     }
 }

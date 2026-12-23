@@ -855,7 +855,7 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 			b.mu.Unlock()
 			return bResp, nil
 		}
-		fmt.Printf("[TURN] Резервный bootstrap (без MDTT) не удался: %v\n", bErr)
+		log.Printf("[ПРИВЯЗКА] До сервера не удалось дойти ни одним путём: %v", bErr)
 	}
 	if b.dns != nil && ctx.Err() == nil {
 		if err != nil {

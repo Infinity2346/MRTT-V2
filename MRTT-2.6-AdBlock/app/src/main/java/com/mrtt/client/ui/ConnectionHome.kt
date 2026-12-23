@@ -51,7 +51,7 @@ import kotlinx.coroutines.withContext
 import com.mrtt.client.ui.mrttGlass
 import com.mrtt.client.ui.MrttDialog
 import com.mrtt.client.ui.ConnectionAdBlockCard
-import com.mrtt.client.ui.BoundAccountDot
+import com.mrtt.client.ui.ProviderIcons
 import com.mrtt.client.ui.formatBoundProviders
 
 @Composable
@@ -159,7 +159,7 @@ internal fun ConnectionHome(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (activeBound.isNotEmpty()) {
-                        BoundAccountDot(size = 12.dp, description = "Привязан аккаунт ${formatBoundProviders(activeBound)}")
+                        ProviderIcons(activeBound, size = 16.dp)
                     }
                     Text(
                         profile?.name ?: if (loadingProfile) "" else "Профиль не выбран",
@@ -168,15 +168,6 @@ internal fun ConnectionHome(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (activeBound.isNotEmpty()) {
-                        Text(
-                            formatBoundProviders(activeBound),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MRTTColors.connected,
-                            maxLines = 1,
-                        )
-                    }
                 }
                 Text(if (hideAddress && profile != null && android.os.Build.VERSION.SDK_INT < 31) "••••••••"
                     else profile?.peer ?: if (loadingProfile) "" else "Нажмите, чтобы выбрать", style = MaterialTheme.typography.bodyMedium,

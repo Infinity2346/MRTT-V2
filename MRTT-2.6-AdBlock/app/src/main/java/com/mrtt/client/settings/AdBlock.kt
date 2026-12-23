@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Многоисточниковый фильтр рекламы и трекеров.
  *
- * Результат работы — единый файл [active], который читает Rust-движок
+ * Результат работы — единый файл [active], который читает Go-клиент
  * (переменная MRTT_ADBLOCK в TunnelManager) и локальный DNS-фильтр [AdBlockVpnService].
  * Включённые списки, пользовательские домены и исключения объединяются в этот файл;
  * при выключении файл удаляется.
@@ -34,23 +34,31 @@ internal class AdBlock(private val dir: File) {
     enum class Kind(val title: String) {
         ADS("Реклама"),
         TRACKERS("Трекеры"),
-        RUSSIAN("Россия"),
         MALWARE("Вредоносные"),
         CUSTOM("Свои"),
     }
 
+    /** Один файл правил из сети. [urls] — зеркала одного и того же файла. */
+    data class Part(
+        val id: String,
+        val name: String,
+        val urls: List<String>,
+        /** Голые домены в списке — это маски «домен + поддомены». */
+        val wildcard: Boolean = false,
+    )
+
+    /** Пункт на экране: один вид блокировки, собранный из всех своих [parts]. */
     data class Source(
         val id: String,
         val name: String,
         val description: String,
         val kind: Kind,
-        val urls: List<String>,
+        val parts: List<Part>,
         val enabledByDefault: Boolean = false,
         val custom: Boolean = false,
-        /** Голые домены в списке — это маски «домен + поддомены». */
-        val wildcard: Boolean = false,
-        val sizeHint: String = "",
-    )
+    ) {
+        val urls: List<String> get() = parts.flatMap { it.urls }
+    }
 
     data class SourceState(
         val source: Source,
@@ -58,6 +66,8 @@ internal class AdBlock(private val dir: File) {
         val downloaded: Boolean,
         val rules: Int,
         val updated: Long,
+        /** Части списка, которые ещё не удалось скачать. */
+        val missing: List<String> = emptyList(),
     )
 
     data class Status(
@@ -93,6 +103,7 @@ internal class AdBlock(private val dir: File) {
             }
             false
         } else {
+            if (state.stale) runCatching { commit(state) }
             active.isFile
         }
     }
@@ -113,13 +124,15 @@ internal class AdBlock(private val dir: File) {
         }
         val activeReady = state.master && active.isFile
         val sources = allSources(state).map { source ->
-            val file = sourceFile(source)
+            val (ready, missing) = source.parts.partition { partFile(it).isFile }
             SourceState(
                 source = source,
                 enabled = source.id in state.enabled,
-                downloaded = file.isFile,
-                rules = if (file.isFile) countLines(file) else 0,
-                updated = if (file.isFile) file.lastModified() else 0L,
+                downloaded = ready.isNotEmpty(),
+                rules = state.counts[source.id]?.takeIf { source.id in state.enabled && activeReady }
+                    ?: ready.sumOf { countLines(partFile(it)) },
+                updated = ready.maxOfOrNull { partFile(it).lastModified() } ?: 0L,
+                missing = missing.map { it.name },
             )
         }
         Status(
@@ -143,7 +156,7 @@ internal class AdBlock(private val dir: File) {
         }
         if (turnOn) {
             // При первом включении скачиваем включённые списки, которых ещё нет.
-            for (source in allSources(snapshot).filter { it.id in snapshot.enabled && !sourceFile(it).isFile }) {
+            for (source in allSources(snapshot).filter { it.id in snapshot.enabled && !isReady(it) }) {
                 if (masterGeneration.get() != gen) break
                 runCatching { fetch(source) }
             }
@@ -161,8 +174,7 @@ internal class AdBlock(private val dir: File) {
     /** Включить/выключить отдельный список без автоматического включения главного фильтра. */
     fun setSource(id: String, enabled: Boolean): Status {
         val source = requireNotNull(findSource(id)) { "Неизвестный список" }
-        val shouldFetch = enabled && synchronized(lock) { readState().master } && !sourceFile(source).isFile
-        if (shouldFetch) fetch(source)
+        if (enabled && synchronized(lock) { readState().master }) fetch(source, onlyMissing = true)
         return synchronized(lock) {
             val state = readState()
             if (enabled) {
@@ -175,40 +187,47 @@ internal class AdBlock(private val dir: File) {
         }
     }
 
-    /** Выбрать сразу несколько списков (каталог). Возвращает названия, которые не удалось скачать. */
-    fun enableMany(ids: List<String>): Pair<Status, List<String>> {
-        val failures = mutableListOf<String>()
-        val ok = mutableListOf<String>()
-        for (id in ids) {
-            val source = findSource(id) ?: continue
-            if (sourceFile(source).isFile || runCatching { fetch(source) }.isSuccess) ok += id
-            else failures += source.name
-        }
-        val result = synchronized(lock) {
-            val state = readState()
-            state.enabled.addAll(ok)
-            commit(state)
-            status()
-        }
-        return result to failures
-    }
-
     /** Скачать список заново (обновить). */
     fun refresh(id: String): Status {
         val source = requireNotNull(findSource(id)) { "Неизвестный список" }
         check(source.urls.isNotEmpty()) { "У списка нет адреса — загрузите файл заново" }
-        fetch(source)
-        return synchronized(lock) {
+        val failed = fetch(source)
+        val result = synchronized(lock) {
             commit(readState())
             status()
         }
+        if (failed.isNotEmpty()) throw java.io.IOException("Не скачалось: ${failed.joinToString()}")
+        return result
+    }
+
+    /**
+     * Докачивает недостающие части включённых списков и убирает файлы, которых больше нет
+     * в каталоге. Нужно после обновления приложения и если часть списков не скачалась.
+     */
+    fun completeDownloads(): Boolean {
+        val state = synchronized(lock) { readState() }
+        if (!state.master) return false
+        val known = allSources(state).flatMap { it.parts }.mapTo(hashSetOf()) { "${it.id}.list" }
+        listsDir.listFiles()?.forEach { if (it.isFile && it.name.endsWith(".list") && it.name !in known) it.delete() }
+        val incomplete = allSources(state).filter { source ->
+            source.id in state.enabled && source.parts.any { it.urls.isNotEmpty() && !partFile(it).isFile }
+        }
+        if (incomplete.isEmpty()) return false
+        val added = incomplete.count { source ->
+            val before = source.parts.count { partFile(it).isFile }
+            runCatching { fetch(source, onlyMissing = true) }
+            source.parts.count { partFile(it).isFile } > before
+        }
+        if (added == 0) return false
+        synchronized(lock) { commit(readState()) }
+        return true
     }
 
     fun refreshAll(): Status {
         val snapshot = synchronized(lock) { readState() }
         val failures = mutableListOf<String>()
         for (source in allSources(snapshot).filter { it.id in snapshot.enabled && it.urls.isNotEmpty() }) {
-            runCatching { fetch(source) }.exceptionOrNull()?.let { failures += source.name }
+            runCatching { failures += fetch(source) }.onFailure { failures += source.name }
         }
         val result = synchronized(lock) {
             val state = readState()
@@ -269,7 +288,11 @@ internal class AdBlock(private val dir: File) {
         // Место в списке оставляем и для доменов, которые пользователь добавит сам.
         if (!state.master || domain in state.custom || domain in state.allow || state.custom.size >= MAX_CUSTOM - 100) return@synchronized
         state.custom.add(domain)
-        commit(state)
+        // Go уже закрыл этот домен сам. Общий файл в сотни тысяч правил ради одного
+        // домена не пересобираем: он обновится при следующем запуске или правке.
+        state.stale = true
+        writeState(state)
+        notifyChanged()
     }
 
     fun removeCustom(raw: String): Status = synchronized(lock) {
@@ -301,25 +324,14 @@ internal class AdBlock(private val dir: File) {
     /** Проверка домена по текущему объединённому фильтру. */
     fun verdict(raw: String): Verdict {
         val domain = ListParser.domainFromInput(raw) ?: throw IllegalStateException("Некорректный домен")
-        val (activeReady, allowSet) = synchronized(lock) {
+        val (activeReady, own) = synchronized(lock) {
             val state = readState()
             if (!state.master && active.exists()) removeActiveFile()
-            (state.master && active.isFile) to state.allow.toSet()
+            (state.master && active.isFile) to DnsRules(emptySet(), state.custom.toSet(), state.allow.toSet())
         }
-        val allowed = allowSet.let { allow ->
-            var current = domain
-            var hit = false
-            while (true) {
-                if (current in allow) { hit = true; break }
-                val dot = current.indexOf('.')
-                if (dot < 0) break
-                current = current.substring(dot + 1)
-            }
-            hit
-        }
+        val allowed = own.isAllowed(domain)
         if (!activeReady) return Verdict(blocked = false, rule = null, allowed = allowed)
-        val rules = DnsRules.load(active)
-        val rule = if (allowed) null else rules.explain(domain)
+        val rule = if (allowed) null else own.explain(domain) ?: DnsRules.load(active).explain(domain)
         return Verdict(blocked = rule != null, rule = rule, allowed = allowed)
     }
 
@@ -332,35 +344,29 @@ internal class AdBlock(private val dir: File) {
         check(uri != null && uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()) {
             "Нужна ссылка вида https://…"
         }
-        val source = Source(
+        val source = customSource(
             id = "c-" + UUID.randomUUID().toString().take(8),
             name = name.trim().ifEmpty { uri.host.orEmpty() }.take(60),
             description = uri.host.orEmpty() + uri.path.orEmpty().take(40),
-            kind = Kind.CUSTOM,
-            urls = listOf(url),
-            custom = true,
-            wildcard = true,
+            url = url,
         )
         return registerCustom(source) { fetch(source) }
     }
 
     /** Добавить список из текста (импорт из файла). */
     fun importList(name: String, text: String): Status {
-        val source = Source(
+        val source = customSource(
             id = "c-" + UUID.randomUUID().toString().take(8),
             name = name.trim().ifEmpty { "Свой список" }.take(60),
             description = "Импортировано из файла",
-            kind = Kind.CUSTOM,
-            urls = emptyList(),
-            custom = true,
-            wildcard = true,
+            url = "",
         )
         return registerCustom(source) {
             val rules = linkedSetOf<String>()
-            text.lineSequence().forEach { line -> ListParser.parse(line, source.wildcard)?.let(rules::add) }
+            text.lineSequence().forEach { line -> ListParser.parse(line, wildcardPlain = true)?.let(rules::add) }
             check(rules.isNotEmpty()) { "В файле нет доменов" }
             check(rules.size <= MAX_SOURCE_RULES) { "Слишком много правил — ${rules.size}" }
-            save(source, rules)
+            save(source.parts.first(), rules)
         }
     }
 
@@ -400,7 +406,18 @@ internal class AdBlock(private val dir: File) {
     private fun findSource(id: String): Source? =
         CATALOG.firstOrNull { it.id == id } ?: synchronized(lock) { readState() }.customLists.firstOrNull { it.id == id }
 
-    private fun sourceFile(source: Source) = File(listsDir, "${source.id}.list")
+    private fun partFile(part: Part) = File(listsDir, "${part.id}.list")
+
+    private fun isReady(source: Source) = source.parts.any { partFile(it).isFile }
+
+    private fun customSource(id: String, name: String, description: String, url: String) = Source(
+        id = id,
+        name = name,
+        description = description,
+        kind = Kind.CUSTOM,
+        parts = listOf(Part(id, name, if (url.isBlank()) emptyList() else listOf(url), wildcard = true)),
+        custom = true,
+    )
 
     private fun countLines(file: File): Int {
         val key = file.absolutePath
@@ -430,35 +447,90 @@ internal class AdBlock(private val dir: File) {
             removeActiveFile()
             return
         }
-        val rules = linkedSetOf<String>()
+        val exact = HashSet<String>()
+        val suffix = HashSet<String>()
+        state.counts.clear()
         for (source in allSources(state)) {
             if (source.id !in state.enabled) continue
-            val file = sourceFile(source)
-            if (file.isFile) file.useLines { lines -> lines.forEach { line -> if (line.isNotBlank()) rules.add(line.trim()) } }
+            val own = HashSet<String>()
+            for (part in source.parts) {
+                val file = partFile(part)
+                if (!file.isFile) continue
+                file.useLines { lines ->
+                    lines.map(String::trim).filter { it.isNotEmpty() && own.add(it) }.forEach { rule ->
+                        if (rule.startsWith("+.")) suffix.add(rule.substring(2)) else exact.add(rule)
+                    }
+                }
+            }
+            if (own.isNotEmpty()) state.counts[source.id] = own.size
         }
-        state.custom.forEach { rules.add("+.$it") }
-        check(rules.size <= MAX_RULES) {
-            "Слишком много правил (${rules.size} из $MAX_RULES) — отключите часть списков"
+        suffix.addAll(state.custom)
+        // Списки сильно пересекаются: домен, уже закрытый правилом выше, второй раз не нужен.
+        fun coveredByParent(domain: String): Boolean {
+            var dot = domain.indexOf('.')
+            while (dot >= 0) {
+                if (domain.substring(dot + 1) in suffix) return true
+                dot = domain.indexOf('.', dot + 1)
+            }
+            return false
         }
-        state.allow.forEach { rules.add("@@$it") }
+        val wide = suffix.filterNot(::coveredByParent)
+        val single = exact.filterNot { it in suffix || coveredByParent(it) }
+        check(wide.size + single.size <= MAX_RULES) {
+            "Слишком много правил (${wide.size + single.size} из $MAX_RULES) — отключите часть списков"
+        }
         dir.mkdirs()
         val temp = File.createTempFile("adblock-merge-", ".tmp", dir)
         try {
-            temp.writeText(rules.joinToString("\n") + if (rules.isEmpty()) "" else "\n")
+            temp.bufferedWriter().use { out ->
+                wide.forEach { out.append("+.").append(it).append('\n') }
+                single.forEach { out.append(it).append('\n') }
+                state.allow.forEach { out.append("@@").append(it).append('\n') }
+            }
             check(temp.renameTo(active)) { "Не удалось сохранить список фильтра" }
             countCache.remove(active.absolutePath)
+            state.stale = false
         } finally {
             temp.delete()
         }
     }
 
-    /** Скачивает список, нормализует его и атомарно сохраняет. Выполняется без общей блокировки. */
-    private fun fetch(source: Source) {
+    /**
+     * Скачивает все части списка (или только недостающие) и возвращает названия тех, что
+     * не скачались. Прежний файл такой части остаётся. Ошибка — только если нет ни одной.
+     */
+    private fun fetch(source: Source, onlyMissing: Boolean = false): List<String> {
+        val wanted = source.parts.filter { it.urls.isNotEmpty() && !(onlyMissing && partFile(it).isFile) }
+        if (wanted.isEmpty()) return emptyList()
         listsDir.mkdirs()
+        val errors = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(PARALLEL_DOWNLOADS, wanted.size))
+        try {
+            wanted.map { part ->
+                pool.submit(Runnable {
+                    runCatching { download(part) }.onFailure { errors[part.name] = it.message.orEmpty() }
+                })
+            }.forEach { it.get() }
+        } finally {
+            pool.shutdownNow()
+        }
+        if (!isReady(source)) {
+            throw java.io.IOException("Не удалось загрузить «${source.name}»: ${errors.values.firstOrNull().orEmpty()}")
+        }
+        return wanted.map { it.name }.filter(errors::containsKey)
+    }
+
+    /** Скачивает один файл, приводит его к правилам и атомарно сохраняет. Без общей блокировки. */
+    private fun download(part: Part) {
         var lastError: Exception? = null
-        for (url in source.urls) {
-            val connection = URI.create(url).toURL().openConnection() as HttpURLConnection
+        // Через работающий туннель, а если он не ответил — напрямую.
+        val tunnel = TunnelHttpConnection.route(limit = MAX_DOWNLOAD_BYTES.toInt())
+        val direct = { url: java.net.URL -> url.openConnection() as HttpURLConnection }
+        val routes = if (TunnelManager.running.value) listOf(tunnel, direct) else listOf(direct)
+        for (route in routes) for (url in part.urls) {
+            var connection: HttpURLConnection? = null
             try {
+                connection = route(URI.create(url).toURL())
                 connection.connectTimeout = 12_000
                 connection.readTimeout = 60_000
                 connection.useCaches = false
@@ -471,31 +543,31 @@ internal class AdBlock(private val dir: File) {
                         lines.forEach { line ->
                             bytes += line.length + 1
                             check(bytes <= MAX_DOWNLOAD_BYTES) { "Список слишком большой" }
-                            ListParser.parse(line, source.wildcard)?.let(rules::add)
+                            ListParser.parse(line, part.wildcard)?.let(rules::add)
                         }
                     }
                 }
-                check(rules.size >= MIN_SOURCE_RULES) { "Список ${source.name} неполный (${rules.size} правил)" }
-                check(rules.size <= MAX_SOURCE_RULES) { "Список ${source.name} слишком большой (${rules.size} правил)" }
-                save(source, rules)
+                check(rules.size >= MIN_SOURCE_RULES) { "Список ${part.name} неполный (${rules.size} правил)" }
+                check(rules.size <= MAX_SOURCE_RULES) { "Список ${part.name} слишком большой (${rules.size} правил)" }
+                save(part, rules)
                 return
             } catch (e: java.io.IOException) {
                 lastError = e
             } catch (e: IllegalStateException) {
-                lastError = java.io.IOException(e.message, e)
+                lastError = e
             } finally {
-                connection.disconnect()
+                connection?.disconnect()
             }
         }
-        throw java.io.IOException("Не удалось загрузить ${source.name}: ${lastError?.message.orEmpty()}")
+        throw java.io.IOException(lastError?.message ?: "нет ответа", lastError)
     }
 
-    private fun save(source: Source, rules: Set<String>) {
+    private fun save(part: Part, rules: Set<String>) {
         listsDir.mkdirs()
         val temp = File.createTempFile("adblock-download-", ".tmp", listsDir)
         try {
             temp.writeText(rules.joinToString("\n") + "\n")
-            check(temp.renameTo(sourceFile(source))) { "Не удалось сохранить список ${source.name}" }
+            check(temp.renameTo(partFile(part))) { "Не удалось сохранить список ${part.name}" }
         } finally {
             temp.delete()
         }
@@ -509,27 +581,17 @@ internal class AdBlock(private val dir: File) {
                 val item = arr.optJSONObject(index) ?: return@mapNotNull null
                 val id = item.optString("id")
                 if (!id.startsWith("c-")) return@mapNotNull null
-                val url = item.optString("url")
-                Source(
-                    id = id,
-                    name = item.optString("name", id),
-                    description = item.optString("description"),
-                    kind = Kind.CUSTOM,
-                    urls = if (url.isBlank()) emptyList() else listOf(url),
-                    custom = true,
-                    wildcard = true,
-                )
+                customSource(id, item.optString("name", id), item.optString("description"), item.optString("url"))
             }.toMutableList()
         } ?: mutableListOf()
         val known = (CATALOG.map { it.id } + customLists.map { it.id }).toSet()
         val defaults = CATALOG.filter { it.enabledByDefault }.map { it.id }.toSet()
         val hasSavedEnabled = json.optJSONArray("enabled") != null
         val enabled = json.optJSONArray("enabled")?.let { arr ->
-            (0 until arr.length()).mapNotNull { runCatching { arr.getString(it) }.getOrNull() }
-                .filter { it in known }.toMutableSet()
+            readStrings(arr).map { LEGACY_IDS[it] ?: it }.filter { it in known }.toMutableSet()
         } ?: defaults.toMutableSet()
         val seenDefaults = json.optJSONArray("seenDefaults")?.let { arr ->
-            readStrings(arr).filter { it in known }.toMutableSet()
+            readStrings(arr).map { LEGACY_IDS[it] ?: it }.filter { it in known }.toMutableSet()
         } ?: defaults.toMutableSet()
         if (hasSavedEnabled) {
             // Подключаем только по-настоящему новые источники по умолчанию, появившиеся после обновления;
@@ -547,6 +609,11 @@ internal class AdBlock(private val dir: File) {
             customLists = customLists,
             autoUpdateHours = json.optInt("autoUpdateHours", 0),
             lastAuto = json.optLong("lastAuto", 0L),
+            counts = json.optJSONObject("counts")?.let { map ->
+                map.keys().asSequence().associateWith { map.optInt(it) }.toMutableMap()
+            } ?: mutableMapOf(),
+            // Файл прежней сборки мог содержать лишнее: списки разбирались иначе.
+            stale = json.optBoolean("stale", false) || json.optInt("format", 1) < STATE_FORMAT,
         )
     }
 
@@ -563,6 +630,9 @@ internal class AdBlock(private val dir: File) {
             .put("allow", JSONArray(state.allow))
             .put("autoUpdateHours", state.autoUpdateHours)
             .put("lastAuto", state.lastAuto)
+            .put("counts", JSONObject(state.counts.toMap()))
+            .put("stale", state.stale)
+            .put("format", STATE_FORMAT)
             .put(
                 "customLists",
                 JSONArray(state.customLists.map {
@@ -589,6 +659,10 @@ internal class AdBlock(private val dir: File) {
         val customLists: MutableList<Source>,
         var autoUpdateHours: Int,
         var lastAuto: Long,
+        /** Сколько разных правил в каждом включённом списке. */
+        val counts: MutableMap<String, Int>,
+        /** Файл [active] отстаёт от состояния и должен быть пересобран. */
+        var stale: Boolean,
     )
 
     companion object {
@@ -610,11 +684,13 @@ internal class AdBlock(private val dir: File) {
         }
 
         private const val MIN_SOURCE_RULES = 10
-        private const val MAX_SOURCE_RULES = 250_000
-        private const val MAX_RULES = 400_000
+        private const val MAX_SOURCE_RULES = 300_000
+        private const val MAX_RULES = 600_000
+        private const val PARALLEL_DOWNLOADS = 3
+        private const val STATE_FORMAT = 2
         private const val MAX_CUSTOM = 500
         private const val MAX_CUSTOM_LISTS = 20
-        private const val MAX_DOWNLOAD_BYTES = 24L * 1024 * 1024
+        private const val MAX_DOWNLOAD_BYTES = 32L * 1024 * 1024
 
         private const val RAW = "https://raw.githubusercontent.com"
 
@@ -625,46 +701,76 @@ internal class AdBlock(private val dir: File) {
 
         private fun github(path: String, vararg mirrors: String) = listOf("$RAW/$path") + mirrors.toList()
 
-        /** Встроенный каталог. Идентификаторы первых пяти списков совпадают с прежними версиями. */
+        private fun hagezi(name: String) = github(
+            "hagezi/dns-blocklists/main/wildcard/$name-onlydomains.txt",
+            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/$name-onlydomains.txt",
+        )
+
+        private fun adguard(file: String, id: Int) = github(
+            "AdguardTeam/FiltersRegistry/master/filters/$file/filter.txt",
+            "https://filters.adtidy.org/extension/chromium/filters/$id.txt",
+        )
+
+        /** Каталог: один пункт на вид блокировки, внутри — все его списки сразу. */
         val CATALOG: List<Source> = listOf(
-            Source("ads", "Реклама · MetaCubeX", "category-ads-all — зарубежные рекламные домены",
-                Kind.ADS, geosite("category-ads-all"), enabledByDefault = true, sizeHint = "≈ 0,9 тыс."),
-            Source("trackers", "Трекеры и телеметрия", "category-ads-and-telemetry — реклама + трекеры worldwide",
-                Kind.TRACKERS, geosite("category-ads-and-telemetry"), enabledByDefault = true, sizeHint = "≈ 24 тыс."),
-            Source("telemetry", "Телеметрия", "category-telemetry — домены аналитики и телеметрии",
-                Kind.TRACKERS, geosite("category-telemetry"), sizeHint = "≈ 7 тыс."),
-            Source("ru-ads", "Российская реклама", "category-ru@ads — рекламные домены RU-сегмента",
-                Kind.RUSSIAN, geosite("category-ru@ads"), enabledByDefault = true, sizeHint = "≈ 3 тыс."),
-            Source("ru-telemetry", "Российские трекеры", "category-ru@telemetry — метрики и трекеры RU-сайтов",
-                Kind.RUSSIAN, geosite("category-ru@telemetry"), enabledByDefault = true, sizeHint = "≈ 1 тыс."),
-            Source("adguard-ru", "AdGuard Russian", "Российские рекламные и счётчиковые домены (правила ||домен^)",
-                Kind.RUSSIAN,
-                github("AdguardTeam/FiltersRegistry/master/filters/filter_1_Russian/filter.txt"),
-                sizeHint = "≈ 1 МБ"),
-            Source("adguard-dns", "AdGuard DNS filter", "Крупный фильтр рекламы, трекеров и фишинга для DNS",
-                Kind.ADS,
-                github("AdguardTeam/FiltersRegistry/master/filters/filter_15_DnsFilter/filter.txt"),
-                enabledByDefault = true, sizeHint = "≈ 205 тыс."),
-            Source("hagezi-pro", "HaGeZi Pro", "Реклама, трекеры, аналитика, мошенничество (маски доменов)",
-                Kind.ADS,
-                github("hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt"),
-                wildcard = true, sizeHint = "≈ 5 МБ"),
-            Source("stevenblack", "StevenBlack Unified", "Реклама и вредоносные домены (hosts)",
-                Kind.ADS, github("StevenBlack/hosts/master/hosts"), sizeHint = "≈ 3 МБ"),
-            Source("anudeep", "Anudeep's Blacklist", "Рекламные серверы и трекеры (hosts)",
-                Kind.ADS, github("anudeepND/blacklist/master/adservers.txt"), sizeHint = "≈ 1,3 МБ"),
-            Source("ph00lt0", "ph00lt0 Blocklist", "Статистика, аналитика, брокеры данных, баннеры согласия",
-                Kind.TRACKERS, github("ph00lt0/blocklist/master/blocklist.txt"), sizeHint = "≈ 0,8 МБ"),
-            Source("win-spy", "Телеметрия Windows · MetaCubeX", "win-spy — домены слежки Windows (для ПК за точкой доступа)",
-                Kind.TRACKERS, geosite("win-spy"), sizeHint = "≈ 0,3 тыс."),
-            Source("spy-hosts", "WindowsSpyBlocker", "Слежка Windows и Microsoft (hosts)",
-                Kind.TRACKERS, github("crazy-max/WindowsSpyBlocker/master/data/hosts/spy.txt"), sizeHint = "≈ 350"),
-            Source("smarttv", "Smart-TV телеметрия", "Домены, через которые ТВ отправляют данные и рекламу",
-                Kind.TRACKERS, github("Perflyst/PiHoleBlocklist/master/SmartTV.txt"), sizeHint = "≈ 500"),
-            Source("antimalware", "Anti-Malware (Dandelion Sprout)", "Домены вредоносных и мошеннических сайтов (hosts)",
+            Source(
+                "ads", "Реклама", "Мировая и российская: MetaCubeX, AdGuard, HaGeZi, OISD", Kind.ADS,
+                listOf(
+                    Part("ads", "MetaCubeX", geosite("category-ads-all")),
+                    Part("ru-ads", "MetaCubeX Россия", geosite("category-ru@ads")),
+                    Part("adguard-dns", "AdGuard DNS", adguard("filter_15_DnsFilter", 15)),
+                    Part("adguard-russian", "AdGuard Russian", adguard("filter_1_Russian", 1)),
+                    Part("adguard-mobile", "AdGuard Mobile", adguard("filter_11_Mobile", 11)),
+                    Part("hagezi-pro", "HaGeZi Pro", hagezi("pro"), wildcard = true),
+                    Part(
+                        "oisd-small", "OISD",
+                        github("sjhgvr/oisd/main/domainswild2_small.txt", "https://small.oisd.nl/domainswild2"),
+                        wildcard = true,
+                    ),
+                ),
+                enabledByDefault = true,
+            ),
+            Source(
+                "trackers", "Трекеры и телеметрия",
+                "Счётчики, аналитика, слежка сайтов, Windows, телефонов и ТВ: MetaCubeX, AdGuard, HaGeZi", Kind.TRACKERS,
+                listOf(
+                    Part("trackers", "MetaCubeX", geosite("category-ads-and-telemetry")),
+                    Part("telemetry", "MetaCubeX телеметрия", geosite("category-telemetry")),
+                    Part("public-tracker", "MetaCubeX трекеры", geosite("category-public-tracker")),
+                    Part("ru-telemetry", "MetaCubeX Россия", geosite("category-ru@telemetry")),
+                    Part("win-spy", "MetaCubeX Windows", geosite("win-spy")),
+                    Part("adguard-spyware", "AdGuard Tracking", adguard("filter_3_Spyware", 3)),
+                    Part("spy-hosts", "WindowsSpyBlocker", github("crazy-max/WindowsSpyBlocker/master/data/hosts/spy.txt")),
+                    Part("smarttv", "Smart TV", github("Perflyst/PiHoleBlocklist/master/SmartTV.txt")),
+                    Part("android-tracking", "Android", github("Perflyst/PiHoleBlocklist/master/android-tracking.txt")),
+                ) + listOf(
+                    "samsung" to "Samsung", "xiaomi" to "Xiaomi", "huawei" to "Huawei", "oppo-realme" to "OnePlus, OPPO, realme",
+                    "vivo" to "vivo", "apple" to "Apple", "tiktok" to "TikTok", "amazon" to "Amazon",
+                    "winoffice" to "Windows и Office", "lgwebos" to "LG TV", "roku" to "Roku",
+                ).map { (id, name) -> Part("native-$id", name, hagezi("native.$id"), wildcard = true) },
+                enabledByDefault = true,
+            ),
+            Source(
+                "malware", "Вирусы и мошенники", "Вредоносные, фишинговые и поддельные сайты: HaGeZi, Dandelion Sprout",
                 Kind.MALWARE,
-                github("DandelionSprout/adfilt/master/Alternate%20versions%20Anti-Malware%20List/AntiMalwareHosts.txt"),
-                sizeHint = "≈ 0,4 МБ"),
+                listOf(
+                    Part("threat", "HaGeZi Threat", hagezi("tif.mini"), wildcard = true),
+                    Part("fake", "HaGeZi Fake", hagezi("fake"), wildcard = true),
+                    Part(
+                        "antimalware", "Anti-Malware",
+                        github("DandelionSprout/adfilt/master/Alternate%20versions%20Anti-Malware%20List/AntiMalwareHosts.txt"),
+                    ),
+                ),
+            ),
+        )
+
+        /** Прежние отдельные списки → общий пункт, в который они вошли. */
+        private val LEGACY_IDS = mapOf(
+            "ru-ads" to "ads", "adguard-ru" to "ads", "adguard-dns" to "ads", "hagezi-pro" to "ads",
+            "stevenblack" to "ads", "anudeep" to "ads",
+            "telemetry" to "trackers", "ru-telemetry" to "trackers", "ph00lt0" to "trackers", "win-spy" to "trackers",
+            "spy-hosts" to "trackers", "smarttv" to "trackers",
+            "antimalware" to "malware",
         )
     }
 }

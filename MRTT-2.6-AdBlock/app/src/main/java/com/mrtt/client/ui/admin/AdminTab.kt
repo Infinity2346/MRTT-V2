@@ -2,6 +2,7 @@ package com.mrtt.client.ui
 
 import android.content.Context
 import com.mrtt.client.BINDING_PORT
+import com.mrtt.client.sortServices
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -793,13 +794,6 @@ private fun AdminPasswordCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (accounts.isNotEmpty()) {
-                        BoundAccountDot(
-                            size = 14.dp,
-                            description = "Привязан аккаунт ${formatBoundProviders(accounts.keys)}",
-                            modifier = Modifier.padding(end = 6.dp),
-                        )
-                    }
                     Text(
                         titleText,
                         style = MaterialTheme.typography.titleMedium,
@@ -825,25 +819,13 @@ private fun AdminPasswordCard(
             }
         }
 
-        // Настройки конфига отдельными строками на всю ширину: ничего не обрезается.
-        val emptyAccountLabel = if (bindingsLoaded) "нет" else "…"
-        val vkNames = accounts["vk"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccountLabel }
-        val maxNames = accounts["max"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccountLabel }
-        val okNames = accounts["ok"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccountLabel }
-        Row(Modifier.fillMaxWidth()) {
-            InfoStat(label = "Аккаунты VK", value = vkNames, modifier = Modifier.weight(1f))
-            InfoStat(label = "Аккаунты MAX", value = maxNames, modifier = Modifier.weight(1f))
-        }
-        if (accounts["ok"].orEmpty().isNotEmpty() || defaultProvider == "ok") {
-            Row(Modifier.fillMaxWidth()) {
-                InfoStat(label = "Аккаунты OK (Beta)", value = okNames, modifier = Modifier.weight(1f))
-                if (defaultProvider.isNotEmpty()) {
-                    InfoStat(label = "Транспорт", value = formatProviderLabel(defaultProvider), modifier = Modifier.weight(1f))
-                }
-            }
-        } else if (accounts.isNotEmpty() && isMultiProvider(defaultProvider)) {
-            Row(Modifier.fillMaxWidth()) {
-                InfoStat(label = "Транспорт", value = formatProviderLabel(defaultProvider), modifier = Modifier.weight(1f))
+        val bound = accounts.filterValues { it.isNotEmpty() }
+        if (bound.isEmpty()) {
+            InfoStat(label = "Аккаунты", value = if (bindingsLoaded) "не добавлены" else "…")
+        } else {
+            BoundAccountsList(bound, accountLabels)
+            if (bound.size > 1 && isTransportProvider(defaultProvider)) {
+                InfoStat(label = "Транспорт", value = formatProviderLabel(defaultProvider))
             }
         }
         Row(Modifier.fillMaxWidth()) {
@@ -939,6 +921,24 @@ private fun StatusChip(text: String, color: Color) {
             style = MaterialTheme.typography.labelSmall,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
+    }
+}
+
+/** Аккаунты конфига: значок сервиса, сколько добавлено и какие именно. */
+@Composable
+private fun BoundAccountsList(accounts: Map<String, List<String>>, labels: Map<String, String>) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        sortServices(accounts.keys).forEach { provider ->
+            val ids = accounts[provider].orEmpty()
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ProviderIcons(listOf(provider), counts = mapOf(provider to ids.size), size = 22.dp)
+                Text(
+                    ids.joinToString(", ") { displayAccountName(it, labels) },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -1141,38 +1141,9 @@ private fun PasswordDetailsSheet(
 
             InfoStat(label = "Пароль", value = entry.password)
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (accounts.isNotEmpty()) {
-                    BoundAccountDot(size = 12.dp, description = "Привязан аккаунт ${formatBoundProviders(accounts.keys)}")
-                }
-                Text(
-                    when {
-                        accounts.isNotEmpty() -> "Привязанный серверный аккаунт"
-                        bindingsLoaded -> "Серверная привязка: нет"
-                        else -> "Серверная привязка: загрузка…"
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (accounts.isNotEmpty()) MRTTColors.connected else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            val emptyAccount = if (bindingsLoaded) "нет" else "…"
-            val vkDetails = accounts["vk"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccount }
-            val maxDetails = accounts["max"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccount }
-            val okDetails = accounts["ok"].orEmpty().joinToString(", ") { displayAccountName(it, accountLabels) }.ifEmpty { emptyAccount }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                InfoStat(label = "Аккаунты VK", value = vkDetails, modifier = Modifier.weight(1f))
-                InfoStat(label = "Аккаунты MAX", value = maxDetails, modifier = Modifier.weight(1f))
-            }
-            if (accounts["ok"].orEmpty().isNotEmpty() || defaultProvider == "ok") {
-                InfoStat(label = "Аккаунты OK (Beta)", value = okDetails)
-            }
+            val bound = accounts.filterValues { it.isNotEmpty() }
+            if (bound.isEmpty()) InfoStat(label = "Аккаунты", value = if (bindingsLoaded) "не добавлены" else "…")
+            else BoundAccountsList(bound, accountLabels)
             if (accounts.isNotEmpty() && isTransportProvider(defaultProvider)) {
                 InfoStat(label = "Транспорт", value = formatProviderLabel(defaultProvider))
             }

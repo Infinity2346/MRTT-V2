@@ -25,6 +25,8 @@ import com.mrtt.client.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -66,6 +68,10 @@ internal object ServerAccountsCache {
     private val state = MutableStateFlow<Map<String, Entry>>(emptyMap())
 
     fun forServer(serverId: String): Map<String, String>? = state.value[serverId]?.accounts
+
+    /** Сколько аккаунтов каждого сервиса на сервере; null — ещё не читали. */
+    fun counts(serverId: String): kotlinx.coroutines.flow.Flow<Map<String, Int>?> =
+        state.map { all -> all[serverId]?.accounts?.values?.groupingBy { it }?.eachCount() }.distinctUntilChanged()
 
     fun isFresh(serverId: String): Boolean {
         val entry = state.value[serverId] ?: return false
@@ -371,9 +377,9 @@ internal fun ProviderAccountFields(
                         onClick = { tab = provider },
                         modifier = Modifier.weight(1f),
                         shape = CircleShape,
-                        leadingIcon = if (provider == "ok") null else ({
-                            Icon(painterResource(if (provider == "vk") R.drawable.ic_provider_vk else R.drawable.ic_provider_max), null, tint = androidx.compose.ui.graphics.Color.Unspecified)
-                        }),
+                        leadingIcon = {
+                            Icon(painterResource(providerIcon(provider)), null, tint = androidx.compose.ui.graphics.Color.Unspecified)
+                        },
                         label = { Text(chipText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
                 }
@@ -394,12 +400,7 @@ internal fun ProviderAccountFields(
             val shownName = displayAccountName(id, labels)
             if (manage) AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    if (provider == "ok") {
-                        Text("OK", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary, modifier = Modifier.width(24.dp))
-                    } else {
-                        Icon(painterResource(if (provider == "vk") R.drawable.ic_provider_vk else R.drawable.ic_provider_max), null, tint = androidx.compose.ui.graphics.Color.Unspecified)
-                    }
+                    Icon(painterResource(providerIcon(provider)), null, tint = androidx.compose.ui.graphics.Color.Unspecified)
                     Column(Modifier.weight(1f).padding(start = 10.dp)) {
                         Text(shownName, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         val meta = buildList {

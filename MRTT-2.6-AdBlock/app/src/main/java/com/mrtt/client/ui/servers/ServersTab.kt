@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -483,6 +484,20 @@ private fun ServerListScreen(
 
     val servers = loadedServers.orEmpty()
 
+    // Аккаунты каждого сервера читаем один раз: на карточке видно, что и сколько добавлено.
+    LaunchedEffect(servers.map { it.id }) {
+        for (server in servers) {
+            if (ServerAccountsCache.forServer(server.id) != null) continue
+            try {
+                listServerAccounts(context, server)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Сервер выключен или ещё без MRTT: карточка просто остаётся без значков.
+            }
+        }
+    }
+
     var multiSelectMode by rememberSaveable { mutableStateOf(false) }
     var selectedForDeploy by rememberSaveable { mutableStateOf<Set<String>>(emptySet()) }
     var showMultiDeployConfirm by remember { mutableStateOf(false) }
@@ -676,6 +691,10 @@ private fun ServerCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+            val counts by remember(server.id) { ServerAccountsCache.counts(server.id) }.collectAsState(initial = null)
+            counts?.takeIf { it.isNotEmpty() }?.let {
+                ProviderIcons(it.keys, counts = it, size = 20.dp, modifier = Modifier.padding(start = 8.dp))
             }
         }
     }

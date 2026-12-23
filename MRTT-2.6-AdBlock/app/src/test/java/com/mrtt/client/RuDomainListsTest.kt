@@ -1,41 +1,29 @@
 package com.mrtt.client
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RuDomainListsTest {
     @Test
-    fun catalogContainsOnlyRussianPresetsAndNoForeignLists() {
-        assertTrue(RuDomainLists.presets.isNotEmpty())
-        val forbiddenIds = setOf(
-            "google", "youtube", "telegram", "meta", "twitter", "discord",
-            "netflix", "spotify", "tiktok", "openai", "ai", "github",
-            "microsoft", "steam", "social", "foreign-all",
-            "ads", "trackers", "telemetry", "stevenblack", "hagezi-pro",
+    fun commonListKeepsOrderAndDropsSubdomainsBlockedAndForeign() {
+        val list = RuDomainLists.combine(
+            popular = listOf("www.livelib.ru", "m.livelib.ru", "apkpure.com", "seasonvar.ru", "shop.example.com.ru"),
+            others = listOf("cdn.livelib.ru", "zzz-example.ru", "mc.yandex.ru"),
         )
-        for (preset in RuDomainLists.presets) {
-            assertFalse("Forbidden preset id: ${preset.id}", preset.id in forbiddenIds)
-            assertFalse("Raw category-ru should not be used directly", "category-ru" in preset.remoteKeys)
-            assertTrue("Preset ${preset.id} must have seed domains", preset.seedDomains.isNotEmpty())
-        }
-    }
-
-    @Test
-    fun everyBuiltInSeedDomainPassesStrictRussianFilter() {
-        for (preset in RuDomainLists.presets) {
-            for (domain in preset.seedDomains) {
-                assertTrue(
-                    "Preset '${preset.id}' has seed domain rejected by filter: $domain",
-                    RuDomainLists.isStrictlyRussianDomain(domain),
-                )
-            }
+        assertEquals(list.distinct(), list)
+        assertEquals("gosuslugi.ru", list.first())
+        assertTrue("livelib.ru" in list && "example.com.ru" in list && "zzz-example.ru" in list)
+        assertTrue(list.indexOf("livelib.ru") < list.indexOf("zzz-example.ru"))
+        for (domain in listOf("cdn.livelib.ru", "apkpure.com", "seasonvar.ru", "mc.yandex.ru", "esia.gosuslugi.ru")) {
+            assertFalse(domain, domain in list)
         }
     }
 
     @Test
     fun corePresetIncludesMajorRealRussianSitesAndApps() {
-        val core = RuDomainLists.filterRussianDomains(requireNotNull(RuDomainLists.byId("ru-core")).seedDomains)
+        val core = RuDomainLists.builtIn
         val expected = listOf(
             "gosuslugi.ru", "sberbank.ru", "yandex.ru", "ya.ru", "vk.com", "vk.ru",
             "max.ru", "ok.ru", "mail.ru", "tbank.ru", "vtb.ru", "alfabank.ru",
@@ -51,8 +39,7 @@ class RuDomainListsTest {
         // Приоритетные сайты должны идти в начале списка (не теряться при алфавитной сортировке).
         assertTrue(core.indexOf("gosuslugi.ru") < 10)
         assertTrue(core.indexOf("sberbank.ru") < 20)
-        val travel = RuDomainLists.filterRussianDomains(requireNotNull(RuDomainLists.byId("ru-travel")).seedDomains)
-        assertTrue("Travel RU list missing autodoc.ru", "autodoc.ru" in travel)
+        assertTrue("autodoc.ru" in core)
     }
 
     @Test

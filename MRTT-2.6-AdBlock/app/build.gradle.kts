@@ -39,6 +39,9 @@ android {
         targetSdk = 35
         versionCode = 304
         versionName = "2.6.1"
+        // Номер сборки GitHub: версия у сборок одинаковая, а отличать их нужно.
+        val buildNumber = System.getenv("GITHUB_RUN_NUMBER")?.takeIf { it.matches(Regex("[0-9]{1,9}")) } ?: "0"
+        buildConfigField("String", "BUILD_NUMBER", "\"$buildNumber\"")
         buildConfigField("String", "EXPECTED_SIGNER_SHA256", "\"$expectedSignerSha256\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

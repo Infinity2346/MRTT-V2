@@ -32,17 +32,17 @@ func (t *siteRouteTable) set(line string) {
 	t.mu.Lock()
 	changed := t.direct[host] != direct
 	if direct {
-		if len(t.direct) >= 2048 {
+		if len(t.direct) >= 20_000 {
 			clear(t.direct)
 			clear(t.ips)
 		}
 		t.direct[host] = true
 	} else {
 		delete(t.direct, host)
-	}
-	for ip, owner := range t.ips {
-		if owner == host && !direct {
-			delete(t.ips, ip)
+		for ip, owner := range t.ips {
+			if owner == host {
+				delete(t.ips, ip)
+			}
 		}
 	}
 	t.active.Store(len(t.direct) > 0)
@@ -82,7 +82,7 @@ func (t *siteRouteTable) noteAnswer(host string, ips [][4]byte) {
 			delete(t.ips, ip) // адрес общий с сайтом, которому нужен туннель
 			continue
 		}
-		if len(t.ips) >= 8192 {
+		if len(t.ips) >= 32_768 {
 			clear(t.ips)
 		}
 		t.ips[ip] = owner

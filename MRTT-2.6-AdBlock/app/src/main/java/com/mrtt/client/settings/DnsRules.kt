@@ -22,6 +22,8 @@ internal class DnsRules(
         return domain in exact || inSuffixSet(suffix, domain)
     }
 
+    fun isAllowed(domain: String): Boolean = allow.isNotEmpty() && inSuffixSet(allow, domain)
+
     /** Какое правило сработало — для проверки домена в интерфейсе. */
     fun explain(rawDomain: String): String? {
         val domain = rawDomain.trim().trimEnd('.').lowercase()
@@ -117,9 +119,13 @@ internal object ListParser {
             return normalize(body.substring(0, caret), suffix = true)
         }
 
-        // Комментарий после правила
+        // Комментарий после правила. «site.ru##.banner» — не комментарий, а правило для
+        // оформления страницы: весь сайт из-за него закрывать нельзя.
         val hash = line.indexOf('#')
-        if (hash > 0) line = line.substring(0, hash).trim()
+        if (hash > 0) {
+            if (!line[hash - 1].isWhitespace()) return null
+            line = line.substring(0, hash).trim()
+        }
 
         // hosts: «0.0.0.0 example.com»
         val tokens = line.split(' ', '\t').filter { it.isNotEmpty() }

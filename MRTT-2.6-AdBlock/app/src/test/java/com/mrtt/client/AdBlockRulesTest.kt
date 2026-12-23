@@ -23,6 +23,11 @@ class AdBlockRulesTest {
         assertEquals("+.clash.example", ListParser.parse("DOMAIN-SUFFIX,clash.example"))
         assertNull(ListParser.parse("# comment"))
         assertNull(ListParser.parse("1.2.3.4"))
+        assertEquals("ads.example.com", ListParser.parse("0.0.0.0 ads.example.com # реклама"))
+        // Правила оформления страницы не должны закрывать весь сайт.
+        for (line in listOf("mail.ru##.banner", "dzen.ru#@#.ad", "ya.ru#$#body { margin: 0 }", "ok.ru#%#window.a = 1")) {
+            assertNull(line, ListParser.parse(line))
+        }
     }
 
     @Test
@@ -94,11 +99,32 @@ class AdBlockRulesTest {
         val dir = Files.createTempDirectory("adblock-def-").toFile()
         try {
             val ab = AdBlock(dir)
-            assertTrue(ab.status().sources.first { it.source.id == "adguard-dns" }.enabled)
-            ab.setSource("adguard-dns", false)
+            assertTrue(ab.status().sources.first { it.source.id == "trackers" }.enabled)
+            ab.setSource("trackers", false)
             val reloaded = AdBlock(dir).status()
-            assertFalse(reloaded.sources.first { it.source.id == "adguard-dns" }.enabled)
+            assertFalse(reloaded.sources.first { it.source.id == "trackers" }.enabled)
             assertFalse(reloaded.enabled)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun oldSeparateListsMoveIntoOneEntryPerKind() {
+        val dir = Files.createTempDirectory("adblock-migrate-").toFile()
+        try {
+            File(dir, "adblock.state.json").writeText(
+                """{"master":true,"enabled":["ru-ads","smarttv"],"seenDefaults":["ads","trackers","ru-ads","adguard-dns"]}""",
+            )
+            val lists = File(dir, "adblock-lists").apply { mkdirs() }
+            File(lists, "ads.list").writeText("+.ads.example\nx.ads.example\nlone.example\n")
+            File(lists, "ru-ads.list").writeText("+.ads.example\n+.y.ads.example\n")
+            val ab = AdBlock(dir)
+            assertEquals(setOf("ads", "trackers"), ab.status().sources.filter { it.enabled }.map { it.source.id }.toSet())
+            // Файл прежней сборки собирается заново: один раз и без повторов.
+            assertTrue(ab.syncAndCheckEnabled())
+            assertEquals(listOf("+.ads.example", "lone.example"), ab.active.readLines())
+            assertTrue(ab.verdict("x.ads.example").blocked)
         } finally {
             dir.deleteRecursively()
         }

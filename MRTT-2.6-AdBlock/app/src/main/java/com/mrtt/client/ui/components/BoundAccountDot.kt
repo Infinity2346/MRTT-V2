@@ -7,18 +7,29 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.MRTTColors
+import com.mrtt.client.R
+import com.mrtt.client.sortServices
+import com.mrtt.client.transportProviderTitle
 
 /**
  * Светящаяся точка-индикатор: отображается только на конфигах и подписках с привязанным аккаунтом.
@@ -69,6 +80,40 @@ internal fun BoundAccountDot(
             center = Offset(center.x - coreRadius * 0.28f, center.y - coreRadius * 0.28f),
         )
     }
+}
+
+/**
+ * Значки привязанных сервисов: VK, MAX, OK. Рядом — сколько аккаунтов добавлено,
+ * если это известно ([counts]).
+ */
+@Composable
+internal fun ProviderIcons(
+    providers: Collection<String>,
+    modifier: Modifier = Modifier,
+    counts: Map<String, Int> = emptyMap(),
+    size: Dp = 18.dp,
+) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        sortServices(providers).forEach { provider ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Icon(
+                    painterResource(providerIcon(provider)),
+                    contentDescription = transportProviderTitle(provider),
+                    tint = Color.Unspecified,
+                    modifier = Modifier.size(size),
+                )
+                counts[provider]?.let {
+                    Text("$it", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+internal fun providerIcon(provider: String): Int = when (provider) {
+    "max" -> R.drawable.ic_provider_max
+    "ok" -> R.drawable.ic_provider_ok
+    else -> R.drawable.ic_provider_vk
 }
 
 internal fun formatBoundProviders(providers: Collection<String>): String =

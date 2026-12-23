@@ -335,10 +335,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (boundAccounts.isNotEmpty()) {
-                                BoundAccountDot(
-                                    size = 13.dp,
-                                    description = "Привязан аккаунт ${formatBoundProviders(boundAccounts.keys)}",
-                                )
+                                ProviderIcons(boundAccounts.keys, counts = boundAccounts.mapValues { it.value.size })
                             }
                             Text(
                                 subscription.name,
@@ -696,7 +693,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (allBoundAccounts.isNotEmpty()) {
-                        BoundAccountDot(size = 14.dp, description = "Привязан аккаунт ${formatBoundProviders(allBoundAccounts.keys)}")
+                        ProviderIcons(allBoundAccounts.keys, counts = allBoundAccounts.mapValues { it.value.size })
                     }
                     Text(subscription.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
@@ -709,7 +706,6 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (allBoundAccounts.isNotEmpty()) BoundAccountDot(size = 11.dp)
                         Text(
                             if (allBoundSummary.isNotEmpty()) "Привязка: $allBoundSummary"
                             else if (fragments == null) "Привязка: проверка…"

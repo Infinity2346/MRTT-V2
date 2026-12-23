@@ -217,7 +217,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    BoundAccountDot(size = 12.dp, description = "Привязан аккаунт ${formatBoundProviders(boundProviders)}")
+                    ProviderIcons(boundProviders, size = 16.dp)
                     Text(
                         "Серверная привязка в профиле: ${formatBoundProviders(boundProviders)}",
                         style = MaterialTheme.typography.bodySmall,
@@ -549,7 +549,6 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val wifi by store.stopOnWifi.collectAsStateWithLifecycle(initialValue = false)
-    val logs by store.detailedLogs.collectAsStateWithLifecycle(initialValue = false)
     val switchLogs by store.autoSwitchToLogs.collectAsStateWithLifecycle(initialValue = true)
     val hideAddress by store.hideProfileAddress.collectAsStateWithLifecycle(initialValue = false)
     val probeUrl by store.httpProbeUrl.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_HTTP_PROBE)
@@ -572,7 +571,6 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             }
             MrttToggle("Системные цвета", dynamic) { scope.launch { store.saveDynamicColor(it) } }
             MrttToggle("Автопауза при Wi-Fi", wifi) { scope.launch { store.saveStopOnWifi(it) } }
-            MrttToggle("Подробные логи", logs) { scope.launch { store.saveDetailedLogs(it) } }
             MrttToggle("Открывать логи при подключении", switchLogs) { scope.launch { store.saveAutoSwitchToLogs(it) } }
             MrttToggle("Скрывать адреса профилей", hideAddress) { scope.launch { store.saveHideProfileAddress(it) } }
             SettingsAction("AdBlock", "MetaCubeX") { showAdBlock = true }

@@ -358,7 +358,7 @@ fun MainScreen(
                 if (!adBlock.syncAndCheckEnabled()) {
                     AdBlockVpnService.stop(context)
                 } else {
-                    adBlock.autoUpdateIfStale()
+                    if (!adBlock.autoUpdateIfStale()) adBlock.completeDownloads()
                 }
             }
         }
@@ -539,7 +539,7 @@ fun MainScreen(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("MRTT", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
-                        Text(currentVersion, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("$currentVersion · сборка ${BuildConfig.BUILD_NUMBER}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     DeploymentStatusButton()
                     IconButton(modifier = Modifier.size(38.dp), enabled = !checkingUpdate, onClick = {

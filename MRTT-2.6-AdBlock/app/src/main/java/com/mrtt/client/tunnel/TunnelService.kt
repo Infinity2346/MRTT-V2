@@ -150,7 +150,6 @@ class TunnelService : Service() {
                             nativeSrtp = store.nativeSrtpMode.first(),
                             turnTransport = store.turnTransport.first(),
                             turnHosts = store.turnHosts.first(),
-                            detailedLogs = store.detailedLogs.first(),
                             diagKey = connection.diagKey,
                             diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
                         )
@@ -261,7 +260,6 @@ class TunnelService : Service() {
                     nativeSrtp = store.nativeSrtpMode.first(),
                     turnTransport = store.turnTransport.first(),
                     turnHosts = store.turnHosts.first(),
-                    detailedLogs = store.detailedLogs.first(),
                     diagKey = connection.diagKey,
                     diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
                 )

@@ -293,6 +293,7 @@ internal class GeoDatabases(context: Context) {
 
     companion object {
         const val MAX_BYTES = 128 * 1024 * 1024
+        const val RUSSIAN_IPS_ID = "metacubex-geoip-ru"
         private val ALLOWED_ENTRY_HOSTS = setOf(
             "github.com",
             "raw.githubusercontent.com",
@@ -305,7 +306,7 @@ internal class GeoDatabases(context: Context) {
         private val tagCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Set<String>>>()
         private val defaults = listOf(
             GeoSource(
-                id = "metacubex-geoip-ru",
+                id = RUSSIAN_IPS_ID,
                 name = "MetaCubeX · geoip-ru",
                 kind = GeoKind.IP,
                 url = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/ru.list",

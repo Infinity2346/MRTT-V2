@@ -44,7 +44,9 @@ data class LogEntry(
 internal const val SITE_DNS_ADDRESS = "198.18.0.53"
 
 private val ROUTINE_GO_TAGS = listOf("[DNS]", "[РЕКЛАМА]", "[МАРШРУТ]", "[МАЯК]")
-private const val ROUTINE_LOG_LINES = 12
+
+/** Подробности работающего туннеля: на экране журнала не нужны, целиком уходят в файл. */
+private val QUIET_WHEN_CONNECTED = listOf("err_", "general_error_", "turn_", "wrap_timeout_", "binding_turn_allocate", "creds_", "wrap_status", "tunnel_http")
 
 object TunnelManager {
     // 100% защита от утечек: единый управляемый глобальный Scope
@@ -53,14 +55,12 @@ object TunnelManager {
     @Volatile private var process: Process? = null
     private var readerJob: Job? = null
     private var watchdogJob: Job? = null
-    private var detailedLogsJob: Job? = null
+    private var pipelineSettingJob: Job? = null
     
     /** Текущий запуск идёт через VK Teams (без ссылок и аккаунта VK). */
     @Volatile
     private var teamsActive = false
 
-    @Volatile
-    private var isDetailedLogsEnabled = false
     @Volatile
     private var isConnectionPipelineEnabled = true
 
@@ -278,7 +278,10 @@ object TunnelManager {
     }
 
     fun addVkAuthLog(message: String, isError: Boolean = false, verbose: Boolean = false) {
-        if (verbose && !isDetailedLogsEnabled && !isError) return
+        if (verbose && !isError) {
+            GoJournal.add("[VK Auth] $message")
+            return
+        }
         val key = "vk_auth_dbg_${message.hashCode()}_${System.nanoTime()}"
         updateLog(key, "[VK Auth] $message", 5, isError)
     }
@@ -293,18 +296,14 @@ object TunnelManager {
      * с предыдущей: нужна полная последовательность шагов для разбора отказов
      * на конкретных устройствах/версиях Android, а не только последний шаг.
      *
-     * В обычном (не подробном) режиме в UI-лог НЕ идёт вообще — иначе экран
-     * логов забивается десятками уникальных строк на каждое подключение
-     * (ключ включает System.nanoTime(), так что дедупликация updateLog их
-     * никогда не схлопывает). Каждый вызывающий (RawTunEngine/RawTunVpnService/
-     * TunFdBridge) уже пишет то же сообщение напрямую в android.util.Log
-     * отдельно от этого метода — так что для logcat/кнопки "Поделиться" эти
-     * строки всё равно доступны независимо от режима. isError всегда
-     * показываем — реальная ошибка должна быть видна сразу, не только при
-     * включённом подробном режиме.
+     * На экран идут только ошибки, остальное — в подробный журнал: он уходит в файл
+     * кнопкой «Поделиться».
      */
     fun addRawDiagLog(message: String, isError: Boolean = false) {
-        if (!isDetailedLogsEnabled && !isError) return
+        if (!isError) {
+            GoJournal.add("[RAW-DIAG] $message")
+            return
+        }
         val key = "raw_diag_${message.hashCode()}_${System.nanoTime()}"
         updateLog(key, "[RAW-DIAG ${formatRawDiagTime()}] $message", 3, isError)
     }
@@ -326,7 +325,19 @@ object TunnelManager {
         )
     }
 
+    /**
+     * На экране только главное: этапы подключения, важные события и ошибки, из-за которых
+     * туннель не работает. Пока воркеры работают, сбой одного из них чинится сам.
+     */
+    private fun isForScreen(key: String, message: String): Boolean =
+        ROUTINE_GO_TAGS.none { message.startsWith(it) } &&
+            (activeWorkers.value <= 0 || QUIET_WHEN_CONNECTED.none { key.startsWith(it) })
+
     private fun updateLog(key: String, message: String, priority: Int, isError: Boolean = false) {
+        if (!isForScreen(key, message)) {
+            GoJournal.add(message)
+            return
+        }
         if (isError) {
             val list = logs.value
             if (list.none { it.key == key }) {
@@ -382,13 +393,8 @@ object TunnelManager {
             stats.value = "Подключение…"
             trafficRates.value = emptyList()
             
-            detailedLogsJob?.cancel()
-            detailedLogsJob = scope.launch {
-                launch {
-                    SettingsStore(appContext).detailedLogs.collect {
-                        isDetailedLogsEnabled = it
-                    }
-                }
+            pipelineSettingJob?.cancel()
+            pipelineSettingJob = scope.launch {
                 launch {
                     SettingsStore(appContext).connectionPipelineEnabled.collect { enabled ->
                         isConnectionPipelineEnabled = enabled
@@ -432,9 +438,6 @@ object TunnelManager {
                 // иначе новый старт может поднять Raw поверх ещё не
                 // до конца погашенного предыдущего интерфейса.
                 stopJob?.join()
-                isDetailedLogsEnabled = runCatching {
-                    SettingsStore(appContext).detailedLogs.first()
-                }.getOrDefault(false)
                 if (!isSwitching) {
                     isConnectionPipelineEnabled = runCatching {
                         SettingsStore(appContext).connectionPipelineEnabled.first()
@@ -1026,7 +1029,6 @@ object TunnelManager {
             try {
                 var lastResetTime = System.currentTimeMillis()
                 var lastBindingAllocateLog = -20_000L
-                val routineLogCounters = HashMap<String, Int>()
                 val turnStatusCode = Regex("""\berror\s+([345]\d{2})\b""", RegexOption.IGNORE_CASE)
 
                 reader.forEachLine { line ->
@@ -1058,14 +1060,10 @@ object TunnelManager {
                         onDiagnosticsEvent(lineTrim)
                         return@forEachLine
                     }
-                    // Решения Go о DNS, рекламе, маршрутах и маяке. Показываем всегда и до
-                    // эвристик ниже: «timeout» одного сайта не значит, что пропала сеть.
-                    ROUTINE_GO_TAGS.firstOrNull { lineTrim.startsWith(it) }?.let { tag ->
-                        // Последние строки каждого вида: журнал на экране короткий,
-                        // полный с временем уходит кнопкой «Поделиться».
-                        val slot = (routineLogCounters[tag] ?: 0) % ROUTINE_LOG_LINES
-                        routineLogCounters[tag] = slot + 1
-                        updateLog("go_$tag${slot.toString().padStart(2, '0')}", lineTrim, 4, false)
+                    // Решения Go о DNS, рекламе, маршрутах и маяке остаются в подробном журнале
+                    // (GoJournal). Разбираем до эвристик ниже: «timeout» одного сайта не
+                    // значит, что пропала сеть.
+                    if (ROUTINE_GO_TAGS.any { lineTrim.startsWith(it) }) {
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("DNS_OWNER|")) {
@@ -1326,7 +1324,7 @@ object TunnelManager {
                                     return@forEachLine
                                 }
                             }
-                            lineTrim.contains("connection refused", true) || lineTrim.contains("timeout", true) -> {
+                            activeWorkers.value <= 0 && (lineTrim.contains("connection refused", true) || lineTrim.contains("timeout", true)) -> {
                                 // Огромный лимит, потому что каждый воркер кидает эту ошибку при смене сети
                                 refusedCount++
                                 if (refusedCount >= 400) {
@@ -1366,7 +1364,14 @@ object TunnelManager {
                         val match = Regex("Активных:\\s*(\\d+)").find(msg)
                         if (match != null) {
                             val active = match.groupValues[1].toIntOrNull() ?: 0
+                            val justConnected = active > 0 && activeWorkers.value <= 0
                             activeWorkers.value = active
+                            if (justConnected) {
+                                // Туннель заработал: ошибки попыток, которые к нему привели, уже не важны.
+                                logs.update { list ->
+                                    list.filterNot { it.isError && QUIET_WHEN_CONNECTED.any(it.key::startsWith) }
+                                }
+                            }
                             if (active > 0) {
                                 lastActiveAtMs = now
                                 sessionEverActive = true
@@ -1409,7 +1414,7 @@ object TunnelManager {
                             lastUplinkMb = uplinkMb
                         }
 
-                        updateLog("stats", "[СТАТИСТИКА] $payload", 3, false)
+                        updateLog("stats", "[СТАТИСТИКА] $msg", 3, false)
                         return@forEachLine
                     }
 
@@ -1673,13 +1678,8 @@ object TunnelManager {
                         updateLog("socks_error", lineTrim, 99, true)
                         return@forEachLine
                     } else if (lineTrim.isNotEmpty() && !lineTrim.contains("ВОРКЕР") && !lineTrim.contains("ПИНГ") && !lineTrim.contains("Байт/сек")) {
-                        // Если строка вообще ни подо что не подошла (например, panic или linker error)
-                        // [RAW-DIAG] из go_client (см. rawDiagf в go_client/raw_diag.go) — в обычном
-                        // (не подробном) режиме в UI-лог НЕ идут, только в logcat (см. ниже), иначе
-                        // экран логов забивается десятками технических строк на каждое подключение.
-                        // Реальный "немой зависон" всё равно будет виден: recvTunFD/readLoop таймауты
-                        // в итоге приводят к isError-строкам (FATAL_AUTH, таймауты пайплайна и т.п.),
-                        // которые показываются всегда независимо от режима.
+                        // Остальное видно только в подробном журнале. Диагностику [RAW-DIAG]
+                        // дублируем в logcat: её сопоставляют со строками Android.
                         val isRawDiag = lineTrim.contains("[RAW-DIAG")
                         if (isRawDiag) {
                             // go_client's stdout не идёт через android.util.Log сам по
@@ -1687,9 +1687,6 @@ object TunnelManager {
                             // только в UI-логе приложения, но не в реальном logcat,
                             // который тянет кнопка "Поделиться" на экране логов.
                             if (isError) android.util.Log.w("Go", lineTrim) else android.util.Log.i("Go", lineTrim)
-                        }
-                        if (isDetailedLogsEnabled || isError) {
-                            updateLog("go_unhandled_${lineTrim.hashCode()}", "[Go] $lineTrim", 3, isError)
                         }
                     }
                 }
@@ -2444,7 +2441,7 @@ object TunnelManager {
                 .filter { !BypassRoutes.isAddressRule(it) && GeoDatabases.kindOf(it) == null }
                 .map { it.trim().lowercase().removePrefix("*.") }
                 .distinct()
-                .take(2_000)
+                .take(10_000)
         }.getOrDefault(emptyList())
         if (domains.isEmpty()) return
         domains.forEach { writeGoCommand("SITE_ROUTE|$it|direct|saved") }
@@ -2674,8 +2671,7 @@ object TunnelManager {
             appendLine("DNS: ${p.goDnsArg}")
             appendLine("Без DTLS: ${p.noDtls}")
             appendLine("TURN-транспорт: ${p.turnTransport}")
-            appendLine("Свои TURN-адреса: ${p.turnHosts.ifBlank { "нет" }}")
-            append("Подробные логи: ${p.detailedLogs}")
+            append("Свои TURN-адреса: ${p.turnHosts.ifBlank { "нет" }}")
         }
     }
 
@@ -2960,7 +2956,6 @@ data class TunnelParams(
     val turnTransport: String = SettingsStore.TURN_TRANSPORT_UDP,
     /** Свои TURN-адреса вместо адресов VK (IP или IP:порт через запятую), пусто — адреса VK. */
     val turnHosts: String = "",
-    val detailedLogs: Boolean = false,
     /** Ключ диагностики сервера (dk= из ссылки), пусто — нет. */
     val diagKey: String = "",
     /** Порты сервера для проверки: "dtls=56000,direct=56002,raw=56003". */

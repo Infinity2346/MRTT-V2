@@ -433,7 +433,7 @@ internal fun MrttProfiles(
                             modifier = Modifier.padding(top = 4.dp),
                         ) {
                             if (bound.isNotEmpty()) {
-                                BoundAccountDot(size = 12.dp, description = "Привязан аккаунт ${formatBoundProviders(bound)}")
+                                ProviderIcons(bound, size = 16.dp)
                             }
                             Text(
                                 if (bound.isNotEmpty()) "Серверная привязка: ${formatBoundProviders(bound)}"
@@ -554,10 +554,7 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, boundPro
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (boundProviders.isNotEmpty()) {
-                        BoundAccountDot(
-                            size = 12.dp,
-                            description = "Привязан аккаунт ${formatBoundProviders(boundProviders)}",
-                        )
+                        ProviderIcons(boundProviders, size = 16.dp)
                     }
                     Text(
                         profile.name,
@@ -566,15 +563,6 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, boundPro
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (boundProviders.isNotEmpty()) {
-                        Text(
-                            formatBoundProviders(boundProviders),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MRTTColors.connected,
-                            maxLines = 1,
-                        )
-                    }
                 }
                 Text(
                     if (hideAddress && android.os.Build.VERSION.SDK_INT < 31) "••••••••" else profile.peer,

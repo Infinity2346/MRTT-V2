@@ -401,7 +401,12 @@ func WorkerGroup(
 			u, p, urls, refreshErr = GetCreds(ctx, hash, credStreamID)
 		}
 		if refreshErr != nil {
-			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
+			if reason == plannedCredsRefresh {
+				// Работающие потоки держатся на прежних кредах, повтор — через 10 минут.
+				log.Printf("[ГРУППА #%d] Плановое обновление кредов отложено, работаем на прежних: %v", groupID, refreshErr)
+			} else {
+				log.Printf("[TURN] Не удалось обновить креды (причина: %s): %v", reason, refreshErr)
+			}
 			return false
 		}
 
@@ -410,7 +415,7 @@ func WorkerGroup(
 		credsMu.Unlock()
 		lastCredRefresh.Store(time.Now().Unix())
 		if reason != "TURN quota" {
-			log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
+			log.Printf("[ГРУППА #%d] Креды обновлены (причина: %s), адресов TURN: %d", groupID, reason, len(urls))
 		}
 		return true
 	}
@@ -424,7 +429,7 @@ func WorkerGroup(
 			for {
 				select {
 				case <-ticker.C:
-					refreshCreds("плановая проверка привязки")
+					refreshCreds(plannedCredsRefresh)
 				case <-ctx.Done():
 					return
 				case <-done:
@@ -629,8 +634,13 @@ func WorkerGroup(
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN allocation error")
 					} else {
-						log.Printf("[ВОРКЕР #%d] %s, звонок %d. Ошибка (попытка %d): %s", wid,
-							workerServiceName(credsSnapshot.Service), credsSnapshot.CallSlot, attempt, errStr)
+						// Один поток упал рядом с живыми — рабочий момент, он вернётся сам.
+						what := "Ошибка"
+						if stats != nil && stats.ActiveConnections.Load() > 0 {
+							what = "Переподключение"
+						}
+						log.Printf("[ВОРКЕР #%d] %s, звонок %d. %s (попытка %d): %s", wid,
+							workerServiceName(credsSnapshot.Service), credsSnapshot.CallSlot, what, attempt, errStr)
 					}
 
 					// «error 29» (лимит запросов VK) и «cannot create socket» (TURN
@@ -725,6 +735,8 @@ func normalizeVKJoinHash(input string) string {
 	}
 	return strings.Trim(strings.TrimSpace(s), "/")
 }
+
+const plannedCredsRefresh = "плановая проверка"
 
 // TurnParams — конфигурация TURN
 type TurnParams struct {

@@ -69,6 +69,7 @@ import com.mrtt.client.AdBlock
 import com.mrtt.client.AppModes
 import com.mrtt.client.AppRouting
 import com.mrtt.client.BypassRoutes
+import com.mrtt.client.GeoDatabases
 import com.mrtt.client.BypassShare
 import com.mrtt.client.LocalAdBlock
 import com.mrtt.client.SettingsStore
@@ -245,7 +246,9 @@ object AppCache {
     }
 }
 
-private enum class ExceptionsPane { Overview, Routes, Apps }
+private enum class ExceptionsPane { Overview, Routes, Addresses, Apps }
+
+private const val RUSSIAN_IPS_RULE = "geoip:ru"
 
 private val BypassCardShape = RoundedCornerShape(24.dp)
 private val BypassControlShape = RoundedCornerShape(14.dp)
@@ -310,9 +313,22 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
         val domains = BypassRoutes.parseRules(if (routeWhitelist) savedDomainWhitelist else savedDomainBlacklist)
         BypassRoutes.limitRules(addresses + domains)
     }
+    var bypassBusy by remember { mutableStateOf(false) }
+    val addressPane = pane == ExceptionsPane.Addresses
+    val paneRules = remember(bypassRules, addressPane) {
+        bypassRules.filter { BypassRoutes.isAddressRule(it) == addressPane }
+    }
+    val hasRussianIps = remember(bypassRules) { bypassRules.any { it.equals(RUSSIAN_IPS_RULE, ignoreCase = true) } }
+    var russianSubnets by remember { mutableIntStateOf(0) }
+    LaunchedEffect(hasRussianIps, addressPane, bypassBusy) {
+        if (hasRussianIps && addressPane && !bypassBusy) {
+            russianSubnets = withContext(Dispatchers.IO) {
+                runCatching { GeoDatabases(context).entries(RUSSIAN_IPS_RULE, 65_536, truncate = true).size }.getOrDefault(0)
+            }
+        }
+    }
     var newRule by remember { mutableStateOf("") }
     var bypassHint by remember { mutableStateOf<String?>(null) }
-    var bypassBusy by remember { mutableStateOf(false) }
     var shareBusy by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showRuDialog by remember { mutableStateOf(false) }
@@ -346,8 +362,8 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                 bypassHint = when {
                     capped.isEmpty() -> null
                     limitNote != null -> limitNote
-                    isRawTunMode && tunnelRunning -> "Список сохранён и применится при следующем подключении"
-                    else -> "Список сохранён; домены будут разрешены при подключении"
+                    isRawTunMode && tunnelRunning -> "Сохранено. Применится при следующем подключении"
+                    else -> "Сохранено"
                 }
             } catch (e: Exception) {
                 bypassHint = "Ошибка: ${e.message}"
@@ -371,6 +387,40 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
         }
         newRule = ""
         persistBypass(bypassRules + rule)
+    }
+
+    /** Скачивает свежую базу российских IP и ставит её в список «мимо VPN». */
+    fun addRussianIps() {
+        if (bypassBusy) return
+        scope.launch {
+            bypassBusy = true
+            bypassHint = "Скачиваю IP российских сайтов…"
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    val geo = GeoDatabases(context)
+                    val source = geo.sources().first { it.id == GeoDatabases.RUSSIAN_IPS_ID }
+                    // Нет сети, но база уже скачана — работаем с ней.
+                    runCatching { geo.update(source) }.onFailure { error ->
+                        if (error is kotlinx.coroutines.CancellationException || !geo.installed(source)) throw error
+                    }
+                    geo.entries(RUSSIAN_IPS_RULE, 65_536, truncate = true).size
+                }
+                val saved = BypassRoutes.parseRules(settingsStore.bypassRoutes.first())
+                if (saved.none { it.equals(RUSSIAN_IPS_RULE, ignoreCase = true) }) {
+                    settingsStore.saveBypassRoutes((listOf(RUSSIAN_IPS_RULE) + saved).joinToString("\n"))
+                }
+                if (addressWhitelist) settingsStore.saveAddressWhitelist(false)
+                russianSubnets = count
+                bypassHint = "IP России скачаны: подсетей $count. Идут мимо VPN" +
+                    if (tunnelRunning) " после переподключения" else ""
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                bypassHint = "Не удалось скачать IP России: ${e.message}"
+            } finally {
+                bypassBusy = false
+            }
+        }
     }
 
     fun removeBypassRule(rule: String) {
@@ -591,10 +641,17 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
             apps = primaryApps,
             extraModeApps = extraModeApps,
             domains = bypassRules.count { !BypassRoutes.isAddressRule(it) },
-            addresses = bypassRules.count { BypassRoutes.isAddressRule(it) },
+            addresses = bypassRules.count { BypassRoutes.isAddressRule(it) }.let { count ->
+                when {
+                    !hasRussianIps -> "$count"
+                    count > 1 -> "IP России и ещё ${count - 1}"
+                    else -> "IP России"
+                }
+            },
             busy = shareBusy || bypassBusy,
             onApps = { pane = ExceptionsPane.Apps },
-            onRoutes = { pane = ExceptionsPane.Routes },
+            onRoutes = { bypassHint = null; newRule = ""; pane = ExceptionsPane.Routes },
+            onAddresses = { bypassHint = null; newRule = ""; pane = ExceptionsPane.Addresses },
             onExport = { showExportDialog = true },
             onImport = { importLauncher.launch("*/*") },
         )
@@ -613,7 +670,11 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад к маршрутам")
             }
             Text(
-                if (pane == ExceptionsPane.Apps) "Приложения" else "Домены и адреса",
+                when (pane) {
+                    ExceptionsPane.Apps -> "Приложения"
+                    ExceptionsPane.Addresses -> "IP-адреса"
+                    else -> "Домены"
+                },
                 style = MaterialTheme.typography.headlineSmall.copy(
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = (-0.2).sp
@@ -678,7 +739,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
         ) {
             when (pane) {
                 ExceptionsPane.Overview -> Unit
-                ExceptionsPane.Routes -> {
+                ExceptionsPane.Routes, ExceptionsPane.Addresses -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         Row(
                             modifier = Modifier
@@ -687,7 +748,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "${bypassRules.size} / ${BypassRoutes.MAX_RULES}",
+                                "Правил: ${paneRules.size}",
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     fontWeight = FontWeight.Medium,
                                     letterSpacing = 0.2.sp
@@ -695,7 +756,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                 color = colors.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
                             )
-                            if (bypassRules.isNotEmpty()) {
+                            if (paneRules.isNotEmpty()) {
                                 TextButton(
                                     onClick = { showClearConfirm = true },
                                     enabled = !bypassBusy,
@@ -718,7 +779,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             TextButton(
-                                onClick = { showRuDialog = true },
+                                onClick = { if (addressPane) addRussianIps() else showRuDialog = true },
                                 enabled = !bypassBusy && bypassRules.size < BypassRoutes.MAX_RULES,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
@@ -728,7 +789,14 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("RU домены", style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    when {
+                                        !addressPane -> "Российские сайты"
+                                        hasRussianIps -> "Обновить IP России"
+                                        else -> "Скачать IP России"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
                             }
                             TextButton(
                                 onClick = { showGeoDialog = true },
@@ -745,52 +813,25 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                             }
                         }
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 12.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                "Домены:",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier.align(Alignment.CenterVertically),
-                            )
-                            FilterChip(
-                                selected = !routeWhitelist,
-                                onClick = { scope.launch { settingsStore.saveRouteWhitelist(false) } },
-                                label = { Text("ЧС") },
-                            )
-                            FilterChip(
-                                selected = routeWhitelist,
-                                onClick = { scope.launch { settingsStore.saveRouteWhitelist(true) } },
-                                label = { Text("БС") },
-                            )
+                        val whitelist = if (addressPane) addressWhitelist else routeWhitelist
+                        fun saveWhitelist(value: Boolean) {
+                            scope.launch {
+                                if (addressPane) settingsStore.saveAddressWhitelist(value) else settingsStore.saveRouteWhitelist(value)
+                            }
                         }
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 12.dp, vertical = 2.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                "IP-адреса:",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier.align(Alignment.CenterVertically),
+                            FilterChip(
+                                selected = !whitelist,
+                                onClick = { saveWhitelist(false) },
+                                label = { Text("Мимо VPN") },
                             )
                             FilterChip(
-                                selected = !addressWhitelist,
-                                onClick = { scope.launch { settingsStore.saveAddressWhitelist(false) } },
-                                label = { Text("ЧС") },
-                            )
-                            FilterChip(
-                                selected = addressWhitelist,
-                                onClick = { scope.launch { settingsStore.saveAddressWhitelist(true) } },
-                                label = { Text("БС") },
+                                selected = whitelist,
+                                onClick = { saveWhitelist(true) },
+                                label = { Text("Только они через VPN") },
                             )
                         }
 
@@ -823,13 +864,14 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                             color = colors.outlineVariant.copy(alpha = 0.35f)
                         )
 
-                        if (bypassRules.isEmpty()) {
+                        if (paneRules.isEmpty()) {
                             Box(
                                 modifier = Modifier.fillMaxSize(),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    "Список пуст\nДобавьте домен или IP",
+                                    if (addressPane) "Список пуст\nСкачайте IP России или введите свой адрес"
+                                    else "Список пуст\nДобавьте российские сайты или свой домен",
                                     textAlign = TextAlign.Center,
                                     color = colors.onSurfaceVariant.copy(alpha = 0.7f),
                                     style = MaterialTheme.typography.bodyMedium
@@ -840,9 +882,13 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(bottom = 12.dp)
                             ) {
-                                items(bypassRules, key = { it }) { rule ->
+                                items(paneRules, key = { it }) { rule ->
                                     BypassRuleRow(
-                                        rule = rule,
+                                        rule = when {
+                                            !rule.equals(RUSSIAN_IPS_RULE, ignoreCase = true) -> rule
+                                            russianSubnets > 0 -> "IP российских сайтов · подсетей $russianSubnets"
+                                            else -> "IP российских сайтов"
+                                        },
                                         enabled = !bypassBusy,
                                         onRemove = { removeBypassRule(rule) }
                                     )
@@ -1025,13 +1071,13 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
     if (showClearConfirm) {
         MrttDialog(
             onDismissRequest = { showClearConfirm = false },
-            title = { Text("Очистить сайты?") },
-            text = { Text("Будут удалены все ${bypassRules.size} правил.") },
+            title = { Text(if (addressPane) "Очистить адреса?" else "Очистить домены?") },
+            text = { Text("Будет удалено правил: ${paneRules.size}.") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showClearConfirm = false
-                        persistBypass(emptyList())
+                        persistBypass(bypassRules - paneRules.toSet())
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.error)
                 ) { Text("Удалить") }
@@ -1093,9 +1139,9 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                         }
                         bypassHint = buildString {
                             if (added == 0) {
-                                append("Все выбранные RU-домены уже есть в ЧС")
+                                append("Все эти сайты уже в списке")
                             } else {
-                                append("Добавлено в ЧС $added RU-доменов — пойдут напрямую, мимо VPN")
+                                append("Добавлено сайтов: $added. Идут мимо VPN")
                             }
                             if (wasRunning && added > 0) append(". Переподключитесь для применения")
                         }
@@ -1689,10 +1735,11 @@ private fun RoutingOverview(
     apps: Int,
     extraModeApps: Int = 0,
     domains: Int,
-    addresses: Int,
+    addresses: String,
     busy: Boolean,
     onApps: () -> Unit,
     onRoutes: () -> Unit,
+    onAddresses: () -> Unit,
     onExport: () -> Unit,
     onImport: () -> Unit,
 ) {
@@ -1708,7 +1755,7 @@ private fun RoutingOverview(
     ) {
         RoutingCard("Маршрутизация приложений", appsSummary, Icons.Filled.Apps, "Список приложений", onApps)
         RoutingCard("Маршрутизация доменов", "$domainsListName: $domains ${direction(domainsListName)}", Icons.Filled.Language, "Список доменов", onRoutes)
-        RoutingCard("Маршрутизация адресов", "$addressesListName: $addresses ${direction(addressesListName)}", Icons.Filled.Dns, "Список адресов", onRoutes)
+        RoutingCard("Маршрутизация адресов", "$addressesListName: $addresses ${direction(addressesListName)}", Icons.Filled.Dns, "Список адресов", onAddresses)
         AppSectionCard(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Импорт и экспорт правил", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             Text("Резервное копирование и перенос настроек", style = MaterialTheme.typography.bodyMedium,

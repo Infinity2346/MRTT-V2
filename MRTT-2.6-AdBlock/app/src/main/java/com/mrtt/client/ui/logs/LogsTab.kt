@@ -369,7 +369,7 @@ private fun exportFullLog(context: android.content.Context, uiLogText: String) {
 
             val output = buildString {
                 appendLine("=== Информация о среде ===")
-                appendLine("Приложение: MRTT ${com.mrtt.client.BuildConfig.VERSION_NAME} (build ${com.mrtt.client.BuildConfig.VERSION_CODE})")
+                appendLine("Приложение: MRTT ${com.mrtt.client.BuildConfig.VERSION_NAME} (сборка ${com.mrtt.client.BuildConfig.BUILD_NUMBER})")
                 appendLine("Устройство: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (${android.os.Build.DEVICE})")
                 appendLine("Android: ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
                 apkIntegrityLines(context).forEach { appendLine(it) }

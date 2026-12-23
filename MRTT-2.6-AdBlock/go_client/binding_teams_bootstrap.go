@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -173,8 +174,9 @@ func (b *turnBinding) requestViaBootstrapCascade(ctx context.Context, grant stri
 			if r.err == nil {
 				return r.response, nil
 			}
-			log.Printf("[ПРИВЯЗКА] Запасной путь «%s» не удался: %v", r.name, r.err)
-			failures = append(failures, r.name+": "+r.err.Error())
+			reason := bootstrapFailure(r.err)
+			log.Printf("[ПРИВЯЗКА] Путь «%s» не сработал: %s", r.name, reason)
+			failures = append(failures, r.name+": "+reason)
 			if pending == 0 {
 				launch()
 			}
@@ -184,6 +186,17 @@ func (b *turnBinding) requestViaBootstrapCascade(ctx context.Context, grant stri
 }
 
 const bootstrapNextStageAfter = 1500 * time.Millisecond
+
+// bootstrapFailure объясняет отказ словами. Срок пути закрывает его сокет, поэтому
+// «use of closed network connection» и «i/o timeout» — одно и то же: нет ответа.
+func bootstrapFailure(err error) string {
+	var netErr net.Error
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.As(err, &netErr) && netErr.Timeout() || strings.Contains(err.Error(), net.ErrClosed.Error()) {
+		return "нет ответа за отведённое время"
+	}
+	return err.Error()
+}
 
 // requestViaDirectUDPBootstrap sends the /api/turn-binding request directly to
 // mrtt-server:56000 over UDP wrapped in RTP-obfs AEAD (Opus/H.264 masquerade).
