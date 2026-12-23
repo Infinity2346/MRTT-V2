@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -61,27 +62,41 @@ func handleAPIProfileChallenge(w http.ResponseWriter, r *http.Request) {
 	}
 	attempt.count++
 	profileChallenges.attempts[host] = attempt
+	profileChallenges.Unlock()
+	nonce, err := issueProfileNonce(now)
+	if errors.Is(err, errTooManyNonces) {
+		http.Error(w, `{"error":"Too many requests"}`, http.StatusTooManyRequests)
+		return
+	}
+	if err != nil {
+		http.Error(w, `{"error":"Internal error"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"nonce": nonce})
+}
+
+var errTooManyNonces = errors.New("слишком много неиспользованных кодов")
+
+// issueProfileNonce выдаёт одноразовый код для подписи запроса профиля.
+func issueProfileNonce(now time.Time) (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(b)
+	profileChallenges.Lock()
+	defer profileChallenges.Unlock()
 	for value, expires := range profileChallenges.items {
 		if !expires.After(now) {
 			delete(profileChallenges.items, value)
 		}
 	}
 	if len(profileChallenges.items) >= 8192 {
-		profileChallenges.Unlock()
-		http.Error(w, `{"error":"Too many requests"}`, http.StatusTooManyRequests)
-		return
+		return "", errTooManyNonces
 	}
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		profileChallenges.Unlock()
-		http.Error(w, `{"error":"Internal error"}`, http.StatusInternalServerError)
-		return
-	}
-	nonce := base64.RawURLEncoding.EncodeToString(b)
 	profileChallenges.items[nonce] = now.Add(time.Minute)
-	profileChallenges.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"nonce": nonce})
+	return nonce, nil
 }
 
 func profileKeyID(password string) string {

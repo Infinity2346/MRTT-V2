@@ -100,6 +100,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     val bindings = bindingResult?.getOrNull()
     val provider = state.preferredProvider ?: bindings?.selected ?: "vk"
     val savedServerSelected = bindings?.serverSelected == true
+    // Старая ссылка не называет сервис, а сервер ещё не ответил: VK наугад не показываем.
+    val serviceUnknown = savedServerSelected && state.preferredProvider == null &&
+        displayBoundProviders(details.serverAccess, bindings).isEmpty()
     var pendingSource by remember(profileId, endpoint) { mutableStateOf<Boolean?>(null) }
     var savingSource by remember(profileId, endpoint) { mutableStateOf(false) }
     val serverSelected = pendingSource ?: savedServerSelected
@@ -138,7 +141,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         rowItems.forEach { (id, label) ->
                             FilterChip(
-                                selected = provider == id, enabled = enabled, shape = CircleShape,
+                                selected = provider == id && !serviceUnknown, enabled = enabled, shape = CircleShape,
                                 modifier = Modifier.weight(1f),
                                 leadingIcon = {
                                     when (id) {
@@ -157,13 +160,13 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                                 label = {
                                     Text(
                                         label,
-                                        fontWeight = if (provider == id) FontWeight.Bold else FontWeight.Medium,
+                                        fontWeight = if (provider == id && !serviceUnknown) FontWeight.Bold else FontWeight.Medium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 },
                                 onClick = {
-                                    if (provider != id) scope.launch {
+                                    if (provider != id || serviceUnknown) scope.launch {
                                         store.saveTransportProvider(profileId, id)
                                         message = ""
                                     }
@@ -177,7 +180,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     }
                 }
             }
-            Text("Выберите транспорт для подключения.", style = MaterialTheme.typography.bodyMedium,
+            Text(if (serviceUnknown) "Сервис конфига уточняется у сервера." else "Выберите транспорт для подключения.", style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             ConnectionModeSwitch(
                 options = listOf(
@@ -577,7 +580,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             MrttToggle("Открывать логи при подключении", switchLogs) { scope.launch { store.saveAutoSwitchToLogs(it) } }
             MrttToggle("Скрывать адреса профилей", hideAddress) { scope.launch { store.saveHideProfileAddress(it) } }
             SettingsAction("AdBlock", "MetaCubeX") { showAdBlock = true }
-            SettingsAction("Базы GeoIP и GeoSite") { showGeo = true }
+            SettingsAction("Геобазы") { showGeo = true }
             SettingsAction("Адрес HTTP-пинга", probeUrl) { editProbe = true }
             MrttChoice("Интерфейс", role, listOf("admin" to "Владелец", "user" to "Участник")) {
                 scope.launch { store.saveInterfaceRole(it) }

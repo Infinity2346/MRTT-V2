@@ -93,6 +93,8 @@ import com.mrtt.client.PeerAddress
 import com.mrtt.client.ManagedServer
 import com.mrtt.client.MRTTColors
 import com.mrtt.client.ProfilesStore
+import com.mrtt.client.TunnelManager
+import com.mrtt.client.TurnBindings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -1251,13 +1253,15 @@ internal fun serverAccessJson(
     val access = org.json.JSONObject().put("pin", server.adminCertPin)
     // Порт API, если он не стандартный: по нему приложение получает TURN от сервера.
     if (server.apiPort != BINDING_PORT) access.put("bp", server.apiPort)
-    if (stableLink) {
-        // Постоянная ссылка не содержит меняющиеся prov/bound: клиент автоматически
-        // получает актуальный VK/MAX с сервера при подключении и синхронизации.
-        access.put("auto", 1)
-    } else {
+    // Ссылка постоянная: доступ в ней не меняется, а сервис сервер потом уточняет сам.
+    if (stableLink) access.put("auto", 1)
+    run {
+        // Текущий сервис в ссылке нужен, чтобы телефон сразу показал и включил именно его, даже
+        // когда сервер напрямую недоступен. Пустой список привязок в постоянную ссылку не
+        // пишется: аккаунт могут привязать позже.
         val validBound = boundProviders
             ?.let(::sortServices)
+            ?.takeIf { it.isNotEmpty() || !stableLink }
         val effectiveProvider = if (validBound != null) {
             when {
                 provider != null && providerFits(provider, validBound) -> provider
@@ -1314,7 +1318,11 @@ internal suspend fun syncLocalProfilesFromAdmin(
         val access = runCatching { serverAccessJson(server, provider, bound.keys) }
             .getOrDefault("")
         if (access.isBlank() || access == profile.serverAccess) continue
+        // Работающее подключение владельца тоже переходит на новый сервис.
+        val switched = runCatching { TurnBindings(context).syncFromServer(profile.id, provider.orEmpty(), bound.keys.toList()) }
+            .getOrDefault(false)
         runCatching { profiles.saveProfile(profile.copy(serverAccess = access), fromSubscriptionSync = true) }
+        if (switched) TunnelManager.onProfileProviderSynced(context, profile.id, provider ?: sortServices(bound.keys).first())
     }
 }
 

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.PersistableBundle
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.selection.toggleable
@@ -16,6 +17,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -908,8 +910,8 @@ internal fun AccountSlotFields(
         val nextProvider = transportAfterSelection(defaultProvider, normSelected.keys, next.keys)
         if (nextProvider != defaultProvider) onDefaultProvider(nextProvider)
     }
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Аккаунты", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Аккаунты", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         for (provider in TRANSPORT_SERVICES) {
             val providerIds = loaded.orEmpty()
                 .filterValues { it == provider }
@@ -960,7 +962,7 @@ internal fun transportAfterSelection(current: String, before: Collection<String>
     return widestProvider(after) ?: current
 }
 
-/** Один сервис: значок, сколько выбрано и его аккаунты с галочками. */
+/** Один сервис: значок, сколько выбрано и его аккаунты компактными строками с галочками. */
 @Composable
 private fun ServiceAccountsCard(
     provider: String,
@@ -970,48 +972,48 @@ private fun ServiceAccountsCard(
     enabled: Boolean,
     onChosen: (List<String>) -> Unit,
 ) {
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(providerIcon(provider)), null, Modifier.size(24.dp),
-                    tint = androidx.compose.ui.graphics.Color.Unspecified)
-                Text(formatProviderLabel(provider), Modifier.weight(1f).padding(start = 10.dp),
-                    style = MaterialTheme.typography.titleSmall)
-                Text(
-                    when {
-                        loading -> "Загрузка…"
-                        accounts.isEmpty() -> "нет аккаунтов"
-                        chosen.isEmpty() -> "не выбран"
-                        else -> "выбрано ${chosen.size} из ${accounts.size}"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            accounts.forEach { (id, name) ->
-                val checked = id in chosen
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 44.dp).toggleable(
-                        value = checked,
-                        enabled = enabled,
-                        role = androidx.compose.ui.semantics.Role.Checkbox,
-                    ) { onChosen(if (checked) chosen - id else chosen + id) },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(name, Modifier.weight(1f).padding(start = 34.dp), style = MaterialTheme.typography.bodyLarge,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
-                }
-            }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val all = accounts.map { it.first }
+    val full = accounts.isNotEmpty() && chosen.containsAll(all)
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(painterResource(providerIcon(provider)), null, Modifier.size(18.dp),
+                tint = androidx.compose.ui.graphics.Color.Unspecified)
+            Text(formatProviderLabel(provider), Modifier.weight(1f).padding(start = 8.dp),
+                style = MaterialTheme.typography.labelLarge)
+            Text(
+                when {
+                    loading -> "Загрузка…"
+                    accounts.isEmpty() -> "нет аккаунтов"
+                    chosen.isEmpty() -> "не выбран"
+                    else -> "${chosen.size} из ${accounts.size}"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = muted,
+            )
             if (accounts.size > 2) {
-                val all = accounts.map { it.first }
-                val full = chosen.containsAll(all)
-                TextButton(enabled = enabled, onClick = { onChosen(if (full) emptyList() else all) },
-                    modifier = Modifier.align(Alignment.End)) { Text(if (full) "Снять все" else "Выбрать все") }
+                Text(if (full) "Снять все" else "Выбрать все",
+                    Modifier.clickable(enabled = enabled) { onChosen(if (full) emptyList() else all) }
+                        .padding(start = 10.dp, top = 4.dp, bottom = 4.dp),
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            }
+        }
+        accounts.forEach { (id, name) ->
+            val checked = id in chosen
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 32.dp).toggleable(
+                    value = checked,
+                    enabled = enabled,
+                    role = androidx.compose.ui.semantics.Role.Checkbox,
+                ) { onChosen(if (checked) chosen - id else chosen + id) },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Галочка того же размера, что и значок сервиса, и стоит прямо под ним.
+                Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                    Checkbox(checked = checked, onCheckedChange = null, enabled = enabled, modifier = Modifier.scale(0.85f))
+                }
+                Text(name, Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

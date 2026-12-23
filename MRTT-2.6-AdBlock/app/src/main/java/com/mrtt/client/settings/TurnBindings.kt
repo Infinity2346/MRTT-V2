@@ -7,6 +7,8 @@ import java.net.URI
 import java.security.MessageDigest
 import java.util.Base64
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal const val BINDING_PORT = 56002
 
@@ -308,12 +310,49 @@ internal fun displayBoundProviders(serverAccess: String, stored: ProfileTurnBind
             when {
                 prov != null -> providerServices(prov)
                 stored.derivedProviders == null -> stored.grants.map { it.provider }
-                else -> providerServices(stored.selected)
+                // Ключи выведены из пароля сразу для всех сервисов, а сервер ещё не назвал свой:
+                // показывать VK наугад нельзя.
+                else -> emptyList()
             }
         }
         else -> emptyList()
     }
     return sortServices(providers)
+}
+
+/**
+ * Сервисы, через которые конфиг работает сейчас, для значков у профиля. Привязаны могут быть
+ * и VK, и MAX, и OK, а выбран один: тогда виден только он. Пустой список — сервис неизвестен.
+ */
+internal fun displayActiveProviders(serverAccess: String, stored: ProfileTurnBindings?, preferred: String?): List<String> {
+    val bound = displayBoundProviders(serverAccess, stored)
+    if (bound.isEmpty() || stored?.serverSelected == false) return bound
+    val prov = runCatching { JSONObject(serverAccess).optString("prov") }.getOrDefault("").takeIf(::isTransportProvider)
+    val wanted = listOfNotNull(preferred, prov).firstOrNull { providerFits(it, bound) } ?: return bound
+    return providerServices(wanted, bound)
+}
+
+/** Данные доступа с сервисом конфига и списком привязанных аккаунтов, полученными от сервера. */
+internal fun serverAccessWithService(serverAccess: String, provider: String, bound: Collection<String>): String {
+    val access = runCatching { JSONObject(serverAccess) }.getOrNull() ?: return serverAccess
+    val services = sortServices(bound)
+    val service = provider.takeIf { isTransportProvider(it) && (services.isEmpty() || providerFits(it, services)) }
+        ?: services.firstOrNull() ?: return serverAccess
+    access.put("prov", service)
+    if (services.isNotEmpty()) access.put("bound", JSONArray(services))
+    return access.toString()
+}
+
+/**
+ * Старая ссылка не называет сервис. При повторном импорте уже известный сервис конфига
+ * остаётся, иначе до ответа сервера его пришлось бы угадывать.
+ */
+internal fun keepKnownService(incoming: String, saved: String): String {
+    val next = runCatching { JSONObject(incoming) }.getOrNull() ?: return incoming
+    if (next.optInt("auto", 0) != 1 || next.has("prov") || next.has("bound")) return incoming
+    val known = runCatching { JSONObject(saved) }.getOrNull() ?: return incoming
+    for (field in listOf("prov", "bound")) known.opt(field)?.let { next.put(field, it) }
+    return next.toString()
 }
 
 /** An explicit own-account choice must survive server-access refreshes. */
@@ -501,15 +540,25 @@ internal class TurnBindings(context: Context) {
         profiles.initDerivedBinding(profile, secrets.encrypt(options.copy(selected = selectedProv, serverSelected = true).encode()))
     }
 
-    /** Применяет смену провайдера VK/MAX/VK+MAX и списка привязок, пришедшую с сервера. Возвращает true, если провайдер изменился. */
-    suspend fun syncFromServer(profileId: String, defaultProvider: String, boundProviders: List<String>): Boolean {
+    /**
+     * Применяет смену сервиса и списка привязок, пришедшую с сервера. Возвращает true, если
+     * работающему подключению нужен другой сервис. Одна перемена приходит и по туннелю, и
+     * ответом API, поэтому вызовы идут по очереди: второй увидит её уже применённой.
+     */
+    suspend fun syncFromServer(profileId: String, defaultProvider: String, boundProviders: List<String>): Boolean =
+        syncLock.withLock { applyServerState(profileId, defaultProvider, boundProviders) }
+
+    private suspend fun applyServerState(profileId: String, defaultProvider: String, boundProviders: List<String>): Boolean {
         if (profileId.isBlank()) return false
         val profile = profiles.getProfileOnce(profileId) ?: return false
         val validBound = sortServices(boundProviders)
-        val validProv = defaultProvider.takeIf { it in TRANSPORT_SERVICES || isMultiProvider(it) && providerFits(it, validBound) }
-            ?: validBound.firstOrNull() ?: return false
         val previousProv = settings.transportProvider(profileId).first()
             ?: runCatching { storedOptions(profileId, profile.peer)?.selected }.getOrNull()
+        val validProv = defaultProvider.takeIf { it in TRANSPORT_SERVICES || isMultiProvider(it) && providerFits(it, validBound) }
+            // Сервер сервис не выбирал: выбор телефона остаётся, пока его аккаунт привязан.
+            ?: previousProv?.takeIf { defaultProvider.isEmpty() && providerFits(it, validBound) }
+            ?: validBound.firstOrNull() ?: return false
+        val previousBound = serverAccessBoundProviders(profile.serverAccess)?.takeIf { it.isNotEmpty() }
         val access = runCatching {
             if (profile.serverAccess.isNotBlank()) JSONObject(profile.serverAccess) else JSONObject()
         }.getOrDefault(JSONObject())
@@ -522,18 +571,17 @@ internal class TurnBindings(context: Context) {
             profiles.saveProfile(profile.copy(serverAccess = nextAccess), fromSubscriptionSync = true)
         }
         val stored = runCatching { storedOptions(profileId, profile.peer) }.getOrNull()
-        var changed = false
-        if (shouldAdoptServerProvider(stored)) {
-            if (previousProv != null && previousProv != validProv) {
-                changed = true
-            }
-            settings.adoptServerProvider(profileId, validProv)
-            if (stored != null && stored.supportsProvider(validProv) && stored.selected != validProv) {
-                profiles.updateBinding(profileId, secrets.encrypt(stored.copy(selected = validProv).encode()))
-                changed = true
-            }
+        if (!shouldAdoptServerProvider(stored)) return false
+        settings.adoptServerProvider(profileId, validProv)
+        if (stored != null && stored.supportsProvider(validProv) && stored.selected != validProv) {
+            profiles.updateBinding(profileId, secrets.encrypt(stored.copy(selected = validProv).encode()))
         }
-        return changed
+        // Выбор, сделанный на телефоне, действует, пока сервер не сменил свой.
+        val current = settings.transportProvider(profileId).first() ?: validProv
+        if (previousProv != null && previousProv != current) return true
+        // Режим тот же («два сервиса»), но пара другая: VK + MAX стало VK + OK.
+        return previousBound != null && validBound.isNotEmpty() &&
+            providerServices(current, previousBound) != providerServices(current, validBound)
     }
 
     /** Новый домен MDTT от сервера: в данных доступа конфига и в сохранённой привязке. */
@@ -556,4 +604,8 @@ internal class TurnBindings(context: Context) {
 
     suspend fun hasBinding(profileId: String, peer: String): Boolean =
         profiles.encryptedBinding(profileId) != null || values.contains("profile:$profileId") || values.contains(peer)
+
+    private companion object {
+        val syncLock = Mutex()
+    }
 }

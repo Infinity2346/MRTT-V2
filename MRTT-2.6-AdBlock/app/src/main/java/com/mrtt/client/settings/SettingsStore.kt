@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -542,6 +543,14 @@ class SettingsStore(context: Context) {
     internal fun transportProvider(profileId: String): Flow<String?> = dataStore.data.map {
         it[transportProviderKey(profileId)]
     }
+
+    /** Выбранный сервис каждого профиля, где он известен. */
+    internal val transportProviders: Flow<Map<String, String>> = dataStore.data.map { prefs ->
+        prefs.asMap().entries.mapNotNull { (key, value) ->
+            key.name.takeIf { it.startsWith("preferred_provider_") }
+                ?.let { it.removePrefix("preferred_provider_") to value.toString() }
+        }.toMap()
+    }.distinctUntilChanged()
 
     internal suspend fun saveTransportProvider(profileId: String, provider: String) {
         require(isTransportProvider(provider))

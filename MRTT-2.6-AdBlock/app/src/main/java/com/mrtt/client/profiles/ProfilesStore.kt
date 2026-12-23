@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
@@ -157,7 +158,7 @@ class ProfilesStore(context: Context) {
         .distinctUntilChanged()
         .flowOn(Dispatchers.IO)
 
-    /** Провайдеры привязанного серверного аккаунта (vk/max) для каждого профиля; пусто — без привязки. */
+    /** Сервисы, через которые работает каждый профиль; пусто — без привязки или сервис ещё не известен. */
     internal val boundProvidersByProfile: Flow<Map<String, List<String>>> = dataStore.data
         .catch { emit(emptyPreferences()) }
         .map { prefs ->
@@ -168,13 +169,13 @@ class ProfilesStore(context: Context) {
             }
         }
         .distinctUntilChanged()
-        .map { raw ->
-            raw.mapValues { (_, pair) ->
+        .combine(settings.transportProviders.catch { emit(emptyMap()) }) { raw, preferred ->
+            raw.mapValues { (id, pair) ->
                 val access = if (pair.first.isNotEmpty()) secureStore.decrypt(pair.first) ?: "" else ""
                 val stored = pair.second?.let { enc ->
                     runCatching { secureStore.decrypt(enc)?.let(ProfileTurnBindings::parse) }.getOrNull()
                 }
-                displayBoundProviders(access, stored)
+                displayActiveProviders(access, stored, preferred[id])
             }
         }
         .distinctUntilChanged()
@@ -556,7 +557,8 @@ class ProfilesStore(context: Context) {
                     }
                 if (existing != null) {
                     target = existing.copy(
-                        serverAccess = profile.serverAccess.ifBlank { existing.serverAccess },
+                        serverAccess = keepKnownService(profile.serverAccess, existing.serverAccess)
+                            .ifBlank { existing.serverAccess },
                         diagKey = profile.diagKey.ifBlank { existing.diagKey },
                         importedBinding = profile.importedBinding,
                         groupId = if (profile.groupId.isNotBlank()) profile.groupId else existing.groupId,

@@ -5,6 +5,7 @@ import android.util.AtomicFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -29,8 +30,6 @@ internal data class GeoSource(
     val builtIn: Boolean = false,
     val singleTag: String? = null,
     val mirrorUrls: List<String> = emptyList(),
-    val description: String = "",
-    val autoInstall: Boolean = true,
 )
 
 internal class GeoDatabases(context: Context) {
@@ -38,6 +37,7 @@ internal class GeoDatabases(context: Context) {
     private val root = File(app.filesDir, "geo")
     private val preferences = app.getSharedPreferences("geo_sources", Context.MODE_PRIVATE)
 
+    /** Встроенная база и добавленные пользователем. */
     fun sources(): List<GeoSource> {
         val items = JSONArray(preferences.getString("custom", "[]"))
         return defaults + List(items.length()) { index ->
@@ -59,6 +59,9 @@ internal class GeoDatabases(context: Context) {
     )
 
     fun installed(source: GeoSource) = file(source).isFile
+
+    /** Базы, из которых читаются категории: к списку добавляются ещё не убранные базы прежних версий. */
+    private fun readable(): List<GeoSource> = (sources() + legacy).filter(::installed)
 
     fun fileSize(source: GeoSource): Long = file(source).takeIf(File::isFile)?.length() ?: 0L
 
@@ -121,17 +124,54 @@ internal class GeoDatabases(context: Context) {
         check(preferences.edit().putString("custom", arr.toString()).commit())
     }
 
-    suspend fun installMissingDefaults(progress: (Float?) -> Unit = {}) = withContext(Dispatchers.IO) {
+    fun defaultsInstalled(): Boolean = defaults.all(::installed)
+
+    /** Докачивает части встроенной базы, которых ещё нет. */
+    suspend fun installMissingDefaults(progress: (Float?) -> Unit = {}) =
+        updateEach(defaults.filterNot(::installed), progress)
+
+    /** Обновляет встроенную базу и добавленные пользователем одним действием. */
+    suspend fun updateAll(progress: (Float?) -> Unit = {}) = updateEach(sources(), progress)
+
+    private suspend fun updateEach(items: List<GeoSource>, progress: (Float?) -> Unit) = withContext(Dispatchers.IO) {
         val failures = mutableListOf<String>()
-        for (source in defaults) {
-            if (!source.autoInstall || installed(source)) continue
+        items.forEachIndexed { index, source ->
             try {
-                mutations.withLock { if (!installed(source)) download(source, progress) }
+                mutations.withLock {
+                    download(source) { part -> progress((index + (part ?: 0f)) / items.size) }
+                }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { failures += "${source.name} ${source.kind.label}" }
+            catch (_: Exception) { failures += source.name }
         }
         check(failures.isEmpty()) { "Не удалось загрузить: ${failures.joinToString()}" }
     }
+
+    /**
+     * Убирает базы прежних версий (Runetfreedom, RoscomVPN, полный GeoIP — до 130 МБ), когда
+     * встроенная уже на месте. База остаётся, если правило маршрутов названо по ней или его
+     * категории больше нигде нет.
+     */
+    suspend fun removeLegacy() = withContext(Dispatchers.IO) {
+        if (!defaultsInstalled() || !hasLegacy) return@withContext
+        val settings = SettingsStore(app)
+        val rules = listOf(settings.bypassRoutes, settings.domainBypassBlacklist, settings.domainBypassWhitelist)
+            .flatMap { it.first().lines() }
+        mutations.withLock {
+            val used = rules.map { it.trim().lowercase() }.filter { kindOf(it) != null }
+            for (source in legacy.filter(::installed)) {
+                val kept = sources().filter { it.kind == source.kind && installed(it) }
+                val needed = used.filter { kindOf(it) == source.kind }.any { rule ->
+                    ":${source.id}:" in rule || tagOf(rule) in tags(source) && kept.none { tagOf(rule) in tags(it) }
+                }
+                if (needed) continue
+                AtomicFile(file(source)).delete()
+                tagCache.remove(file(source).absolutePath)
+                preferences.edit().remove("version:${source.id}").remove("checked:${source.id}").apply()
+            }
+        }
+    }
+
+    val hasLegacy: Boolean get() = legacy.any(::installed)
 
     private suspend fun download(source: GeoSource, progress: (Float?) -> Unit) {
         val candidates = (listOf(source.url) + source.mirrorUrls).distinct()
@@ -249,14 +289,12 @@ internal class GeoDatabases(context: Context) {
         }
     }
 
-    fun suggestions(prefix: String): List<String> = sources().asSequence().filter(::installed)
-        .flatMap { source ->
-            tags(source).asSequence().mapMany(source)
-        }.filter { it.startsWith(prefix, ignoreCase = true) }.distinct().sorted().toList()
+    /** Все категории всех баз одним списком, без повторов. */
+    fun selectors(): List<String> = readable().asSequence()
+        .flatMap { source -> tags(source).asSequence().map { "${source.kind.prefix}:$it" } }
+        .distinct().sorted().toList()
 
-    private fun Sequence<String>.mapMany(source: GeoSource) = flatMap { tag ->
-        sequenceOf("${source.kind.prefix}:$tag", "${source.kind.prefix}:${source.id}:$tag")
-    }
+    fun suggestions(prefix: String): List<String> = selectors().filter { it.startsWith(prefix, ignoreCase = true) }
 
     fun tags(source: GeoSource): Set<String> {
         val file = file(source)
@@ -274,8 +312,10 @@ internal class GeoDatabases(context: Context) {
         require(parts.size in 2..3)
         val kind = GeoKind.entries.first { it.prefix == parts.first() }
         val tag = parts.last()
-        val candidates = sources().filter { it.kind == kind && (parts.size == 2 || it.id == parts[1]) && installed(it) }
-        check(candidates.isNotEmpty()) { "Сначала загрузите базу ${kind.label}" }
+        // Правило могло назвать базу, которой больше нет: категория берётся из остальных.
+        val candidates = readable().filter { it.kind == kind }
+            .sortedByDescending { parts.size == 3 && it.id == parts[1] }
+        check(candidates.isNotEmpty()) { "Сначала загрузите геобазы" }
         for (source in candidates) {
             val result = if (source.singleTag != null) {
                 if (source.singleTag.equals(tag, ignoreCase = true)) {
@@ -288,7 +328,7 @@ internal class GeoDatabases(context: Context) {
             }
             if (result != null) return result
         }
-        error("Нет категории $selector в установленных геобазах")
+        error("Нет категории $selector. Базу с ней можно добавить по своей ссылке")
     }
 
     companion object {
@@ -304,65 +344,31 @@ internal class GeoDatabases(context: Context) {
         )
         private val mutations = Mutex()
         private val tagCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Set<String>>>()
+        /**
+         * Одна встроенная база (около 5 МБ), собранная из трёх файлов MetaCubeX: сайты и
+         * сервисы, IP России, IP крупных сервисов.
+         */
         private val defaults = listOf(
-            GeoSource(
-                id = RUSSIAN_IPS_ID,
-                name = "MetaCubeX · geoip-ru",
-                kind = GeoKind.IP,
-                url = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/ru.list",
-                builtIn = true,
-                singleTag = "ru",
-                mirrorUrls = listOf(
-                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/ru.list",
-                ),
-                description = "MetaCubeX/meta-rules-dat · ~450 КБ · geoip:ru",
-                autoInstall = true,
-            ),
-            GeoSource(
-                id = "metacubex-geosite-category-ru",
-                name = "MetaCubeX · geosite-category-ru",
-                kind = GeoKind.SITE,
-                url = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ru.list",
-                builtIn = true,
-                singleTag = "category-ru",
-                mirrorUrls = listOf(
-                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ru.list",
-                ),
-                description = "MetaCubeX/meta-rules-dat · ~20 КБ · geosite:category-ru",
-                autoInstall = true,
-            ),
-            GeoSource(
-                id = "metacubex-geoip",
-                name = "MetaCubeX",
-                kind = GeoKind.IP,
-                url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
-                builtIn = true,
-                mirrorUrls = listOf(
-                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
-                ),
-                description = "MetaCubeX/meta-rules-dat · полная база (~17 МБ)",
-                autoInstall = false,
-            ),
-            GeoSource(
-                id = "metacubex-geosite",
-                name = "MetaCubeX",
-                kind = GeoKind.SITE,
-                url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
-                builtIn = true,
-                mirrorUrls = listOf(
-                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
-                ),
-                description = "MetaCubeX/meta-rules-dat · полная база (~4,4 МБ)",
-                autoInstall = false,
-            ),
+            meta("metacubex-geosite", "Сайты и сервисы", GeoKind.SITE, "geosite.dat"),
+            metaList(RUSSIAN_IPS_ID, "IP России", GeoKind.IP, "geoip", "ru"),
+            meta("metacubex-geoip-lite", "IP сервисов", GeoKind.IP, "geoip-lite.dat"),
+        )
+
+        /** Базы прежних версий: не скачиваются и не показываются, но читаются, пока лежат на телефоне. */
+        private val legacy = listOf(
+            metaList("metacubex-geosite-category-ru", "MetaCubeX", GeoKind.SITE, "geosite", "category-ru"),
+            meta("metacubex-geoip", "MetaCubeX", GeoKind.IP, "geoip.dat"),
         ) + GeoKind.entries.flatMap { kind ->
-            listOf(
-                GeoSource("runetfreedom-${kind.prefix}", "Runetfreedom", kind,
-                    "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/${kind.prefix}.dat", true),
-                GeoSource("roscomvpn-${kind.prefix}", "RoscomVPN", kind,
-                    "https://github.com/hydraponique/roscomvpn-${kind.prefix}/releases/latest/download/${kind.prefix}.dat", true),
-            )
+            listOf("runetfreedom", "roscomvpn").map { GeoSource("$it-${kind.prefix}", it, kind, "", builtIn = true) }
         }
+
+        private fun meta(id: String, name: String, kind: GeoKind, file: String) = GeoSource(id, name, kind,
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$file", builtIn = true,
+            mirrorUrls = listOf("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$file"))
+
+        private fun metaList(id: String, name: String, kind: GeoKind, folder: String, tag: String) = GeoSource(id, name, kind,
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/$folder/$tag.list", builtIn = true,
+            singleTag = tag, mirrorUrls = listOf("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/$folder/$tag.list"))
 
         private fun isAllowedEntryHost(host: String): Boolean = host in ALLOWED_ENTRY_HOSTS
 

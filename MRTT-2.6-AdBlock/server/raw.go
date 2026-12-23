@@ -1167,6 +1167,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	configRetries := 12
 	// Каждое новое название — запись базы на диск, поэтому за сессию их немного.
 	deviceInfos := 2
+	var stopProviderWatch func()
+	defer func() {
+		if stopProviderWatch != nil {
+			stopProviderWatch()
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1229,6 +1235,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		if deviceInfos > 0 && nn <= len(deviceInfoPrefix)+maxDeviceInfoLen && bytes.HasPrefix((*b)[:nn], []byte(deviceInfoPrefix)) {
 			deviceInfos--
 			noteDeviceInfo(password, wireDeviceID, string((*b)[len(deviceInfoPrefix):nn]))
+			continue
+		}
+		if string((*b)[:nn]) == bindWatchFrame {
+			if stopProviderWatch == nil {
+				stopProviderWatch = providerChanges.subscribe(password, deviceID, clientConn)
+			}
 			continue
 		}
 		if string((*b)[:nn]) == "DISCONNECT_RAW:"+wireDeviceID {

@@ -135,6 +135,34 @@ class ProfileTurnBindingsTest {
     }
 
     @Test
+    fun serviceIsNeverGuessedAndFollowsTheServer() {
+        val pin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val old = """{"pin":"$pin","auto":1}"""
+        val derived = ProfileTurnBindings("vk", listOf(grant("vk"), grant("max"), grant("ok")),
+            derivedProviders = setOf("vk", "max", "ok"))
+        // Старая ссылка сервис не называет: VK наугад не показываем.
+        assertEquals(emptyList<String>(), displayActiveProviders(old, derived, null))
+
+        val ok = serverAccessWithService(old, "ok", listOf("ok", "vk", "max"))
+        assertEquals(setOf("vk", "max", "ok"), serverAccessBoundProviders(ok))
+        assertTrue(shouldAutoSelectServerBinding(ok))
+        // Привязаны все три, а выбран OK: значок только OK.
+        assertEquals(listOf("ok"), displayActiveProviders(ok, derived, null))
+        assertEquals(listOf("max"), displayActiveProviders(ok, derived, "max"))
+        assertEquals(listOf("vk", "max", "ok"), displayActiveProviders(serverAccessWithService(ok, "all", listOf("vk", "max", "ok")), derived, null))
+        // Сервер сервис не выбирал или прислал непривязанный: берётся первый привязанный.
+        assertEquals(listOf("max"), displayActiveProviders(serverAccessWithService(old, "", listOf("max")), derived, null))
+        assertEquals(listOf("max"), displayActiveProviders(serverAccessWithService(old, "vk", listOf("max")), derived, null))
+        assertEquals(old, serverAccessWithService(old, "", emptyList()))
+
+        // Повторный импорт старой ссылки не стирает известный сервис, новая ссылка его меняет.
+        assertEquals(listOf("ok"), displayActiveProviders(keepKnownService(old, ok), derived, null))
+        val max = serverAccessWithService(old, "max", listOf("max"))
+        assertEquals(max, keepKnownService(max, ok))
+        assertEquals("", keepKnownService("", ok))
+    }
+
+    @Test
     fun threeServicesRunTogetherAndFallBackToWhatIsBound() {
         assertTrue(providerFits("all", listOf("vk", "max", "ok")))
         assertFalse(providerFits("all", listOf("vk", "max")))

@@ -413,6 +413,7 @@ func main() {
 				registerAdminAPIRoutes(mux)
 				mux.HandleFunc("/api/profile/challenge", handleAPIProfileChallenge)
 				mux.HandleFunc("/api/profile/status", handleAPIProfileStatus)
+				mux.HandleFunc("/api/profile/watch", handleAPIProfileWatch)
 				mux.HandleFunc("/api/profile/unbind", handleAPIProfileUnbind)
 				if *bindings != "" {
 					bh := turnBindingHandler(*bindings, accountProvider)

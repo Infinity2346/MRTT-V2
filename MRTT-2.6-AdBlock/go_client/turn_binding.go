@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -441,6 +442,39 @@ func (b *turnBinding) applyServerSync(actualProvider, defaultProvider string, bo
 	if emitLine != "" {
 		fmt.Println(emitLine)
 	}
+}
+
+const (
+	// Просьба присылать смену сервиса в туннель. Первый байт не похож ни на IPv4-пакет,
+	// ни на keepalive, поэтому сервер прежних сборок кадр пропустит.
+	bindWatchFrame     = "\x01MRTT-BINDWATCH"
+	providerPushPrefix = "\x01MRTT-BIND:"
+)
+
+// applyProviderPush применяет «сервис|привязанные сервисы», присланное сервером по
+// туннелю сразу после смены. Пустой сервис: сервер выбор не делал, решает телефон,
+// пока его сервис остаётся привязан.
+func (b *turnBinding) applyProviderPush(state string) {
+	provider, list, ok := strings.Cut(state, "|")
+	if !ok {
+		return
+	}
+	var bound []string
+	for _, p := range strings.Split(list, ",") {
+		if validServiceName(p) {
+			bound = append(bound, p)
+		}
+	}
+	if len(bound) == 0 {
+		return
+	}
+	if provider == "" {
+		if b.isBothMode() || slices.Contains(bound, b.currentProvider()) {
+			return
+		}
+		provider = bound[0]
+	}
+	b.applyServerSync("", provider, bound)
 }
 
 // warmUp raises the DNS tunnel ahead of time, so its setup is not counted as

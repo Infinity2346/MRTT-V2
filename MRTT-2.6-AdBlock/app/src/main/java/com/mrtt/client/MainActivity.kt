@@ -436,11 +436,14 @@ fun MainScreen(
 
     LaunchedEffect(context.applicationContext) {
         val databases = GeoDatabases(context)
-        if (databases.sources().any { it.builtIn && it.autoInstall && !databases.installed(it) }) {
-            DownloadTasks.start(DownloadTasks.GEO, "Геобазы MRTT") { progress ->
+        if (!databases.defaultsInstalled()) {
+            DownloadTasks.start(DownloadTasks.GEO, "Геобазы") { progress ->
                 databases.installMissingDefaults(progress)
+                databases.removeLegacy()
                 null
             }
+        } else if (databases.hasLegacy) {
+            runCatching { databases.removeLegacy() }
         }
     }
 

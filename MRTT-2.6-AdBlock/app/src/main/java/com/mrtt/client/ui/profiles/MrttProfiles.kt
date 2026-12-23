@@ -159,13 +159,15 @@ internal fun MrttProfiles(
             val imported = withContext(Dispatchers.IO) { SubscriptionImport.parsePayload(text) }
                 ?: kotlin.error("В переданных данных нет совместимых профилей MRTT.")
             if (text.startsWith(LegacyMrttLink.SUBSCRIPTION_SCHEME, true) || imported.profiles.size > 1) {
-                val subscription = store.addEmbeddedSubscription(imported)
+                val subscription = store.addEmbeddedSubscription(
+                    imported.copy(profiles = ProfileServerSync.withCurrentService(imported.profiles)))
                 input = ""
                 adding = false
                 snack.showSnackbar("Подписка добавлена: ${subscription.name}")
                 return
             }
-            val savedIds = imported.profiles.map { store.saveProfile(it) }
+            // Сервис спрашиваем до сохранения: профиль сразу появляется с тем, что стоит на сервере.
+            val savedIds = ProfileServerSync.withCurrentService(imported.profiles).map { store.saveProfile(it) }
             input = ""
             adding = false
             if (!running && !connecting && imported.profiles.size == 1) {

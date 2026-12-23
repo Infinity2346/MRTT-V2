@@ -163,3 +163,33 @@ func TestWorkerServicesText(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+func TestProviderPushFromTunnel(t *testing.T) {
+	b := &turnBinding{provider: "vk", grant: "a", altProvider: "max", altGrant: "b", alt2Provider: "ok", alt2Grant: "c"}
+	b.applyProviderPush("|vk,max,ok")
+	if b.currentProvider() != "vk" {
+		t.Fatal("сервер сервис не выбирал: выбор телефона остаётся")
+	}
+	b.applyProviderPush("ok|vk,max,ok")
+	if b.currentProvider() != "ok" || b.grant != "c" {
+		t.Fatalf("после выбора OK: %s", b.currentProvider())
+	}
+	b.applyProviderPush("all|vk,max,ok")
+	if !b.isBothMode() || !b.allMode {
+		t.Fatalf("после выбора трёх сервисов: %s", b.modeTitle())
+	}
+	b.applyProviderPush("max|max")
+	if b.isBothMode() || b.currentProvider() != "max" {
+		t.Fatalf("после выбора MAX: %s", b.modeTitle())
+	}
+	b.applyProviderPush("|ok")
+	if b.currentProvider() != "ok" {
+		t.Fatal("сервис телефона отвязали: нужен оставшийся")
+	}
+	for _, bad := range []string{"", "ok", "ok|", "|", "bad|vk"} {
+		b.applyProviderPush(bad)
+	}
+	if b.currentProvider() != "ok" {
+		t.Fatalf("испорченный кадр сменил сервис на %s", b.currentProvider())
+	}
+}

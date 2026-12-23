@@ -572,6 +572,9 @@ func RunSession(
 		if deviceInfo != "" {
 			frames = append(frames, "DEVICEINFO:"+deviceInfo)
 		}
+		if activeTurnBinding != nil {
+			frames = append(frames, bindWatchFrame)
+		}
 		for _, info := range frames {
 			pkt := getPktBuf(len(info))
 			copy(pkt, info)
@@ -767,6 +770,9 @@ func RunSession(
 				continue
 			}
 			if tp.RawMode && (n < 20 || pkt[0]>>4 != 4) {
+				if state, ok := strings.CutPrefix(string(pkt[:min(n, 128)]), providerPushPrefix); ok && activeTurnBinding != nil {
+					activeTurnBinding.applyProviderPush(state)
+				}
 				putPktBuf(pkt)
 				continue
 			}
