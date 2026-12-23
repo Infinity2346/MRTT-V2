@@ -364,6 +364,7 @@ func main() {
 	}()
 
 	go statsLoop(ctx, *configDir)
+	go runWorkerSummary(ctx)
 	go expiredPasswordJanitor(ctx, time.Minute)
 
 	if !*noWeb {

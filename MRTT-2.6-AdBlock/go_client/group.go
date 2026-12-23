@@ -531,6 +531,9 @@ func WorkerGroup(
 					if u, p, urls, leaseErr := activeTurnBinding.requestCallCredentials(sessionCtx, false, groupID-1); leaseErr == nil {
 						credsSnapshot.User, credsSnapshot.Pass, credsSnapshot.TurnURLs = u, p, urls
 					}
+					credsSnapshot.Service, credsSnapshot.CallSlot = activeTurnBinding.groupService(groupID - 1)
+				} else {
+					credsSnapshot.Service, credsSnapshot.CallSlot = ownCredsService(hash), hashIndex
 				}
 
 				sessStarted := time.Now()
@@ -626,7 +629,8 @@ func WorkerGroup(
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN allocation error")
 					} else {
-						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
+						log.Printf("[ВОРКЕР #%d] %s, звонок %d. Ошибка (попытка %d): %s", wid,
+							workerServiceName(credsSnapshot.Service), credsSnapshot.CallSlot, attempt, errStr)
 					}
 
 					// «error 29» (лимит запросов VK) и «cannot create socket» (TURN
@@ -751,4 +755,8 @@ type Credentials struct {
 	Pass          string
 	TurnURLs      []string
 	CacheStreamID int
+	// Service и CallSlot — чей это TURN (vk, max, ok, teams, vk-own, max-own) и
+	// номер звонка: подпись воркера в журналах клиента и сервера.
+	Service  string
+	CallSlot int
 }

@@ -370,28 +370,24 @@ func (d *Dispatcher) readLoop() {
 			continue
 		}
 
-		// AdBlock и отдельный DNS для приложений (IPv4/UDP:53 из TUN).
+		// DNS приложений (IPv4/UDP:53 из TUN): выбор DNS для сайта и реклама.
 		if d.tunFile != nil && n > 0 && IsDNS(buf[:n]) {
-			filter := adFilter
-			adEnd := 0
-			adBlocked := false
-			if filter != nil {
-				if !filter.perApp {
-					if replyLen, ok := filter.Reply(buf[:n]); ok {
-						observeSmartAIDNS(buf[:n], true)
-						_, _ = d.tunFile.Write(buf[:replyLen])
-						continue
-					}
-				} else {
-					adEnd, adBlocked = filter.BlockedEnd(buf[:n])
-				}
-			}
-			observeSmartAIDNS(buf[:n], adBlocked)
-			if (adBlocked || appDNSEnabled.Load()) && d.handlePerAppDNS(buf[:n], filter, adBlocked, adEnd) {
+			if d.handleSiteDNS(buf[:n]) {
 				continue
 			}
+			if filter := adFilter; filter != nil && !filter.perApp {
+				if replyLen, ok := filter.Reply(buf[:n]); ok {
+					observeSmartAIDNS(buf[:n], true)
+					_, _ = d.tunFile.Write(buf[:replyLen])
+					continue
+				}
+			}
+			observeSmartAIDNS(buf[:n], false)
 		} else if d.tunFile != nil && n >= 20 {
 			observeSmartAITLSSNI(buf[:n])
+			if d.handleSitePacket(buf[:n]) {
+				continue
+			}
 		}
 
 		// Прямой выход для приложений «Только AdBlock» (см. direct_exit.go):
@@ -659,9 +655,6 @@ func (d *Dispatcher) writeLoop() {
 		if d.tunFile != nil {
 			if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
 				log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
-			}
-			if appDNSEnabled.Load() {
-				zeroDNSResponseTTLsInIPv4UDPPacket(pkt)
 			}
 			if _, err := d.tunFile.Write(pkt); err != nil {
 				d.downWriteErrors.Add(1)

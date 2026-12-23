@@ -277,7 +277,8 @@ class RawTunVpnService : VpnService() {
                 domainWhitelist = routeWhitelist,
                 addressWhitelist = addressWhitelist,
                 preferExcludeRoutes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
-                protectedIps = dnsServers,
+                // Служебные адреса Go: DNS для всех сайтов и разбор рекламы в видео.
+                protectedIps = dnsServers + "198.18.0.0/15",
                 deadlineMs = BypassRoutes.DEFAULT_BUILD_DEADLINE_MS,
             )
             val elapsedMs = SystemClock.elapsedRealtime() - startedAt

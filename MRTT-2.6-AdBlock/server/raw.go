@@ -94,6 +94,7 @@ type downlinkWorker struct {
 	closed    bool
 	failed    atomic.Bool
 	lastRx    atomic.Int64 // unix ms последнего пакета от клиента (данные или keepalive)
+	sentBytes atomic.Int64 // байт отправлено клиенту через этот поток
 }
 
 // downlinkStaleAfter — сколько поток может молчать, прежде чем downlink
@@ -186,6 +187,7 @@ func (w *downlinkWorker) run() {
 		if err == nil {
 			atomic.AddInt64(&totalBytesToClient, int64(len(pkt)))
 			addRawDownlinkBytes(w.deviceID, int64(len(pkt)))
+			w.sentBytes.Add(int64(len(pkt)))
 			putBuf2048(pkt)
 		} else {
 			w.failed.Store(true)
@@ -1028,7 +1030,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		return
 	}
 	if strings.HasPrefix(first, "BINDING:") {
-		debugLogf("[RAW] BINDING proxy от %v", clientConn.RemoteAddr())
+		debugLogf("[ПРИВЯЗКА] Запрос кредов пришёл не по HTTPS, а через порт туннеля (Маяк, VK Teams или прямой UDP) от %v", clientConn.RemoteAddr())
 		handleBindingProxy(ctx, clientConn, strings.TrimPrefix(first, "BINDING:"))
 		return
 	}
@@ -1056,14 +1058,14 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		password = parts[1]
 	}
 	if !connectionCredentialMatches(clientConn, password) {
-		debugLogf("[RAW] Отказ wrong_password для device=%s от %v", deviceID, clientConn.RemoteAddr())
+		log.Printf("[ВОРКЕР] ОТКАЗ: неверный пароль, устройство %s, relay %v", shortDevice(deviceID), clientConn.RemoteAddr())
 		clientConn.Write([]byte("DENIED:wrong_password"))
 		return
 	}
 
 	if isGetConf {
 		if denial := remoteSubscriptionAdmission(ctx, password, deviceID); denial != "" {
-			debugLogf("[RAW] Отказ admission=%s для device=%s", denial, deviceID)
+			log.Printf("[ВОРКЕР] ОТКАЗ подписки %s, устройство %s", denial, shortDevice(deviceID))
 			clientConn.Write([]byte(denial))
 			return
 		}
@@ -1073,7 +1075,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	assignedIP, routing, denial := authorizeRawLocked(wireDeviceID, password, isGetConf)
 	if denial != "" {
 		dbMutex.Unlock()
-		debugLogf("[RAW] Отказ authorize=%s для device=%s (getConf=%v)", denial, wireDeviceID, isGetConf)
+		log.Printf("[ВОРКЕР] ОТКАЗ %s, устройство %s", denial, shortDevice(wireDeviceID))
 		clientConn.Write([]byte(denial))
 		return
 	}
@@ -1120,8 +1122,8 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			break
 		}
 	}
-	log.Printf("[RAW] Сессия %s зарегистрирована (ip=%s, getConf=%v)", deviceID, assignedIP, isGetConf)
-	defer log.Printf("[RAW] Сессия %s (ip=%s) завершена", deviceID, assignedIP)
+	session := startWorkerSession(deviceID, assignedIP, clientConn.RemoteAddr(), &dlWorker.sentBytes)
+	defer session.finish()
 
 	activeDevicesMu.Lock()
 	activeDevices[deviceID]++
@@ -1162,6 +1164,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	for {
 		select {
 		case <-ctx.Done():
+			session.setReason("сервер остановлен")
 			return
 		default:
 		}
@@ -1173,13 +1176,20 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		if err != nil {
 			if isNetTimeout(err) {
 				if ctx.Err() != nil {
+					session.setReason("сервер остановлен")
 					return
 				}
 				silence := time.Since(lastActivity)
 				if silence > idleTimeout || silence > replacedTimeout && router.hasFreshPeer(assignedIP, dlWorker, time.Now()) {
+					session.setReason(fmt.Sprintf("клиент молчал %d с (relay умер, сон телефона или смена сети)", int(silence.Seconds())))
 					return
 				}
 				continue
+			}
+			if dlWorker.failed.Load() {
+				session.setReason("не удалось отправить клиенту: " + err.Error())
+			} else {
+				session.setReason("ошибка чтения: " + err.Error())
 			}
 			return
 		}
@@ -1206,7 +1216,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			// идущей записи потока downlink.
 			continue
 		}
+		if nn < 64 && bytes.HasPrefix((*b)[:nn], []byte(workerInfoPrefix)) {
+			session.applyInfo(string((*b)[:nn]))
+			continue
+		}
 		if string((*b)[:nn]) == "DISCONNECT_RAW:"+wireDeviceID {
+			session.setReason("клиент сам закрыл воркер")
 			_ = clientConn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
 			_, _ = clientConn.Write([]byte("RAW_DISCONNECTED"))
 			return
@@ -1223,6 +1238,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		}
 		atomic.AddInt64(&totalBytesFromClient, int64(nn))
 		addRawUplinkBytes(deviceID, int64(nn))
+		session.up.Add(int64(nn))
 		if wErr != nil {
 			if atomic.CompareAndSwapUint32(&router.uplinkErrLogged, 0, 1) {
 				log.Printf("[RAW] Ошибка записи в TUN (ip=%s): %v", assignedIP, wErr)

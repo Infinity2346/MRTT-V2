@@ -382,7 +382,10 @@ object SmartAiEngine {
             val isMediaGuess = !adSig.isAd && pred.pMedia >= 0.55f
 
             val currentGlobalDns = runCatching { settingsStore.goDnsPreset.first() }.getOrDefault("auto")
-            val raced = if (cfg.smartDnsEnabled && !isMediaGuess) {
+            // Живой трафик: DNS каждому сайту подбирает Go, сравнивая, с каким сайт
+            // реально открывается (go_client/site_dns.go). Своя гонка — только для ручной проверки.
+            val pickDnsHere = cfg.smartDnsEnabled && observedBlocked == null
+            val raced = if (pickDnsHere && !isMediaGuess) {
                 SmartAiDnsRacer.pickFastestDnsForDomain(
                     domain = domain,
                     isRussian = isRussianGuess,
@@ -395,7 +398,7 @@ object SmartAiEngine {
             if (raced != null) {
                 SmartAiTrafficGuardian.recordDnsOutcome(raced.presetId, domain, ok = true, latencyMs = raced.latencyMs)
                 signals.add("Быстрый DNS для $domain: ${raced.title} (${raced.latencyMs} мс)")
-            } else if (cfg.smartDnsEnabled) {
+            } else if (pickDnsHere) {
                 SmartAiTrafficGuardian.recordDnsOutcome(currentGlobalDns, domain, ok = false, latencyMs = 1500)
             }
 
@@ -446,7 +449,7 @@ object SmartAiEngine {
 
             // Если сайт отказал в доступе (403/451/блок) — принудительно ищем ДРУГОЙ рабочий DNS!
             val siteRefusedAccess = httpStatus == 403 || httpStatus == 451 || (isGeoAi && httpStatus == 0)
-            val effectiveRaced = if (siteRefusedAccess && cfg.smartDnsEnabled) {
+            val effectiveRaced = if (siteRefusedAccess && pickDnsHere) {
                 SmartAiDnsRacer.pickFastestDnsForDomain(
                     domain = domain,
                     isRussian = isRussianGuess,
@@ -509,11 +512,15 @@ object SmartAiEngine {
             }
         }
 
+        if (cfg.enabled && region != AiRegion.UNKNOWN && confidence >= 0.8f) {
+            TunnelManager.sendSiteRegion(domain, russian = region == AiRegion.RUSSIAN)
+        }
+
         val reason = buildString {
             append("${region.label}, ${contentKind.label} -> ${route.label}")
             if (adAction == AiAdAction.BLOCK) append(", AdBlock: Блокировать")
             else if (contentKind == AiContentKind.MEDIA) append(", медиа защищено от ложной блокировки")
-            append("; DNS: ${SettingsStore.goDnsDisplay(dnsPreset).title}")
+            if (dnsPreset.isNotBlank() && observedBlocked == null) append("; DNS: ${SettingsStore.goDnsDisplay(dnsPreset).title}")
             if (signals.isNotEmpty()) {
                 append(" (${signals.take(3).joinToString("; ")})")
             }
@@ -524,18 +531,13 @@ object SmartAiEngine {
         var outcome = "Рекомендация сформирована"
 
         if (allowAutoApply && cfg.enabled && (confidence >= cfg.minAutoApplyConfidence || adaptiveDecision?.shouldAutoBlockAd == true)) {
-            if (cfg.adDetectionEnabled && (cfg.adDetectionAutoApply || adaptiveDecision?.shouldAutoBlockAd == true) && adAction == AiAdAction.BLOCK && !inAdBlock && !inAdAllow) {
+            // Внутри туннеля рекламу распознаёт Go по нескольким признакам сразу;
+            // одного похожего имени мало, так закрывались и обычные сайты.
+            if (!TunnelManager.running.value && cfg.adDetectionEnabled && (cfg.adDetectionAutoApply || adaptiveDecision?.shouldAutoBlockAd == true) && adAction == AiAdAction.BLOCK && !inAdBlock && !inAdAllow) {
                 val ok = safeApplyAdBlock(adBlock, domain, block = true, cfg.autoRollbackEnabled)
                 if (ok) {
                     applied = true
                     outcome = "Реклама вырезана в AdBlock MRTT"
-                }
-            }
-            if (cfg.smartDnsEnabled && adaptiveDecision?.shouldSwitchGlobalDns == true && dnsPreset.isNotBlank()) {
-                val ok = safeApplyDnsPreset(context, settingsStore, dnsPreset, NetworkDns.current(context))
-                if (ok) {
-                    applied = true
-                    outcome = "DNS переключён на ${SettingsStore.goDnsDisplay(dnsPreset).title}"
                 }
             }
             if (adaptiveDecision?.scenario == SmartAiTrafficGuardian.TrafficScenario.GAME_DIRECT_LOW_PING && !inBypass) {
@@ -649,9 +651,12 @@ object SmartAiEngine {
 
     // ───────────── Smart DNS: бенчмарк существующих DNS-пресетов MRTT + безопасный выбор + откат ─────────────
 
+    /**
+     * Сравнивает DNS и показывает самый быстрый. DNS в настройках не меняет: свой DNS
+     * выбирает пользователь, а при «Авто DNS» он подбирается каждому сайту отдельно.
+     */
     suspend fun runSmartDnsBenchmarkAndSelect(
         context: Context,
-        applyBest: Boolean = _settings.value.smartDnsAutoApply,
     ): AiDnsProbeScore? = withContext(Dispatchers.IO) {
         ensureInitialized(context)
         if (_busy.value) return@withContext null
@@ -696,12 +701,9 @@ object SmartAiEngine {
                 return@withContext null
             }
             lastSelectedDns = best.presetId
-            lastDnsReason = "Выбран ${best.title}: доступен (${best.latencyMs} мс, рейтинг ${best.score.toInt()})"
+            lastDnsReason = "Быстрее всех ${best.title}: доступен (${best.latencyMs} мс, рейтинг ${best.score.toInt()})"
             appendLog(AiLogCategory.DNS, "", lastDnsReason, best.detail)
 
-            if (applyBest && _settings.value.smartDnsEnabled) {
-                safeApplyDnsPreset(context, settingsStore, best.presetId, networkDns)
-            }
             recomputeStats()
             best
         } finally {
@@ -793,6 +795,10 @@ object SmartAiEngine {
             appendLog(AiLogCategory.ROLLBACK, domain, "Заблокировано опасное исключение из VPN", "Защищённый зарубежный сервис")
             return false
         }
+        // «Только выбранные сайты через VPN» — выбор пользователя, ИИ его не меняет.
+        if (runCatching { settingsStore.routeWhitelist.first() }.getOrDefault(false)) return false
+        // Действует сразу для новых соединений; запись ниже — для следующих подключений.
+        TunnelManager.sendSiteRoute(domain, direct)
         val prev = runCatching { settingsStore.bypassRoutes.first() }.getOrDefault("")
         val lines = prev.lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
         val alreadyPresent = lines.any { it.equals(domain, ignoreCase = true) }
@@ -846,7 +852,13 @@ object SmartAiEngine {
             "dns" -> if (snap.previousGoDnsPreset.isNotBlank()) {
                 settingsStore.saveGoDns(snap.previousGoDnsPreset)
             }
-            "routing" -> settingsStore.saveBypassRoutes(snap.previousBypassRoutes)
+            "routing" -> {
+                settingsStore.saveBypassRoutes(snap.previousBypassRoutes)
+                if (snap.targetDomain.isNotBlank()) {
+                    val wasDirect = snap.previousBypassRoutes.lines().any { it.trim().equals(snap.targetDomain, ignoreCase = true) }
+                    TunnelManager.sendSiteRoute(snap.targetDomain, wasDirect)
+                }
+            }
             "workers" -> if (snap.previousWorkers > 0) {
                 settingsStore.saveTransportWorkers("default", "vk", snap.previousWorkers)
             }
@@ -905,6 +917,7 @@ object SmartAiEngine {
             if (route == AiRouteAction.DIRECT) {
                 safeApplyDirectRoute(settingsStore, domain, _settings.value.autoRollbackEnabled)
             } else {
+                TunnelManager.sendSiteRoute(domain, direct = false)
                 // Убираем домен из BypassRoutes, если пользователь перевёл его на VPN.
                 val filtered = currentBypass.lines().map { it.trim() }
                     .filter { it.isNotEmpty() && !it.equals(domain, ignoreCase = true) }
@@ -1136,13 +1149,13 @@ object SmartAiEngine {
     /** Ускорение туннеля при долгой загрузке картинок/файлов: выбирает самый быстрый DNS и гарантирует проход медиа. */
     suspend fun boostTunnelForSlowMedia(context: Context, domain: String = ""): String = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        val best = runSmartDnsBenchmarkAndSelect(context, applyBest = true)
+        val best = runSmartDnsBenchmarkAndSelect(context)
         if (domain.isNotBlank()) {
             val adBlock = AdBlock(context.filesDir)
             runCatching { adBlock.addAllow(domain) }
         }
         val msg = if (best != null) {
-            "Туннель оптимизирован для быстрой загрузки медиа/файлов: активен ${best.title} (${best.latencyMs} мс)"
+            "Быстрее всех сейчас отвечает ${best.title} (${best.latencyMs} мс). DNS из настроек не изменён"
         } else {
             "Выполнена проверка туннеля для ускорения загрузки медиа/файлов"
         }

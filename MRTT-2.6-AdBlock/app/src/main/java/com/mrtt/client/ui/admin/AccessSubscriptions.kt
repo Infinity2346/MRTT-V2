@@ -24,6 +24,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.AdminApiClient
+import com.mrtt.client.PROVIDER_ALL
+import com.mrtt.client.providerFits
 import com.mrtt.client.LegacyMrttLink
 import com.mrtt.client.MRTTColors
 import com.mrtt.client.ManagedServer
@@ -378,7 +380,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
 
     if (bulk) {
         var accounts by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
-        var provider by remember { mutableStateOf("both") }
+        var provider by remember { mutableStateOf(PROVIDER_ALL) }
         MrttDialog(onDismissRequest = { if (!saving) bulk = false }, title = { Text("Для всех подписок") },
             text = { AccountSlots(server, accounts, provider, !saving, { accounts = it }, { provider = it }) },
             confirmButton = {
@@ -654,7 +656,7 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                     val bound = if (memberKnown || part.accounts.isNotEmpty()) memberAccounts.keys else null
                     val provider = if (bound == null || bound.isNotEmpty()) {
                         val validBoundProvider: (String) -> Boolean = { p ->
-                            bound == null || (if (p == "both") bound.size >= 2 else p in bound)
+                            bound == null || providerFits(p, bound)
                         }
                         providers[node]?.defaults?.get(member.password)?.takeIf { it.isNotBlank() && validBoundProvider(it) }
                             ?: part.provider.takeIf(validBoundProvider)

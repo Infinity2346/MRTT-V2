@@ -76,6 +76,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.AdminApiClient
+import com.mrtt.client.PROVIDER_ALL
+import com.mrtt.client.providerFits
+import com.mrtt.client.PROVIDER_BOTH
+import com.mrtt.client.isMultiProvider
+import com.mrtt.client.isTransportProvider
+import com.mrtt.client.sortServices
 import com.mrtt.client.ConnectionProfile
 import com.mrtt.client.LegacyMrttLink
 import com.mrtt.client.PeerAddress
@@ -835,7 +841,7 @@ private fun AdminPasswordCard(
                     InfoStat(label = "Транспорт", value = formatProviderLabel(defaultProvider), modifier = Modifier.weight(1f))
                 }
             }
-        } else if (accounts.isNotEmpty() && defaultProvider == "both") {
+        } else if (accounts.isNotEmpty() && isMultiProvider(defaultProvider)) {
             Row(Modifier.fillMaxWidth()) {
                 InfoStat(label = "Транспорт", value = formatProviderLabel(defaultProvider), modifier = Modifier.weight(1f))
             }
@@ -1167,7 +1173,7 @@ private fun PasswordDetailsSheet(
             if (accounts["ok"].orEmpty().isNotEmpty() || defaultProvider == "ok") {
                 InfoStat(label = "Аккаунты OK (Beta)", value = okDetails)
             }
-            if (accounts.isNotEmpty() && (defaultProvider == "vk" || defaultProvider == "max" || defaultProvider == "ok" || defaultProvider == "both")) {
+            if (accounts.isNotEmpty() && isTransportProvider(defaultProvider)) {
                 InfoStat(label = "Транспорт", value = formatProviderLabel(defaultProvider))
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -1282,17 +1288,15 @@ internal fun serverAccessJson(
         access.put("auto", 1)
     } else {
         val validBound = boundProviders
-            ?.mapNotNull { it.takeIf { p -> p == "vk" || p == "max" || p == "ok" } }
-            ?.distinct()
-            ?.sortedBy { when (it) { "vk" -> 0; "max" -> 1; else -> 2 } }
+            ?.let(::sortServices)
         val effectiveProvider = if (validBound != null) {
             when {
-                provider == "both" && "vk" in validBound && "max" in validBound -> "both"
-                provider != null && provider != "both" && provider in validBound -> provider
+                provider != null && providerFits(provider, validBound) -> provider
+                provider == PROVIDER_ALL && providerFits(PROVIDER_BOTH, validBound) -> PROVIDER_BOTH
                 else -> validBound.firstOrNull()
             }
         } else {
-            provider?.takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }
+            provider?.takeIf(::isTransportProvider)
         }
         if (effectiveProvider != null) access.put("prov", effectiveProvider)
         if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
@@ -1310,7 +1314,7 @@ internal fun adminProfileProvider(
 ): String? {
     defaults[password]?.let { return it }
     return runCatching {
-        org.json.JSONObject(currentAccess).optString("prov").takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }
+        org.json.JSONObject(currentAccess).optString("prov").takeIf(::isTransportProvider)
     }.getOrNull()
 }
 
@@ -1399,7 +1403,7 @@ private fun ApplyAccountsToAllCard(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var accounts by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
-    var provider by remember { mutableStateOf("both") }
+    var provider by remember { mutableStateOf(PROVIDER_ALL) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     val available = accountList?.getOrNull()

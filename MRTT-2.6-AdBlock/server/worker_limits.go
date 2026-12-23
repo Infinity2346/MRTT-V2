@@ -78,7 +78,7 @@ func manageWorkerLimits(path string, input io.Reader) (any, error) {
 }
 
 // readDefaultProvider returns the server-configured default transport provider
-// ("vk" or "max") for passwordID from worker-limits.json, or "" if unset/missing.
+// ("vk", "max", "ok", "both" or "all") for passwordID from worker-limits.json, or "" if unset/missing.
 func readDefaultProvider(path, passwordID string) string {
 	if path == "" || passwordID == "" {
 		return ""

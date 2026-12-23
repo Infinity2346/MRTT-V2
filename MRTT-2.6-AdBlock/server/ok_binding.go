@@ -408,7 +408,6 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 		response, paramErr := post("vchat.getConversationParams", url.Values{"conversationId": {callState.ID}})
 		if paramErr == nil {
 			if saved, ok := usable(parseCallsTURNParameters(response)); ok {
-				debugLogf("[OK (Beta)] Выдан TURN-доступ account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(saved.URLs))
 				return saved, nil
 			}
 		} else if !errors.Is(paramErr, errCallsGone) && !errors.Is(paramErr, errCallsRefused) {
@@ -424,7 +423,6 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 	}
 	if ready, ok := usable(direct); ok {
 		callState.ID = conversationID
-		debugLogf("[OK (Beta)] Выдан TURN-доступ (из startConversation) account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(ready.URLs))
 		return ready, nil
 	}
 	stage = "turn"
@@ -432,7 +430,6 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 	if err == nil {
 		if ready, ok := usable(parseCallsTURNParameters(response)); ok {
 			callState.ID = conversationID
-			debugLogf("[OK (Beta)] Выдан TURN-доступ account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(ready.URLs))
 			return ready, nil
 		}
 		err = errors.New("OK: в параметрах звонка нет TURN")
@@ -453,7 +450,6 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 		return lease, err
 	}
 	callState.ID = conversationID
-	debugLogf("[OK (Beta)] Выдан TURN-доступ (по ссылке звонка) account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(ready.URLs))
 	return ready, nil
 }
 
@@ -462,7 +458,7 @@ func isValidBindingProvider(provider string) bool {
 }
 
 func isValidDefaultProvider(provider string) bool {
-	return provider == "vk" || provider == "max" || provider == "ok" || provider == "both"
+	return provider == "vk" || provider == "max" || provider == "ok" || isMultiProvider(provider)
 }
 
 func accountProviderFor(transport string) string {

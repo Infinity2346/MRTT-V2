@@ -5,36 +5,22 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.VpnService
-import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.system.OsConstants
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import javax.net.SocketFactory
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 
 /**
  * Локальный AdBlock без VPN-туннеля: в TUN направляется только виртуальный DNS-адрес,
@@ -58,18 +44,6 @@ class AdBlockVpnService : VpnService() {
     private val upstreamLock = Any()
     private var cachedUpstreams: List<InetAddress> = emptyList()
     private var cachedUpstreamsAtMs: Long = 0L
-    private val dohClientLazy = lazy {
-        OkHttpClient.Builder()
-            .socketFactory(protectedSocketFactory())
-            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .connectTimeout(UPSTREAM_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-            .readTimeout(DOH_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-            .writeTimeout(UPSTREAM_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-            .callTimeout(DOH_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(false)
-            .build()
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == ACTION_STOP) {
             shutdown()
@@ -95,11 +69,6 @@ class AdBlockVpnService : VpnService() {
     override fun onDestroy() {
         shutdown()
         pool.shutdownNow()
-        if (dohClientLazy.isInitialized()) {
-            val client = dohClientLazy.value
-            runCatching { client.dispatcher.executorService.shutdownNow() }
-            runCatching { client.connectionPool.evictAll() }
-        }
         super.onDestroy()
     }
 
@@ -164,9 +133,6 @@ class AdBlockVpnService : VpnService() {
             stopping = false
             old to nextGeneration
         }
-        appDnsOverrides = runCatching {
-            runBlocking(Dispatchers.IO) { AppDns.parse(SettingsStore(applicationContext).appDns.first()) }
-        }.getOrDefault(emptyMap())
         invalidateUpstreams()
         blocked.value = 0
         running.value = true
@@ -266,11 +232,6 @@ class AdBlockVpnService : VpnService() {
     }
 
     private fun forward(query: Query, output: FileOutputStream) {
-        val override = resolveAppDnsOverride(query)
-        if (override != null && !override.equals("operator", ignoreCase = true)) {
-            forwardOverride(query, override, output)
-            return
-        }
         val upstreams = resolveUpstreams()
         for (upstream in upstreams) {
             if (stopping) return
@@ -282,85 +243,6 @@ class AdBlockVpnService : VpnService() {
             }.getOrDefault(false)
             if (delivered) return
             invalidateUpstreams()
-        }
-    }
-
-    private fun noteDnsAppIssue(message: String) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - dnsOwnerDiagAtMs < 30_000L) return
-        dnsOwnerDiagAtMs = now
-        Log.w(TAG, "[DNS-APP] $message")
-        TunnelManager.addDnsAppLog(message, isError = true)
-    }
-
-    private fun noteDnsAppApplied(pkg: String, dnsArg: String) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - dnsOwnerOkAtMs < 30_000L) return
-        dnsOwnerOkAtMs = now
-        val message = "Отдельный DNS применён: $pkg → $dnsArg"
-        Log.i(TAG, "[DNS-APP] $message")
-        TunnelManager.addDnsAppLog(message)
-    }
-
-    private fun resolveAppDnsOverride(query: Query): String? {
-        val overrides = appDnsOverrides
-        if (overrides.isEmpty()) return null
-        if (Build.VERSION.SDK_INT < 29) {
-            noteDnsAppIssue("отдельный DNS требует Android 10 (API 29+)")
-            return null
-        }
-        try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val uid = ConnectionOwnerLookup.resolve(
-                cm,
-                OsConstants.IPPROTO_UDP,
-                InetAddress.getByAddress(query.src),
-                query.srcPort,
-                InetAddress.getByAddress(DNS_BYTES),
-                53,
-            )
-            if (uid < 0) {
-                noteDnsAppIssue("UID владельца DNS-запроса не найден — запрос уйдёт в DNS оператора (port=${query.srcPort})")
-                return null
-            }
-            val packages = packageManager.getPackagesForUid(uid)
-            if (packages == null) {
-                noteDnsAppIssue("PackageManager не вернул пакеты для UID=$uid")
-                return null
-            }
-            val override = AppDns.pickForPackages(packages, overrides)
-            if (override != null) {
-                noteDnsAppApplied(packages.joinToString(), override)
-            }
-            return override
-        } catch (e: Exception) {
-            noteDnsAppIssue("ошибка Android при определении владельца DNS: ${e::class.simpleName}: ${e.message}")
-            return null
-        }
-    }
-
-    private fun forwardOverride(query: Query, dnsArg: String, output: FileOutputStream) {
-        val endpoints = AppDns.endpoints(dnsArg)
-        for (endpoint in endpoints) {
-            if (stopping) return
-            val data = runCatching {
-                when (endpoint.kind) {
-                    "udp" -> udpExchange(endpoint.host, endpoint.port, query.dns)
-                    "tcp" -> streamExchange(endpoint.host, endpoint.port, encrypted = false, query.dns)
-                    "tls" -> streamExchange(endpoint.host, endpoint.port, encrypted = true, query.dns)
-                    "doh" -> dohExchange(endpoint.url, query.dns)
-                    else -> null
-                }
-            }.getOrNull()
-            if (data != null && isValidDnsResponse(query.dns, data)) {
-                writeReply(query, data, output)
-                return
-            }
-        }
-        // Не откатываемся молча на DNS оператора, чтобы не сливать запросы приложения.
-        noteDnsAppIssue("выбранный DNS не ответил или вернул ошибку: $dnsArg")
-        if (!stopping) {
-            writeReply(query, rcodeReply(query.dns, 2), output)
         }
     }
 
@@ -381,12 +263,12 @@ class AdBlockVpnService : VpnService() {
             null
         } ?: return null
         if ((reply[2].toInt() and 0x02) != 0 && isValidDnsResponse(dns, reply)) {
-            return runCatching { streamExchange(host, port, encrypted = false, dns) }.getOrNull() ?: reply
+            return runCatching { streamExchange(host, port, dns) }.getOrNull() ?: reply
         }
         return reply
     }
 
-    private fun streamExchange(host: String, port: Int, encrypted: Boolean, dns: ByteArray): ByteArray? {
+    private fun streamExchange(host: String, port: Int, dns: ByteArray): ByteArray? {
         val raw = Socket()
         try {
             if (!protect(raw)) {
@@ -395,19 +277,7 @@ class AdBlockVpnService : VpnService() {
             }
             raw.soTimeout = UPSTREAM_TIMEOUT_MS
             raw.connect(InetSocketAddress(host, port), UPSTREAM_TIMEOUT_MS)
-            val socket: Socket = if (encrypted) {
-                val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
-                    .createSocket(raw, host, port, true) as SSLSocket
-                ssl.soTimeout = UPSTREAM_TIMEOUT_MS
-                ssl.sslParameters = ssl.sslParameters.apply {
-                    endpointIdentificationAlgorithm = "HTTPS"
-                }
-                ssl.startHandshake()
-                ssl
-            } else {
-                raw
-            }
-            socket.use { s ->
+            raw.use { s ->
                 val out = DataOutputStream(s.getOutputStream())
                 out.writeShort(dns.size)
                 out.write(dns)
@@ -425,62 +295,6 @@ class AdBlockVpnService : VpnService() {
         }
     }
 
-    private fun dohExchange(endpoint: String, dns: ByteArray): ByteArray? {
-        val request = Request.Builder()
-            .url(endpoint)
-            .header("Accept", DNS_MEDIA_TYPE)
-            .post(dns.toRequestBody(dnsMessageMediaType))
-            .build()
-        dohClientLazy.value.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
-            if (contentType != DNS_MEDIA_TYPE) return null
-            val stream = response.body?.byteStream() ?: return null
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(4096)
-            var total = 0
-            while (true) {
-                val read = stream.read(buf)
-                if (read < 0) break
-                total += read
-                if (total > 65535) return null
-                out.write(buf, 0, read)
-            }
-            return out.toByteArray()
-        }
-    }
-
-    private fun protectedSocketFactory(): SocketFactory = object : SocketFactory() {
-        private fun open(): Socket = Socket().also {
-            if (!protect(it)) {
-                it.close()
-                throw IOException("protect() failed")
-            }
-        }
-
-        private fun connect(remote: InetSocketAddress, local: InetSocketAddress? = null): Socket {
-            val socket = open()
-            try {
-                if (local != null) socket.bind(local)
-                socket.connect(remote, UPSTREAM_TIMEOUT_MS)
-                return socket
-            } catch (t: Throwable) {
-                runCatching { socket.close() }
-                throw t
-            }
-        }
-
-        override fun createSocket(): Socket = open()
-        override fun createSocket(host: String, port: Int): Socket =
-            connect(InetSocketAddress(host, port))
-        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
-            connect(InetSocketAddress(host, port), InetSocketAddress(localHost, localPort))
-        override fun createSocket(host: InetAddress, port: Int): Socket =
-            connect(InetSocketAddress(host, port))
-        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
-            connect(InetSocketAddress(address, port), InetSocketAddress(localAddress, localPort))
-    }
-
     private fun isValidDnsResponse(query: ByteArray, resp: ByteArray): Boolean {
         if (resp.size < 12 || query.size < 12) return false
         if (resp[0] != query[0] || resp[1] != query[1]) return false
@@ -493,7 +307,7 @@ class AdBlockVpnService : VpnService() {
         if (stopping || raw.size < 12) return
         val maxPayload = MTU - 28
         val data = if (raw.size <= maxPayload) {
-            if (appDnsOverrides.isNotEmpty()) raw.copyOf().also(::zeroDnsResponseTtls) else raw
+            raw
         } else {
             val qEnd = questionEnd(query.dns).coerceAtMost(maxPayload)
             val truncated = ByteArray(qEnd.coerceAtLeast(12))
@@ -522,34 +336,6 @@ class AdBlockVpnService : VpnService() {
             off += 1 + b
         }
         return -1
-    }
-
-    private fun zeroDnsResponseTtls(msg: ByteArray) {
-        if (msg.size < 12 || (msg[2].toInt() and 0x80) == 0) return
-        val qd = ((msg[4].toInt() and 0xff) shl 8) or (msg[5].toInt() and 0xff)
-        val an = ((msg[6].toInt() and 0xff) shl 8) or (msg[7].toInt() and 0xff)
-        val ns = ((msg[8].toInt() and 0xff) shl 8) or (msg[9].toInt() and 0xff)
-        val ar = ((msg[10].toInt() and 0xff) shl 8) or (msg[11].toInt() and 0xff)
-        var off = 12
-        repeat(qd) {
-            off = skipDnsName(msg, off)
-            if (off < 0 || off + 4 > msg.size) return
-            off += 4
-        }
-        repeat(an + ns + ar) {
-            off = skipDnsName(msg, off)
-            if (off < 0 || off + 10 > msg.size) return
-            val rrType = ((msg[off].toInt() and 0xff) shl 8) or (msg[off + 1].toInt() and 0xff)
-            val rdLen = ((msg[off + 8].toInt() and 0xff) shl 8) or (msg[off + 9].toInt() and 0xff)
-            if (off + 10 + rdLen > msg.size) return
-            if (rrType != 41) {
-                msg[off + 4] = 0
-                msg[off + 5] = 0
-                msg[off + 6] = 0
-                msg[off + 7] = 0
-            }
-            off += 10 + rdLen
-        }
     }
 
     private class Query(val src: ByteArray, val srcPort: Int, val dns: ByteArray)
@@ -654,26 +440,10 @@ class AdBlockVpnService : VpnService() {
         )
         private const val UPSTREAM_CACHE_MS = 3_000L
         private const val UPSTREAM_TIMEOUT_MS = 2_500
-        private const val DOH_TIMEOUT_MS = 4_000
         private const val MTU = 1500
-        private const val DNS_MEDIA_TYPE = "application/dns-message"
-        private val dnsMessageMediaType = DNS_MEDIA_TYPE.toMediaType()
-
-        @Volatile
-        private var appDnsOverrides: Map<String, String> = emptyMap()
-
-        @Volatile
-        private var dnsOwnerDiagAtMs = 0L
-
-        @Volatile
-        private var dnsOwnerOkAtMs = 0L
 
         val running = MutableStateFlow(false)
         val blocked = MutableStateFlow(0L)
-
-        fun setAppDnsOverrides(overrides: Map<String, String>) {
-            appDnsOverrides = overrides
-        }
 
         @Volatile
         private var resumeAfterTunnel = false

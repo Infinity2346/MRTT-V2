@@ -71,6 +71,9 @@ func validBindingGrantShape(g string) bool {
 	return true
 }
 
+// bindingStageHeaders — на каком шаге отказал VK, MAX или OK; без токенов.
+var bindingStageHeaders = []string{"MRTT-VK-Stage", "MRTT-MAX-Stage", "MRTT-OK-Stage", "MRTT-OK-Detail"}
+
 // handleBindingProxy executes a /api/turn-binding request over an already
 // authenticated WRAP/DTLS tunnel connection on the main UDP port (56000).
 // Protected by strict payload size limit (<= 2 KiB), grant validation, and
@@ -104,5 +107,14 @@ func handleBindingProxy(ctx context.Context, clientConn net.Conn, payload string
 	rec := httptest.NewRecorder()
 	(*hp).ServeHTTP(rec, req)
 	respBody := bytes.TrimSpace(rec.Body.Bytes())
+	if rec.Code != http.StatusOK {
+		// У этого пути нет заголовков HTTP, поэтому этап отказа сервиса
+		// дописывается к телу. Прежние клиенты тело отказа не читают.
+		for _, name := range bindingStageHeaders {
+			if value := rec.Header().Get(name); value != "" {
+				respBody = append(respBody, "\n"+name+": "+value...)
+			}
+		}
+	}
 	_, _ = clientConn.Write([]byte(fmt.Sprintf("BINDING_OK:%d:%s", rec.Code, string(respBody))))
 }

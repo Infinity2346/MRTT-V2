@@ -385,7 +385,7 @@ internal object SmartAiChat {
                     ),
                 )
             }
-            val best = SmartAiEngine.runSmartDnsBenchmarkAndSelect(context, applyBest = false)
+            val best = SmartAiEngine.runSmartDnsBenchmarkAndSelect(context)
             if (best == null) {
                 return AiChatMessage(
                     id = UUID.randomUUID().toString().take(8),

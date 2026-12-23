@@ -104,7 +104,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     var savingSource by remember(profileId, endpoint) { mutableStateOf(false) }
     val serverSelected = pendingSource ?: savedServerSelected
     val binding = bindings?.takeIf { serverSelected }?.let { b ->
-        if (provider == "both") b.active else b.grants.firstOrNull { it.provider == provider }
+        b.grantFor(provider)
     }
     val bindingMatches = bindings?.active?.peer == endpoint
     var message by remember(profileId, endpoint) { mutableStateOf("") }
@@ -131,11 +131,8 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     ) {
         AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Транспорт", style = MaterialTheme.typography.titleMedium)
-            val providerChoices = if (serverSelected) {
-                listOf("vk" to "VK", "max" to "MAX", "ok" to "OK (Beta)", "both" to "VK + MAX")
-            } else {
-                listOf("vk" to "VK", "max" to "MAX", "ok" to "OK (Beta)")
-            }
+            val providerChoices = (TRANSPORT_SERVICES + if (serverSelected) listOf(PROVIDER_BOTH, PROVIDER_ALL) else emptyList())
+                .map { it to transportProviderTitle(it) }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 providerChoices.chunked(2).forEach { rowItems ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -147,9 +144,12 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                                     when (id) {
                                         "ok" -> Icon(painterResource(R.drawable.ic_provider_ok), null,
                                             tint = androidx.compose.ui.graphics.Color.Unspecified, modifier = Modifier.size(20.dp))
-                                        "both" -> Icon(painterResource(R.drawable.ic_provider_vk_max), null,
+                                        PROVIDER_BOTH -> Icon(painterResource(R.drawable.ic_provider_vk_max), null,
                                             tint = androidx.compose.ui.graphics.Color.Unspecified,
                                             modifier = Modifier.width(36.dp).height(18.dp))
+                                        PROVIDER_ALL -> Icon(painterResource(R.drawable.ic_provider_vk_max_ok), null,
+                                            tint = androidx.compose.ui.graphics.Color.Unspecified,
+                                            modifier = Modifier.width(54.dp).height(18.dp))
                                         else -> Icon(painterResource(if (id == "vk") R.drawable.ic_provider_vk else R.drawable.ic_provider_max), null,
                                             tint = androidx.compose.ui.graphics.Color.Unspecified)
                                     }
@@ -170,7 +170,8 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                                 },
                             )
                         }
-                        if (rowItems.size == 1) {
+                        // «VK + MAX + OK (Beta)» занимает всю строку, иначе подпись обрежется.
+                        if (rowItems.size == 1 && rowItems[0].first != PROVIDER_ALL) {
                             Spacer(Modifier.weight(1f))
                         }
                     }
@@ -230,7 +231,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                 bindingResult?.isFailure == true -> "Не удалось прочитать привязку. Импортируйте ссылку повторно."
                 serverSelected && !bindingMatches -> "Серверный доступ выдан на другой адрес или порт."
                 binding == null && serverSelected -> "В ссылке нет привязки ${formatProviderLabel(provider)}."
-                serverSelected && declaredBound != null && (if (provider == "both") declaredBound.size < 2 else provider !in declaredBound) ->
+                serverSelected && declaredBound != null && !providerFits(provider, declaredBound) ->
                     "В ссылке конфига не указан серверный аккаунт ${formatProviderLabel(provider)}. Если владелец привязал его позже, нажмите «Проверить привязку»."
                 else -> null
             }
@@ -270,9 +271,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                 }
             }
         }
-        if ((provider == "ok" || provider == "both") && !serverSelected) {
+        if ((provider == "ok" || isMultiProvider(provider)) && !serverSelected) {
             AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (provider == "ok") "OK (Beta)" else "VK + MAX", style = MaterialTheme.typography.titleMedium)
+                Text(transportProviderTitle(provider), style = MaterialTheme.typography.titleMedium)
                 Text("Этот сервис работает только через серверную привязку. Включите «Серверную привязку» или выберите VK/MAX со своим аккаунтом.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -493,134 +494,6 @@ private fun TransportNetworkOptions(store: SettingsStore, enabled: Boolean) {
     }
     DnsChoice("DNS", if (dns == "doh-custom") "custom" else dns, if (dns == "doh-custom") legacyDoh else custom, enabled) { selected, value ->
         scope.launch { store.saveGoDns(selected, custom = value) }
-    }
-}
-
-@Composable
-private fun DomainDnsChoice(store: SettingsStore, enabled: Boolean) {
-    val scope = rememberCoroutineScope()
-    val raw by store.domainDnsRules.collectAsStateWithLifecycle(initialValue = "")
-    var editing by remember { mutableStateOf(false) }
-
-    fun parseRules(text: String): List<Pair<String, String>> =
-        text.lines().mapNotNull { line ->
-            val t = line.trim()
-            if (t.isEmpty() || t.startsWith("#") || '=' !in t) null
-            else {
-                val idx = t.indexOf('=')
-                val d = t.substring(0, idx).trim()
-                val v = t.substring(idx + 1).trim()
-                if (d.isNotEmpty() && v.isNotEmpty()) d to v else null
-            }
-        }
-
-    fun formatDnsLabel(dnsArg: String): String {
-        val preset = SettingsStore.dnsPresetById(dnsArg.trim().lowercase())
-        if (preset != null) return preset.label
-        return dnsArg.removePrefix("custom:").removePrefix("doh:")
-    }
-
-    val savedRules = remember(raw) { parseRules(raw) }
-    val domainDnsOptions = remember {
-        SettingsStore.DNS_PRESETS.map { it.id to it.label } + ("custom" to "Свой DNS (IP / DoH)")
-    }
-
-    OutlinedButton(
-        onClick = { editing = true },
-        enabled = enabled,
-        shape = CircleShape,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Text(if (savedRules.isNotEmpty()) "DNS для доменов (${savedRules.size})" else "DNS для доменов (Chrome и др.)")
-    }
-    if (editing) {
-        var rules by remember(raw) { mutableStateOf(parseRules(raw)) }
-        var domainInput by remember { mutableStateOf("") }
-        var selectedDns by remember { mutableStateOf("xbox") }
-        var customDnsInput by remember { mutableStateOf("") }
-
-        MrttDialog(
-            onDismissRequest = { editing = false },
-            title = { Text("DNS для доменов") },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "Свой DNS для выбранного домена и его поддоменов.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = domainInput,
-                        onValueChange = { domainInput = it },
-                        label = { Text("Домен (например gemini.google.com)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    MrttChoice("DNS", selectedDns, domainDnsOptions, enabled = true) { selectedDns = it }
-                    if (selectedDns == "custom") {
-                        OutlinedTextField(
-                            value = customDnsInput,
-                            onValueChange = { customDnsInput = it },
-                            label = { Text("IP или DoH URL (например 111.88.96.54)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val cleanDom = domainInput.trim().lowercase()
-                                .removePrefix("https://").removePrefix("http://")
-                                .substringBefore('/').removePrefix("*.").trim('.')
-                            val dnsVal = if (selectedDns == "custom") customDnsInput.trim() else selectedDns
-                            if (cleanDom.isNotEmpty() && dnsVal.isNotEmpty()) {
-                                rules = rules.filterNot { it.first.equals(cleanDom, ignoreCase = true) } + (cleanDom to dnsVal)
-                                domainInput = ""
-                                customDnsInput = ""
-                            }
-                        },
-                        enabled = domainInput.trim().isNotEmpty() &&
-                            (selectedDns != "custom" || customDnsInput.trim().isNotEmpty()),
-                        shape = CircleShape,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Добавить правило") }
-
-                    if (rules.isNotEmpty()) {
-                        HorizontalDivider()
-                        rules.forEach { (dom, dnsArg) ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(dom, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        formatDnsLabel(dnsArg),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                TextButton(onClick = { rules = rules.filterNot { it.first == dom } }) {
-                                    Text("Удалить", color = MaterialTheme.colorScheme.error)
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val serialized = rules.joinToString("\n") { (d, v) -> "$d=$v" }
-                    scope.launch { store.saveDomainDnsRules(serialized) }
-                    editing = false
-                }) { Text("Сохранить") }
-            },
-            dismissButton = {
-                TextButton(onClick = { editing = false }) { Text("Отмена") }
-            },
-        )
     }
 }
 

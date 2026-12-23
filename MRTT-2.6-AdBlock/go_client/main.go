@@ -141,7 +141,9 @@ func main() {
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if !strings.Contains(line, "error:tunnel stopped") && !strings.HasPrefix(line, "HTTP_PING|") &&
-				!strings.HasPrefix(line, "DNS_OWNER_ANSWER|") && !strings.HasPrefix(line, "FLOW_OWNER_ANSWER|") {
+				!strings.HasPrefix(line, "DNS_OWNER_ANSWER|") && !strings.HasPrefix(line, "FLOW_OWNER_ANSWER|") &&
+				!strings.HasPrefix(line, "TURN_CREDS|") && !strings.HasPrefix(line, "CAPTCHA_RESULT|") &&
+				!strings.HasPrefix(line, "SITE_REGION|") && !strings.HasPrefix(line, "SITE_ROUTE|") {
 				log.Printf("[STDIN] %s", line)
 			}
 			switch {
@@ -167,11 +169,14 @@ func main() {
 				smartAISetEnabled(true)
 			case line == "SMART_AI_OFF":
 				smartAISetEnabled(false)
-			case line == "APP_DNS_ON":
-				setAppDNSEnabled(true)
-				log.Printf("[DNS-APP] Команда APP_DNS_ON получена — отдельный DNS приложений включён")
-			case line == "APP_DNS_OFF":
-				setAppDNSEnabled(false)
+			case strings.HasPrefix(line, "SITE_REGION|"):
+				siteDNS.setRegion(strings.TrimPrefix(line, "SITE_REGION|"))
+			case strings.HasPrefix(line, "VIDEO_ADS_ON|"):
+				videoAds.turnOn(strings.TrimPrefix(line, "VIDEO_ADS_ON|"))
+			case line == "VIDEO_ADS_OFF":
+				videoAds.enabled.Store(false)
+			case strings.HasPrefix(line, "SITE_ROUTE|"):
+				siteRoutes.set(strings.TrimPrefix(line, "SITE_ROUTE|"))
 			case line == "STOP":
 				cancel()
 				return
@@ -233,7 +238,15 @@ func main() {
 	diagAuto := flag.Bool("diag-auto", true, "проверять соединение автоматически, если туннель не поднимается")
 	diagTrigger := flag.String("diag-trigger", "", "файл-триггер: появился — запустить проверку (для приложения)")
 
+	videoCA := flag.String("video-ca", "", "создать сертификат для вырезания рекламы из плеера Kodik в этой папке и выйти")
+
 	flag.Parse()
+	if *videoCA != "" {
+		if _, _, err := ensureVideoCA(*videoCA); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *httpProbe != "" {
 		*numW = 1
 	}
@@ -269,6 +282,9 @@ func main() {
 	networkDNS := parseDNSFallback(*dnsFallback)
 	setupGlobalResolver(*goDNS, networkDNS)
 	setAppDNSNetworkServers(networkDNS)
+	if os.Getenv("MRTT_SITE_DNS") == "1" {
+		siteDNS.configure(*goDNS)
+	}
 	activeCaptchaMode := setCaptchaMode(*captchaMode)
 	activeVkAuthMode := setVkAuthMode(*vkAuthMode)
 	activeVkAnonPath := setVkAnonPath(*vkAnonPath)
@@ -309,13 +325,7 @@ func main() {
 		diagProvider = "OK"
 	}
 	if binding != nil {
-		bindingLabel := strings.ToUpper(binding.provider)
-		if binding.isBothMode() {
-			bindingLabel = "VK + MAX"
-		} else if binding.provider == "ok" {
-			bindingLabel = "OK (Beta)"
-		}
-		log.Printf("[КЛИЕНТ] Серверная привязка TURN: %s", bindingLabel)
+		log.Printf("[КЛИЕНТ] Серверная привязка TURN: %s", binding.modeTitle())
 	} else {
 		log.Printf("[КЛИЕНТ] VK auth mode: %s", activeVkAuthMode)
 	}
@@ -510,6 +520,7 @@ func main() {
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 
 	stats := NewStats()
+	stats.wanted = *numW
 	shutdownCh := make(chan struct{})
 	go func() {
 		<-ctx.Done()
@@ -527,6 +538,7 @@ func main() {
 	}
 	defer disp.Shutdown()
 	go serveHTTPPingCommands(ctx, disp, httpPingCommands, os.Stdout)
+	videoAds.attach(ctx, disp)
 
 	configCh := make(chan string, 1)
 	configDone := make(chan struct{})
@@ -545,6 +557,7 @@ func main() {
 					return
 				}
 				ip, dnsCSV, mtuStr := parts[0], parts[1], parts[2]
+				siteDNS.setServerDNS(dnsCSV)
 				fmt.Println()
 				fmt.Println("╔══════════════ RAW Конфиг ══════════════╗")
 				fmt.Printf("║ %-40s ║\n", fmt.Sprintf("IP = %s", ip))

@@ -180,8 +180,9 @@ func revokeConfigBindings(path string, passwords ...string) error {
 			continue
 		}
 		ids[wrapKeyID(password)] = true
-		digests[configBindingDigest("vk", password)] = true
-		digests[configBindingDigest("max", password)] = true
+		for _, provider := range bindingProviders {
+			digests[configBindingDigest(provider, password)] = true
+		}
 	}
 	if len(ids) == 0 {
 		return nil
@@ -303,10 +304,10 @@ func lookupConfigBindingsMulti(path string, passwords []string) ([]map[string][]
 		}
 		id := wrapKeyID(password)
 		byID[id] = append(byID[id], i)
-		vkDigest := configBindingDigest("vk", password)
-		maxDigest := configBindingDigest("max", password)
-		byDigest[vkDigest] = append(byDigest[vkDigest], i)
-		byDigest[maxDigest] = append(byDigest[maxDigest], i)
+		for _, provider := range bindingProviders {
+			digest := configBindingDigest(provider, password)
+			byDigest[digest] = append(byDigest[digest], i)
+		}
 	}
 	if path == "" || len(passwords) == 0 {
 		return result, nil

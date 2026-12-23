@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,10 @@ type Stats struct {
 	ActiveConnections atomic.Int32
 	turnLimitLog      atomic.Int64
 	profileLimitLog   atomic.Int64
+
+	wanted     int // сколько воркеров запрошено; задаётся до запуска
+	servicesMu sync.Mutex
+	services   map[string]int
 
 	dispatcherMu sync.RWMutex
 	dispatcher   *Dispatcher
@@ -116,11 +121,67 @@ func (s *Stats) RunLoop(shutdown <-chan struct{}) {
 			// rate остаётся машинным полем для trafficRates в Android.
 			// Остальные поля намеренно не обрезаются: скорость и причина
 			// низкой пропускной способности видны прямо в журнале.
-			log.Printf("[СТАТИСТИКА] Активных: %d | Трафик: %.2f МБ | ↓%.2f МБ / ↑%.2f МБ | скорость: ↓%s / ↑%s | очереди: воркеры=%d возврат=%d | дропы: TUN=%d возврат=%d | TUN: чтение=%d отправлено=%d ошибки=%d | rate=%d,%d",
+			log.Printf("[СТАТИСТИКА] Активных: %d | Трафик: %.2f МБ | ↓%.2f МБ / ↑%.2f МБ | скорость: ↓%s / ↑%s | очереди: воркеры=%d возврат=%d | дропы: TUN=%d возврат=%d | TUN: чтение=%d отправлено=%d ошибки=%d | rate=%d,%d | нужно=%d | состав:%s",
 				active, totalMB, downMB, upMB,
 				formatThroughputRate(downRate), formatThroughputRate(upRate),
 				q.workerQueued, q.returnQueued, q.tunDropped, q.returnDropped,
-				q.tunRead, q.tunSent, q.downErrors, downRate, upRate)
+				q.tunRead, q.tunSent, q.downErrors, downRate, upRate, s.wanted, s.servicesText())
 		}
 	}
+}
+
+// ownCredsService — чьи креды у клиента без серверной привязки.
+func ownCredsService(hash string) string {
+	switch {
+	case strings.HasPrefix(hash, "personal-max"):
+		return "max-own"
+	case getVkAuthMode() == vkAuthModeTeams:
+		return "teams"
+	}
+	return "vk-own"
+}
+
+func workerServiceName(service string) string {
+	switch service {
+	case "teams":
+		return "VK Teams (без аккаунта)"
+	case "vk-own":
+		return "VK (свой аккаунт)"
+	case "max-own":
+		return "MAX (свой аккаунт)"
+	case "":
+		return "сервис неизвестен"
+	}
+	return providerDisplayName(service)
+}
+
+// noteWorker учитывает воркер по сервису и возвращает текст вида
+// «работает 12 из 100 (VK 4, MAX 4, OK (Beta) 4)».
+func (s *Stats) noteWorker(service string, delta int, active int32) string {
+	s.servicesMu.Lock()
+	defer s.servicesMu.Unlock()
+	if s.services == nil {
+		s.services = map[string]int{}
+	}
+	s.services[service] += delta
+	return fmt.Sprintf("работает %d из %d%s", active, max(s.wanted, int(active)), s.servicesTextLocked())
+}
+
+func (s *Stats) servicesTextLocked() string {
+	var parts []string
+	for _, service := range []string{"vk", "max", "ok", "teams", "vk-own", "max-own", ""} {
+		if n := s.services[service]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", workerServiceName(service), n))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, ", ") + ")"
+}
+
+func (s *Stats) servicesText() string {
+	s.servicesMu.Lock()
+	defer s.servicesMu.Unlock()
+	return s.servicesTextLocked()
 }

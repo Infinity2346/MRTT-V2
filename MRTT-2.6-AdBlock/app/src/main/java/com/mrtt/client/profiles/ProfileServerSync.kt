@@ -101,7 +101,7 @@ internal object ProfileServerSync {
                 JSONObject(resp.body?.string().orEmpty())
             }
 
-            val provider = statusJson.optString("provider").takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }.orEmpty()
+            val provider = statusJson.optString("provider").takeIf(::isTransportProvider).orEmpty()
             val boundArr = statusJson.optJSONArray("bound_providers")
             val boundList = if (boundArr != null) {
                 (0 until boundArr.length()).mapNotNull { i ->

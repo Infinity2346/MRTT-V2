@@ -544,7 +544,7 @@ class SettingsStore(context: Context) {
     }
 
     internal suspend fun saveTransportProvider(profileId: String, provider: String) {
-        require(provider == "vk" || provider == "max" || provider == "ok" || provider == "both")
+        require(isTransportProvider(provider))
         dataStore.edit { it[transportProviderKey(profileId)] = provider }
     }
 
@@ -552,7 +552,7 @@ class SettingsStore(context: Context) {
 
     /** Выбор сервера перекрывает ручной, только когда сам сервер его сменил. */
     internal suspend fun adoptServerProvider(profileId: String, provider: String) {
-        require(provider == "vk" || provider == "max" || provider == "ok" || provider == "both")
+        require(isTransportProvider(provider))
         dataStore.edit {
             if (it[serverProviderKey(profileId)] != provider) {
                 it[serverProviderKey(profileId)] = provider

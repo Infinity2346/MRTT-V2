@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +26,10 @@ import (
 const (
 	yandexDiskAPIBase      = "https://cloud-api.yandex.net/v1/disk"
 	yandexBeaconAAD        = "mrtt-yandex-beacon-v1"
-	yandexBeaconInterval   = 2 * time.Minute
+	yandexBeaconInterval   = 90 * time.Second
 	yandexBeaconRetryDelay = 20 * time.Second
-	yandexBeaconPoolSize   = 6
+	yandexBeaconPoolSize   = 6 // стартовых кредов на каждый привязанный сервис
+	yandexBeaconWatch      = 10 * time.Second
 	yandexBeaconUserAgent  = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 )
 
@@ -36,6 +38,8 @@ type yandexBeaconEntry struct {
 	Pass string   `json:"p"`
 	URLs []string `json:"urls"`
 	Exp  int64    `json:"exp"`
+	// Service — чей это TURN: vk, max или ok. Старые клиенты поле не читают.
+	Service string `json:"s,omitempty"`
 }
 
 type yandexBeaconPayload struct {
@@ -67,6 +71,7 @@ type yandexBeaconManager struct {
 	httpClient      *http.Client
 	state           yandexBeaconState
 	cancelLoop      context.CancelFunc
+	services        map[string]int // сколько кредов каждого сервиса в последнем файле
 }
 
 var activeYandexBeacon *yandexBeaconManager
@@ -85,7 +90,7 @@ func initYandexBeacon(bindingsPath string, accountProvider *accountBindingProvid
 	}
 	if err := m.load(); err == nil && m.state.OAuthToken != "" && m.state.RemotePath != "" && m.state.BeaconKey != "" {
 		m.startLoop()
-		log.Printf("[BEACON] Яндекс Маяк загружен и запущен автоматически (%s)", m.state.PublicURL)
+		log.Printf("[МАЯК] Яндекс Маяк загружен и запущен автоматически (%s)", m.state.PublicURL)
 	}
 	activeYandexBeacon = m
 	return m
@@ -203,6 +208,7 @@ func (m *yandexBeaconManager) view() map[string]any {
 		"beacon_key": m.state.BeaconKey,
 		"updated_at": m.state.UpdatedAt,
 		"last_error": m.state.LastError,
+		"services":   m.services,
 	}
 }
 
@@ -223,16 +229,26 @@ func (m *yandexBeaconManager) startLoop() {
 		}
 		timer := time.NewTimer(nextDelay)
 		defer timer.Stop()
+		watch := time.NewTicker(yandexBeaconWatch)
+		defer watch.Stop()
+		seen := m.bindingsStamp()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-watch.C:
+				// Привязали или отвязали аккаунт: файл обновляется сразу, а не через две минуты.
+				if stamp := m.bindingsStamp(); stamp != seen {
+					seen = stamp
+					debugLogf("[МАЯК] Привязки на сервере изменились, пересобираем файл")
+					timer.Reset(time.Second)
+				}
 			case <-timer.C:
 				rCtx, rCancel := context.WithTimeout(ctx, 35*time.Second)
 				err := m.refreshOnce(rCtx)
 				rCancel()
 				if err != nil {
-					log.Printf("[BEACON] Ошибка автообновления Яндекс Маяка (повтор через %v): %v", yandexBeaconRetryDelay, err)
+					log.Printf("[МАЯК] Ошибка автообновления Яндекс Маяка (повтор через %v): %v", yandexBeaconRetryDelay, err)
 					timer.Reset(yandexBeaconRetryDelay)
 				} else {
 					timer.Reset(yandexBeaconInterval)
@@ -242,94 +258,158 @@ func (m *yandexBeaconManager) startLoop() {
 	}()
 }
 
-func (m *yandexBeaconManager) fetchBootstrapPool(ctx context.Context) ([]bindingLease, error) {
+// beaconAccounts — действующие аккаунты каждого привязанного сервиса.
+func beaconAccounts(registry bindingRegistry, now int64) map[string][]bindingGrant {
+	byAccount := map[string]bindingGrant{}
+	for _, g := range registry.Grants {
+		if !isValidBindingProvider(g.Provider) || g.ExpiresAt <= now || !g.passwordActive() {
+			continue
+		}
+		for _, account := range g.accountList() {
+			key := g.Provider + ":" + account
+			if have, ok := byAccount[key]; ok && have.ExpiresAt >= g.ExpiresAt {
+				continue
+			}
+			one := g
+			one.Account = account
+			byAccount[key] = one
+		}
+	}
+	out := map[string][]bindingGrant{}
+	for _, g := range byAccount {
+		out[g.Provider] = append(out[g.Provider], g)
+	}
+	for _, list := range out {
+		slices.SortFunc(list, func(a, b bindingGrant) int { return strings.Compare(a.Account, b.Account) })
+	}
+	return out
+}
+
+// fetchBootstrapPool собирает стартовые креды для файла Маяка: по шесть с
+// каждого привязанного сервиса и только с привязанных. Сервисы опрашиваются
+// одновременно, отказ одного не мешает остальным.
+func (m *yandexBeaconManager) fetchBootstrapPool(ctx context.Context) ([]yandexBeaconEntry, error) {
 	if m.accountProvider == nil || m.bindingsPath == "" {
-		return nil, errors.New("серверная привязка VK/MAX не настроена")
+		return nil, errors.New("серверная привязка не настроена")
 	}
 	registry, err := readBindingRegistry(m.bindingsPath)
 	if err != nil {
 		return nil, fmt.Errorf("чтение привязок: %w", err)
 	}
-	var candidates []bindingGrant
-	for _, g := range registry.Grants {
-		if isValidBindingProvider(g.Provider) && g.Account != "" {
-			candidates = append(candidates, g)
-		}
+	accounts := beaconAccounts(registry, time.Now().Unix())
+	if len(accounts) == 0 {
+		return nil, errors.New("на сервере не привязан ни один аккаунт VK, MAX или OK")
 	}
-	if len(candidates) == 0 {
-		return nil, errors.New("на сервере не привязан ни один аккаунт MAX или VK")
+	// Срок запроса общий с загрузкой на Диск: на неё оставляем запас.
+	limit := 20 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = max(3*time.Second, min(limit, time.Until(deadline)-12*time.Second))
 	}
-	// Prefer MAX first, then VK; collect up to yandexBeaconPoolSize unique starter
-	// TURN credentials in parallel so 100 simultaneous users never collide on one
-	// TURN quota and refresh finishes well within the Yandex upload timeout.
-	var ordered []bindingGrant
-	for _, pref := range []string{"max", "vk"} {
-		for _, g := range candidates {
-			if g.Provider == pref {
-				ordered = append(ordered, g)
-			}
-		}
-	}
-	poolCtx, poolCancel := context.WithTimeout(ctx, 20*time.Second)
+	poolCtx, poolCancel := context.WithTimeout(ctx, limit)
 	defer poolCancel()
 
-	type slotResult struct {
-		lease bindingLease
-		err   error
-	}
-	results := make([]slotResult, yandexBeaconPoolSize)
+	pools := make(map[string][]yandexBeaconEntry)
+	var problems []string
+	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for slot := 0; slot < yandexBeaconPoolSize; slot++ {
+	for _, service := range bindingProviders {
+		list := accounts[service]
+		if len(list) == 0 {
+			continue
+		}
 		wg.Add(1)
-		g := ordered[slot%len(ordered)]
-		g.callSlot = slot
-		go func(idx int, grant bindingGrant) {
+		go func() {
 			defer wg.Done()
-			lease, lErr := m.accountProvider.lease(poolCtx, grant)
-			results[idx] = slotResult{lease: lease, err: lErr}
-		}(slot, g)
+			entries, lErr := m.fetchServicePool(poolCtx, service, list)
+			mu.Lock()
+			defer mu.Unlock()
+			pools[service] = entries
+			if len(entries) == 0 {
+				if lErr == nil {
+					lErr = errors.New("не удалось получить стартовые TURN-креды")
+				}
+				problems = append(problems, providerTitle(service)+": "+lErr.Error())
+			}
+		}()
 	}
 	wg.Wait()
 
-	var leases []bindingLease
-	seenUsers := make(map[string]struct{}, yandexBeaconPoolSize)
-	var lastErr error
-	for _, r := range results {
-		if r.err != nil {
-			lastErr = r.err
-			continue
+	// По очереди от каждого сервиса: клиент старой версии берёт записи подряд.
+	var pool []yandexBeaconEntry
+	for i := 0; i < yandexBeaconPoolSize; i++ {
+		for _, service := range bindingProviders {
+			if i < len(pools[service]) {
+				pool = append(pool, pools[service][i])
+			}
 		}
-		if len(r.lease.URLs) == 0 || r.lease.Username == "" {
-			continue
-		}
-		if _, dup := seenUsers[r.lease.Username]; dup {
-			continue
-		}
-		seenUsers[r.lease.Username] = struct{}{}
-		leases = append(leases, r.lease)
 	}
-	if len(leases) == 0 {
-		if lastErr == nil {
-			lastErr = errors.New("не удалось получить стартовые TURN-креды")
-		}
-		return nil, lastErr
+	for _, problem := range problems {
+		log.Printf("[МАЯК] Сервис не попал в файл — %s", problem)
 	}
-	return leases, nil
+	if len(pool) == 0 {
+		return nil, errors.New(strings.Join(problems, "; "))
+	}
+	return pool, nil
 }
 
-func buildBeaconPayload(leases []bindingLease) yandexBeaconPayload {
-	payload := yandexBeaconPayload{Version: 2, Exp: time.Now().Add(10 * time.Minute).Unix()}
-	for _, l := range leases {
-		exp := l.ExpiresAt
-		if exp <= 0 {
-			exp = payload.Exp
+// fetchServicePool берёт до шести разных TURN-кредов одного сервиса, раскладывая
+// звонки по его аккаунтам. Не выданное одним аккаунтом добирается у другого.
+func (m *yandexBeaconManager) fetchServicePool(ctx context.Context, service string, accounts []bindingGrant) ([]yandexBeaconEntry, error) {
+	type result struct {
+		lease bindingLease
+		err   error
+	}
+	var entries []yandexBeaconEntry
+	seen := map[string]bool{}
+	var lastErr error
+	for round := 0; round < min(2, len(accounts)) && len(entries) < yandexBeaconPoolSize && ctx.Err() == nil; round++ {
+		missing := yandexBeaconPoolSize - len(entries)
+		results := make([]result, missing)
+		var wg sync.WaitGroup
+		for i := range missing {
+			grant := accounts[(i+round)%len(accounts)]
+			grant.callSlot = i
+			// Отдельные звонки Маяка: живут в памяти и не ждут блокировку аккаунта.
+			grant.callSession = grant.Account + ":beacon"
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				lease, err := m.accountProvider.lease(ctx, grant)
+				results[i] = result{lease, err}
+			}()
 		}
-		payload.Pool = append(payload.Pool, yandexBeaconEntry{
-			User: l.Username,
-			Pass: l.Password,
-			URLs: l.URLs,
-			Exp:  exp,
-		})
+		wg.Wait()
+		for _, r := range results {
+			if r.err != nil {
+				lastErr = r.err
+				continue
+			}
+			if len(r.lease.URLs) == 0 || r.lease.Username == "" {
+				continue
+			}
+			// Один логин на другом TURN-сервере всё равно полезен как запасной.
+			key := r.lease.Username + "|" + r.lease.URLs[0]
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			noteTurnHosts(service, r.lease.URLs)
+			entries = append(entries, yandexBeaconEntry{
+				User: r.lease.Username, Pass: r.lease.Password, URLs: r.lease.URLs,
+				Exp: r.lease.ExpiresAt, Service: service,
+			})
+		}
+	}
+	return entries, lastErr
+}
+
+func buildBeaconPayload(pool []yandexBeaconEntry) yandexBeaconPayload {
+	payload := yandexBeaconPayload{Version: 2, Exp: time.Now().Add(10 * time.Minute).Unix()}
+	for _, e := range pool {
+		if e.Exp <= 0 {
+			e.Exp = payload.Exp
+		}
+		payload.Pool = append(payload.Pool, e)
 	}
 	if len(payload.Pool) > 0 {
 		payload.User = payload.Pool[0].User
@@ -338,6 +418,37 @@ func buildBeaconPayload(leases []bindingLease) yandexBeaconPayload {
 		payload.Exp = payload.Pool[0].Exp
 	}
 	return payload
+}
+
+func countBeaconServices(pool []yandexBeaconEntry) map[string]int {
+	out := map[string]int{}
+	for _, e := range pool {
+		out[e.Service]++
+	}
+	return out
+}
+
+func beaconServicesText(pool []yandexBeaconEntry) string {
+	counts := countBeaconServices(pool)
+	var parts []string
+	for _, service := range bindingProviders {
+		if counts[service] > 0 {
+			parts = append(parts, fmt.Sprintf("%s — %d", providerTitle(service), counts[service]))
+		}
+	}
+	if len(parts) == 0 {
+		return "кредов нет"
+	}
+	return strings.Join(parts, ", ")
+}
+
+// bindingsStamp меняется вместе с файлом привязок.
+func (m *yandexBeaconManager) bindingsStamp() string {
+	info, err := os.Stat(m.bindingsPath)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d-%d", info.ModTime().UnixNano(), info.Size())
 }
 
 func (m *yandexBeaconManager) diskReq(ctx context.Context, method, token, endpoint string, body io.Reader) (*http.Response, error) {
@@ -470,14 +581,14 @@ func (m *yandexBeaconManager) connect(ctx context.Context, rawToken string) erro
 		return fmt.Errorf("ошибка создания папки на Яндекс Диске (HTTP %d: %s)", status, bodyTxt)
 	}
 
-	// 2. Build and upload initial encrypted beacon blob (pool of up to 6 starter TURN creds).
-	leases, poolErr := m.fetchBootstrapPool(ctx)
+	// 2. Build and upload initial encrypted beacon blob (up to 6 starter TURN creds per bound service).
+	pool, poolErr := m.fetchBootstrapPool(ctx)
 	initialErr := ""
 	if poolErr != nil && m.accountProvider != nil {
 		initialErr = poolErr.Error()
-		log.Printf("[BEACON] Первичный сбор пула TURN не удался (повторим в фоне): %v", poolErr)
+		log.Printf("[МАЯК] Первичный сбор пула TURN не удался (повторим в фоне): %v", poolErr)
 	}
-	payload := buildBeaconPayload(leases)
+	payload := buildBeaconPayload(pool)
 	blob, err := encryptBeaconPayload(beaconKey, payload)
 	if err != nil {
 		return err
@@ -512,6 +623,7 @@ func (m *yandexBeaconManager) connect(ctx context.Context, rawToken string) erro
 	}
 
 	m.mu.Lock()
+	m.services = countBeaconServices(payload.Pool)
 	m.state = yandexBeaconState{
 		OAuthToken: token,
 		RemoteDir:  remoteDir,
@@ -527,7 +639,7 @@ func (m *yandexBeaconManager) connect(ctx context.Context, rawToken string) erro
 		return saveErr
 	}
 	m.startLoop()
-	log.Printf("[BEACON] Яндекс Маяк подключён и зашифрован (%s)", meta.PublicURL)
+	log.Printf("[МАЯК] Яндекс Маяк подключён и зашифрован (%s)", meta.PublicURL)
 	return nil
 }
 
@@ -538,7 +650,7 @@ func (m *yandexBeaconManager) refreshOnce(ctx context.Context) error {
 	if st.OAuthToken == "" || st.RemotePath == "" || st.BeaconKey == "" {
 		return nil
 	}
-	leases, err := m.fetchBootstrapPool(ctx)
+	pool, err := m.fetchBootstrapPool(ctx)
 	if err != nil {
 		m.mu.Lock()
 		m.state.LastError = err.Error()
@@ -546,7 +658,7 @@ func (m *yandexBeaconManager) refreshOnce(ctx context.Context) error {
 		m.mu.Unlock()
 		return err
 	}
-	payload := buildBeaconPayload(leases)
+	payload := buildBeaconPayload(pool)
 	blob, err := encryptBeaconPayload(st.BeaconKey, payload)
 	if err != nil {
 		return err
@@ -561,8 +673,10 @@ func (m *yandexBeaconManager) refreshOnce(ctx context.Context) error {
 	m.mu.Lock()
 	m.state.UpdatedAt = time.Now().Unix()
 	m.state.LastError = ""
+	m.services = countBeaconServices(payload.Pool)
 	_ = m.saveLocked()
 	m.mu.Unlock()
+	debugLogf("[МАЯК] Файл обновлён: %s, %d Б", beaconServicesText(payload.Pool), len(blob))
 	return nil
 }
 
@@ -607,7 +721,7 @@ func handleAdminYandexBeaconConnect(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusServiceUnavailable, "Яндекс Маяк недоступен (нет серверной привязки)")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
 	if err := activeYandexBeacon.connect(ctx, in.OAuthToken); err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
@@ -644,7 +758,7 @@ func handleAdminYandexBeaconRotate(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusServiceUnavailable, "Яндекс Маяк недоступен (нет серверной привязки)")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
 	if err := activeYandexBeacon.rotate(ctx); err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())

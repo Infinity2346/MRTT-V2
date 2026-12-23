@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -154,14 +155,8 @@ func boundProvidersForPasswordID(registry bindingRegistry, passwordID string, no
 
 func effectiveDefaultProvider(workerLimitsPath, passwordID string, bound []string, fallback string) string {
 	if def := readDefaultProvider(workerLimitsPath, passwordID); def != "" {
-		if def == "both" {
-			if len(bound) >= 2 {
-				return "both"
-			}
-			if len(bound) == 1 {
-				return bound[0]
-			}
-			return "both"
+		if isMultiProvider(def) {
+			return multiProviderFor(def, bound)
 		}
 		for _, p := range bound {
 			if p == def {
@@ -188,6 +183,8 @@ func effectiveDefaultProvider(workerLimitsPath, passwordID string, bound []strin
 	return fallback
 }
 
+var errBadLease = errors.New("сервис прислал пустой или просроченный доступ TURN")
+
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
 	requestAdmission := make(chan struct{}, 64)
 	requestSlots := make(chan struct{}, 16)
@@ -211,11 +208,13 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		case requestAdmission <- struct{}{}:
 			defer func() { <-requestAdmission }()
 		default:
+			log.Printf("[ПРИВЯЗКА] Отказ 503: одновременно обрабатывается 64 запроса, клиент повторит")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		registry, err := readBindingRegistry(path)
 		if err != nil {
+			log.Printf("[ПРИВЯЗКА] Отказ 503: файл привязок не читается: %v", err)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -225,8 +224,11 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			Peer        string `json:"peer"`
 			AltProvider string `json:"alt_provider,omitempty"`
 			AltGrant    string `json:"alt_grant,omitempty"`
-			CallSlot    int    `json:"call_slot,omitempty"`
-			CallSession string `json:"call_session,omitempty"`
+			// Третий сервис режима VK + MAX + OK (Beta). Старые клиенты поля не шлют.
+			Alt2Provider string `json:"alt2_provider,omitempty"`
+			Alt2Grant    string `json:"alt2_grant,omitempty"`
+			CallSlot     int    `json:"call_slot,omitempty"`
+			CallSession  string `json:"call_session,omitempty"`
 			bindingWorkerReport
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request) != nil {
@@ -251,35 +253,57 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 
 		primaryGrant, primaryKey, primaryOK := lookupGrant(secret, request.Provider)
-		var altGrant bindingGrant
-		var altKey string
-		var altOK bool
-		if request.AltGrant != "" && isValidBindingProvider(request.AltProvider) && request.AltProvider != request.Provider {
-			if altSecret, decErr := base64.RawURLEncoding.Strict().DecodeString(request.AltGrant); decErr == nil {
-				altGrant, altKey, altOK = lookupGrant(altSecret, request.AltProvider)
+		// Запасные сервисы конфига в порядке, в котором их прислал клиент.
+		var alternates []bindingCandidate
+		addAlternate := func(provider, rawGrant string) {
+			if rawGrant == "" || !isValidBindingProvider(provider) || provider == request.Provider {
+				return
 			}
+			altSecret, decErr := base64.RawURLEncoding.Strict().DecodeString(rawGrant)
+			if decErr != nil {
+				return
+			}
+			g, key, found := lookupGrant(altSecret, provider)
+			if !found {
+				return
+			}
+			// Security: every grant of one request must belong to the same config password.
+			if primaryOK && primaryGrant.PasswordID != "" && g.PasswordID != "" && primaryGrant.PasswordID != g.PasswordID {
+				return
+			}
+			for _, have := range alternates {
+				if have.grant.Provider == g.Provider ||
+					have.grant.PasswordID != "" && g.PasswordID != "" && have.grant.PasswordID != g.PasswordID {
+					return
+				}
+			}
+			alternates = append(alternates, bindingCandidate{g, key})
 		}
-		// Security: if both grants are valid, require they belong to the same config password.
-		if primaryOK && altOK && primaryGrant.PasswordID != "" && altGrant.PasswordID != "" &&
-			primaryGrant.PasswordID != altGrant.PasswordID {
-			altOK = false
-		}
-		if !primaryOK && !altOK {
+		addAlternate(request.AltProvider, request.AltGrant)
+		addAlternate(request.Alt2Provider, request.Alt2Grant)
+		if !primaryOK && len(alternates) == 0 {
+			debugLogf("[ПРИВЯЗКА] Отказ 403: у запроса %s нет действующей привязки (peer=%s, от %s)", providerTitle(request.Provider), request.Peer, r.RemoteAddr)
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		grant, profile := primaryGrant, primaryKey
 		if !primaryOK {
-			grant, profile = altGrant, altKey
+			grant, profile = alternates[0].grant, alternates[0].key
 		}
 		boundProviders := boundProvidersForPasswordID(registry, grant.PasswordID, now)
 		defaultProvider := effectiveDefaultProvider(workerLimitsPath, grant.PasswordID, boundProviders, grant.Provider)
 		// If the admin switched the config's default provider on the server and
 		// the client supplied a valid alternate grant for that provider, follow
 		// the server automatically so existing links keep working seamlessly.
-		// In "both" mode, keep the provider requested by this client slot.
-		if primaryOK && altOK && defaultProvider != "both" && defaultProvider == altGrant.Provider {
-			grant, profile = altGrant, altKey
+		// In the VK + MAX and VK + MAX + OK modes, keep the provider requested by this client slot.
+		if primaryOK && !isMultiProvider(defaultProvider) {
+			for _, alt := range alternates {
+				if alt.grant.Provider == defaultProvider {
+					debugLogf("[ПРИВЯЗКА] Клиент просил %s, но на сервере выбран %s: выдаём его", providerTitle(grant.Provider), providerTitle(defaultProvider))
+					grant, profile = alt.grant, alt.key
+					break
+				}
+			}
 		}
 		socket := registry.Sockets[grant.Provider]
 		if request.CallSlot < 0 || request.CallSlot >= vkCallSlots ||
@@ -325,6 +349,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		case requestSlots <- struct{}{}:
 			defer func() { <-requestSlots }()
 		default:
+			log.Printf("[ВЫДАЧА] %s: отказ 503, заняты все 16 мест выдачи, клиент повторит (звонок=%d)", providerTitle(grant.Provider), request.CallSlot)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -353,7 +378,11 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					accountMu.Unlock()
 				}()
 				l, lErr := requestBindingLease(r.Context(), gSocket, g)
-				if lErr != nil || !validBindingLease(l, g) {
+				if lErr == nil && !validBindingLease(l, g) {
+					lErr = errBadLease
+				}
+				if lErr != nil {
+					log.Printf("[ВЫДАЧА] %s: ОТКАЗ внешнего модуля: %v", providerTitle(g.Provider), lErr)
 					return bindingLease{}, gSocket, http.StatusBadGateway, lErr
 				}
 				return l, gSocket, http.StatusOK, nil
@@ -396,6 +425,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					providerGrant.callSlot = request.CallSlot
 					providerGrant.callSession = accID + ":" + key
 				}
+				leaseStarted := time.Now()
 				l, lErr := accountProvider.lease(r.Context(), providerGrant)
 
 				accountMu.Lock()
@@ -404,11 +434,17 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				}
 				accountMu.Unlock()
 
-				if lErr == nil && validBindingLease(l, g) {
-					debugLogf("[TURN] Выдан lease provider=%s account=%s slot=%d urls=%d", g.Provider, accID, request.CallSlot, len(l.URLs))
+				if lErr == nil && !validBindingLease(l, g) {
+					lErr = errBadLease
+				}
+				if lErr == nil {
+					noteTurnHosts(g.Provider, l.URLs)
+					debugLogf("[ВЫДАЧА] %s: аккаунт=%s звонок=%d TURN=%s за %d мс (действует %d с)%s", providerTitle(g.Provider), accID,
+						request.CallSlot, turnHostsForLog(l.URLs), time.Since(leaseStarted).Milliseconds(), l.ExpiresAt-time.Now().Unix(), workersForLog(request.bindingWorkerReport))
 					return l, "", http.StatusOK, nil
 				}
-				debugLogf("[TURN] Ошибка provider=%s account=%s slot=%d: %v", g.Provider, accID, request.CallSlot, lErr)
+				log.Printf("[ВЫДАЧА] %s: ОТКАЗ аккаунт=%s звонок=%d за %d мс: %v", providerTitle(g.Provider), accID,
+					request.CallSlot, time.Since(leaseStarted).Milliseconds(), lErr)
 				lastErr = lErr
 				if errors.Is(lErr, errMAXLogin) {
 					lastStatus = http.StatusConflict
@@ -423,22 +459,33 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 
 		lease, usedSocket, statusCode, err := tryGrantLease(grant, profile, request.CallSession)
-		// In "both" mode, if all accounts of the requested provider failed, fail over
-		// seamlessly to the alternate provider so the tunnel stays up.
-		if err != nil && defaultProvider == "both" && primaryOK && altOK && r.Context().Err() == nil {
-			fbGrant, fbKey := altGrant, altKey
-			if profile == altKey {
-				fbGrant, fbKey = primaryGrant, primaryKey
-			}
-			fbSession := ""
-			if fbGrant.Provider == "vk" || fbGrant.Provider == "ok" {
-				fbSession = request.CallSession
-			}
-			if fbLease, fbSocket, fbStatus, fbErr := tryGrantLease(fbGrant, fbKey, fbSession); fbErr == nil {
-				grant, profile, lease, usedSocket, statusCode, err = fbGrant, fbKey, fbLease, fbSocket, fbStatus, nil
+		// In a multi-service mode, if all accounts of the requested provider failed,
+		// fail over to the other bound services so the tunnel stays up.
+		if err != nil && isMultiProvider(defaultProvider) && primaryOK {
+			firstErr := err
+			for _, alt := range alternates {
+				if r.Context().Err() != nil {
+					break
+				}
+				if alt.grant.Provider == grant.Provider || !multiProviderIncludes(defaultProvider, alt.grant.Provider, boundProviders) {
+					continue
+				}
+				fbSession := ""
+				if alt.grant.Provider == "vk" || alt.grant.Provider == "ok" {
+					fbSession = request.CallSession
+				}
+				fbLease, fbSocket, fbStatus, fbErr := tryGrantLease(alt.grant, alt.key, fbSession)
+				if fbErr != nil {
+					continue
+				}
+				log.Printf("[ПРИВЯЗКА] %s не выдал TURN (звонок=%d: %v) — вместо него работает %s",
+					providerTitle(grant.Provider), request.CallSlot, firstErr, providerTitle(alt.grant.Provider))
+				grant, profile, lease, usedSocket, statusCode, err = alt.grant, alt.key, fbLease, fbSocket, fbStatus, nil
+				break
 			}
 		}
 		if statusCode == http.StatusTooManyRequests {
+			log.Printf("[ВЫДАЧА] %s: отказ 429, аккаунт занят другими запросами (звонок=%d)", providerTitle(grant.Provider), request.CallSlot)
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}

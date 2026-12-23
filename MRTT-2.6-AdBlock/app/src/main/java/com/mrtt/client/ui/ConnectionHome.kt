@@ -143,7 +143,8 @@ internal fun ConnectionHome(
                 if (running) TrafficRates()
                 if (running || busy) {
                     val workers by TunnelManager.activeWorkers.collectAsStateWithLifecycle()
-                    Text("Активных воркеров: $workers", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    val wanted by TunnelManager.targetWorkers.collectAsStateWithLifecycle()
+                    Text(if (wanted > 0) "Воркеры: $workers из $wanted" else "Активных воркеров: $workers", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                 }
             }
         }

@@ -632,30 +632,12 @@ internal fun normalizeAccountBindings(raw: Map<String, List<String>>): Map<Strin
     }
 
 internal fun resolveChosenProvider(provider: String, accounts: Map<String, List<String>>): String {
-    val norm = normalizeAccountBindings(accounts)
-    if (norm.isEmpty()) return "vk"
-    val hasVk = norm["vk"].orEmpty().isNotEmpty()
-    val hasMax = norm["max"].orEmpty().isNotEmpty()
-    val hasOk = norm["ok"].orEmpty().isNotEmpty()
-    return when {
-        provider == "both" && hasVk && hasMax -> "both"
-        provider == "vk" && hasVk -> "vk"
-        provider == "max" && hasMax -> "max"
-        provider == "ok" && hasOk -> "ok"
-        hasVk && hasMax -> "both"
-        hasVk -> "vk"
-        hasMax -> "max"
-        else -> "ok"
-    }
+    val services = normalizeAccountBindings(accounts).keys
+    if (providerFits(provider, services)) return provider
+    return widestProvider(services) ?: "vk"
 }
 
-internal fun formatProviderLabel(provider: String): String = when (provider) {
-    "both" -> "VK + MAX"
-    "max" -> "MAX"
-    "vk" -> "VK"
-    "ok" -> "OK (Beta)"
-    else -> provider.uppercase()
-}
+internal fun formatProviderLabel(provider: String): String = transportProviderTitle(provider)
 
 internal data class ConfigBindingBatchItem(
     val password: String,
@@ -875,7 +857,7 @@ internal suspend fun listServerAccounts(context: Context, server: ManagedServer)
 
 /**
  * Мультивыбор аккаунтов VK и MAX для конфига/подписки и режим транспорта
- * (VK, MAX или одновременный VK + MAX). [selected] — провайдер → список ID аккаунтов.
+ * (VK, MAX, OK, VK + MAX или VK + MAX + OK). [selected] — провайдер → список ID аккаунтов.
  */
 @Composable
 internal fun AccountSlots(
@@ -934,15 +916,7 @@ internal fun AccountSlotFields(
                             }
                         }
                         onSelected(allByProvider)
-                        if ("vk" in allByProvider && "max" in allByProvider) {
-                            onDefaultProvider("both")
-                        } else if ("vk" in allByProvider) {
-                            onDefaultProvider("vk")
-                        } else if ("max" in allByProvider) {
-                            onDefaultProvider("max")
-                        } else if ("ok" in allByProvider) {
-                            onDefaultProvider("ok")
-                        }
+                        widestProvider(allByProvider.keys)?.let(onDefaultProvider)
                     },
                 ) { Text("Выбрать все", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 if (normSelected.isNotEmpty()) {
@@ -1006,16 +980,12 @@ internal fun AccountSlotFields(
                 }
             }
         }
-        val providerOptions = listOf(
-            "vk" to "VK",
-            "max" to "MAX",
-            "ok" to "OK (Beta)",
-            "both" to "VK + MAX",
-        )
+        val providerOptions = (TRANSPORT_SERVICES + PROVIDER_BOTH + PROVIDER_ALL).map { it to transportProviderTitle(it) }
         MrttChoice("Транспорт", defaultProvider, providerOptions, enabled, onSelect = onDefaultProvider)
-        if (defaultProvider == "both") {
+        if (isMultiProvider(defaultProvider)) {
             Text(
-                "VK и MAX работают одновременно с авторезервом.",
+                if (defaultProvider == PROVIDER_ALL) "VK, MAX и OK работают одновременно, воркеры делятся поровну. Если один сервис откажет, работают остальные."
+                else "VK и MAX работают одновременно с авторезервом.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -133,4 +133,50 @@ class ProfileTurnBindingsTest {
         val reAdded = refreshed.withUpdatedServerAccess(after, before.copy(serverAccess = boundMaxNoMdtt))
         assertTrue(reAdded.serverSelected)
     }
+
+    @Test
+    fun threeServicesRunTogetherAndFallBackToWhatIsBound() {
+        assertTrue(providerFits("all", listOf("vk", "max", "ok")))
+        assertFalse(providerFits("all", listOf("vk", "max")))
+        assertTrue(providerFits("both", listOf("vk", "ok")))
+        assertFalse(providerFits("both", listOf("ok")))
+        // «VK + MAX» не берёт OK, пока привязаны оба названных сервиса.
+        assertEquals(listOf("vk", "max"), providerServices("both"))
+        assertEquals(listOf("max", "ok"), providerServices("both", listOf("ok", "max")))
+        assertEquals("VK + MAX + OK (Beta)", transportProviderTitle("all"))
+        assertEquals("VK + MAX", transportProviderTitle("both"))
+        assertEquals(listOf("all", "both", "ok", null), listOf(
+            listOf("ok", "vk", "max"), listOf("max", "ok"), listOf("ok"), emptyList(),
+        ).map(::widestProvider))
+
+        val all = """{"pin":"sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","prov":"all","bound":["ok","vk","max"]}"""
+        assertEquals("all", resolveBoundProvider("all", all))
+        assertTrue(shouldAutoSelectServerBinding(all))
+        assertEquals(listOf("vk", "max", "ok"), displayBoundProviders(all, null))
+        // Один сервис отвязали: остаются два, затем один.
+        assertEquals("both", resolveBoundProvider("all", """{"prov":"vk","bound":["vk","ok"]}"""))
+        assertEquals("ok", resolveBoundProvider("all", """{"bound":["ok"]}"""))
+    }
+
+    @Test
+    fun allServicesModePassesEveryGrantToGo() {
+        val grants = listOf(grant("vk"), grant("max"), grant("ok"))
+        val saved = ProfileTurnBindings.parse(ProfileTurnBindings("all", grants).encode())
+        assertEquals("all", saved.selected)
+        assertEquals("vk", saved.active.provider)
+        assertTrue(saved.supportsProvider("both"))
+
+        val env = mutableMapOf<String, String>()
+        saved.active.applyTo(env, "/lib", saved.grants, mode = "all")
+        assertEquals("max", env["MRTT_BINDING_ALT_PROVIDER"])
+        assertEquals("ok", env["MRTT_BINDING_ALT2_PROVIDER"])
+        assertEquals("1", env["MRTT_BINDING_ALL"])
+        assertNull(env["MRTT_BINDING_BOTH"])
+
+        val single = mutableMapOf<String, String>()
+        saved.active.applyTo(single, "/lib", saved.grants)
+        assertNull(single["MRTT_BINDING_ALL"])
+        assertNull(single["MRTT_BINDING_BOTH"])
+        assertThrows(IllegalArgumentException::class.java) { ProfileTurnBindings("all", grants.take(2)) }
+    }
 }

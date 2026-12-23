@@ -80,7 +80,6 @@ data class AiModelStatus(
 data class SmartAiSettings(
     val enabled: Boolean = false,
     val smartDnsEnabled: Boolean = true,
-    val smartDnsAutoApply: Boolean = false,
     val smartRoutingEnabled: Boolean = true,
     val smartRoutingAutoApply: Boolean = false,
     val adDetectionEnabled: Boolean = true,
@@ -99,7 +98,6 @@ data class SmartAiSettings(
     fun toJson(): JSONObject = JSONObject()
         .put("enabled", enabled)
         .put("smart_dns_enabled", smartDnsEnabled)
-        .put("smart_dns_auto_apply", smartDnsAutoApply)
         .put("smart_routing_enabled", smartRoutingEnabled)
         .put("smart_routing_auto_apply", smartRoutingAutoApply)
         .put("ad_detection_enabled", adDetectionEnabled)
@@ -121,7 +119,6 @@ data class SmartAiSettings(
             return SmartAiSettings(
                 enabled = o.optBoolean("enabled", false),
                 smartDnsEnabled = o.optBoolean("smart_dns_enabled", true),
-                smartDnsAutoApply = o.optBoolean("smart_dns_auto_apply", false),
                 smartRoutingEnabled = o.optBoolean("smart_routing_enabled", true),
                 smartRoutingAutoApply = o.optBoolean("smart_routing_auto_apply", false),
                 adDetectionEnabled = o.optBoolean("ad_detection_enabled", true),

@@ -124,12 +124,11 @@ var directExit = &directExitRouter{
 // route решает судьбу пакета, прочитанного из TUN. true — пакет обработан
 // здесь и не должен уходить в dispatchPacket.
 func (r *directExitRouter) route(d *Dispatcher, pkt []byte) bool {
-	if !directExitEnabled.Load() {
+	byApp := directExitEnabled.Load()
+	if len(pkt) < 28 || pkt[0]>>4 != 4 || (!byApp && !siteRoutes.active.Load()) {
 		return false
 	}
-	if len(pkt) < 28 || pkt[0]>>4 != 4 {
-		return false
-	}
+	bySite := siteRoutes.isDirect([4]byte(pkt[16:20]))
 	proto := pkt[9]
 	if proto != 6 && proto != 17 {
 		return false
@@ -159,7 +158,17 @@ func (r *directExitRouter) route(d *Dispatcher, pkt []byte) bool {
 		r.lastSweep = now
 	}
 	f := r.flows[key]
+	if f == nil && !byApp && !bySite {
+		r.mu.Unlock()
+		return false
+	}
 	if f == nil {
+		// Правило сайта действует на новые соединения. У начатого раньше
+		// продолжения нет: сервер не знает адреса прямого выхода.
+		if bySite && proto == 6 && (len(pkt) < ihl+20 || pkt[ihl+13]&0x3f != 0x02) {
+			r.mu.Unlock()
+			return false
+		}
 		if len(r.flows) >= directExitMaxFlows {
 			r.sweepLocked(now)
 		}
@@ -180,6 +189,11 @@ func (r *directExitRouter) route(d *Dispatcher, pkt []byte) bool {
 		})
 		r.flows[key] = f
 		r.byOwner[ownerID] = key
+		if bySite {
+			r.decideLocked(d, key, f, flowDirect)
+			r.mu.Unlock()
+			return true
+		}
 		r.mu.Unlock()
 		r.askOwner(pkt, ownerID)
 		return true
@@ -425,6 +439,13 @@ type gvisorDirectStack struct {
 }
 
 func newGvisorDirectStack(local netip.Addr, mtu int, egress func([]byte)) (*gvisorDirectStack, error) {
+	return newGvisorStack(local, mtu, egress, pipeDirectTCP, pipeDirectUDP)
+}
+
+// newGvisorStack завершает соединения приложений и отдаёт их обработчикам.
+// onUDP == nil — UDP не принимается (приложение сразу получает отказ).
+func newGvisorStack(local netip.Addr, mtu int, egress func([]byte),
+	onTCP func(stack.TransportEndpointID, net.Conn), onUDP func(stack.TransportEndpointID, *gonet.UDPConn)) (*gvisorDirectStack, error) {
 	ds := &gvisorDirectStack{egress: egress}
 	ep := channel.New(1024, uint32(mtu), "")
 	// HandleLocal обязан быть false: при true gvisor трактует входящий пакет
@@ -474,12 +495,15 @@ func newGvisorDirectStack(local netip.Addr, mtu int, egress func([]byte)) (*gvis
 		defer r.Complete(false)
 		ep.SocketOptions().SetKeepAlive(true)
 		conn := gonet.NewTCPConn(&wq, ep)
-		go pipeDirectTCP(id, conn)
+		go onTCP(id, conn)
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	// UDP приложения → прямой kernel-сокет процесса MRTT.
 	udpFwd := udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
+		if onUDP == nil {
+			return false
+		}
 		var wq waiter.Queue
 		id := r.ID()
 		ep, err := r.CreateEndpoint(&wq)
@@ -487,7 +511,7 @@ func newGvisorDirectStack(local netip.Addr, mtu int, egress func([]byte)) (*gvis
 			return false
 		}
 		conn := gonet.NewUDPConn(&wq, ep)
-		go pipeDirectUDP(id, conn)
+		go onUDP(id, conn)
 		return true
 	})
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)

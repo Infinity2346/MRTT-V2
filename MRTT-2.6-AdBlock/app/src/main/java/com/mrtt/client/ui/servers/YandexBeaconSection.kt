@@ -35,6 +35,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.mrtt.client.AdminApiClient
 import com.mrtt.client.ManagedServer
 import com.mrtt.client.ServersStore
+import com.mrtt.client.TRANSPORT_SERVICES
+import com.mrtt.client.transportProviderTitle
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -155,7 +157,7 @@ internal fun YandexBeaconSection(server: ManagedServer) {
         AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Яндекс Маяк", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(
-                "Обход белых списков: хранит зашифрованные TURN-креды на Яндекс Диске и обновляет их каждые 3 мин.",
+                "Обход белых списков: хранит зашифрованные TURN-креды на Яндекс Диске и обновляет их каждые 90 секунд. В файл попадают только привязанные сервисы.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -164,7 +166,7 @@ internal fun YandexBeaconSection(server: ManagedServer) {
 
             if (connected) {
                 Text(
-                    "Статус: Подключён · автообновление каждые 3 мин ✓",
+                    "Статус: Подключён · автообновление каждые 90 секунд ✓",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary,
@@ -173,6 +175,16 @@ internal fun YandexBeaconSection(server: ManagedServer) {
                     val fmt = remember { SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()) }
                     Text(
                         "Последнее обновление: ${fmt.format(Date(updatedAt * 1000L))}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                val inFile = state?.optJSONObject("services")?.let { counts ->
+                    TRANSPORT_SERVICES.mapNotNull { id -> counts.optInt(id).takeIf { it > 0 }?.let { "${transportProviderTitle(id)}: $it" } }
+                }.orEmpty()
+                if (inFile.isNotEmpty()) {
+                    Text(
+                        "Стартовых кредов в файле: ${inFile.joinToString(", ")}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

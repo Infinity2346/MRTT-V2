@@ -27,6 +27,23 @@ type bindingProxyWireReq struct {
 	Body  json.RawMessage `json:"body"`
 }
 
+// addProxyStages возвращает на место заголовки с этапом отказа, которые сервер
+// дописал к телу (server/binding_proxy.go), и текст для журнала.
+func addProxyStages(header http.Header, body []byte) string {
+	text := ""
+	for _, line := range strings.Split(string(body), "\n") {
+		name, value, ok := strings.Cut(line, ": ")
+		if !ok || !strings.HasPrefix(name, "MRTT-") {
+			continue
+		}
+		header.Set(name, value)
+		if strings.HasSuffix(name, "-Stage") {
+			text += " (этап: " + value + ")"
+		}
+	}
+	return text
+}
+
 func exchangeBindingOverConn(ctx context.Context, activeConn net.Conn, grant string, body []byte, via string) (*http.Response, error) {
 	wireReq, err := json.Marshal(bindingProxyWireReq{
 		Grant: grant,
@@ -62,21 +79,30 @@ func exchangeBindingOverConn(ctx context.Context, activeConn net.Conn, grant str
 		return nil, fmt.Errorf("%s invalid status: %w", via, err)
 	}
 	respBody := []byte(rest[idx+1:])
-	log.Printf("[TURN] Креды серверной привязки получены через %s (без MDTT, HTTP %d)", via, statusCode)
+	header := http.Header{"Content-Type": []string{"application/json"}}
+	if statusCode == http.StatusOK {
+		log.Printf("[TURN] Креды серверной привязки получены через %s (без MDTT, HTTP %d)", via, statusCode)
+	} else {
+		stage := addProxyStages(header, respBody)
+		log.Printf("[TURN] Сервер ответил через %s отказом HTTP %d%s", via, statusCode, stage)
+	}
 	return &http.Response{
 		StatusCode: statusCode,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Header:     header,
 		Body:       io.NopCloser(bytes.NewReader(respBody)),
 	}, nil
 }
 
 // requestViaBootstrapCascade получает креды привязки, когда прямой HTTPS (:56002) недоступен.
-// Методы идут строго по очереди, от самого простого к самому «тяжёлому»:
+// Методы идут от самого простого к самому «тяжёлому», следующий стартует через
+// bootstrapNextStageAfter, если предыдущий ещё молчит; VK Teams — только когда
+// остальные отказали:
 //  1. прямой UDP + RTP-obfs до сервера (:56000), без сторонних доменов;
-//  2. анонимный VK Teams TURN (:56000), обход блокировок прямого UDP через TURN из белого списка;
-//  3. Яндекс Маяк: для белых списков, когда до сервера не достучаться ничем другим.
-//     Маяк даёт начальные креды, с ними клиент уже обращается к серверу за воркерами и кредами.
-// Первый успешный метод завершает каскад; следующие не запускаются.
+//  2. Яндекс Маяк: стартовые креды привязанных сервисов (VK, MAX, OK) из файла на
+//     Диске; через них клиент обращается к серверу за полным набором воркеров;
+//  3. анонимный VK Teams TURN, если Маяка нет или он не сработал.
+//
+// Первый успешный метод завершает каскад.
 func (b *turnBinding) requestViaBootstrapCascade(ctx context.Context, grant string, body []byte) (*http.Response, error) {
 	b.mu.Lock()
 	hasBeacon := b.beaconURL != "" && b.beaconKey != ""
@@ -87,42 +113,77 @@ func (b *turnBinding) requestViaBootstrapCascade(ctx context.Context, grant stri
 		timeout time.Duration
 		run     func(context.Context) (*http.Response, error)
 	}
-	stages := []stage{
-		{"прямой UDP", 6 * time.Second, func(c context.Context) (*http.Response, error) {
-			return b.requestViaDirectUDPBootstrap(c, grant, body)
-		}},
-		{"VK Teams TURN", 9 * time.Second, func(c context.Context) (*http.Response, error) {
-			return b.requestViaTeamsBootstrap(c, grant, body)
-		}},
-	}
+	stages := []stage{{"прямой UDP", 6 * time.Second, func(c context.Context) (*http.Response, error) {
+		return b.requestViaDirectUDPBootstrap(c, grant, body)
+	}}}
 	if hasBeacon {
-		stages = append(stages, stage{"Яндекс Маяк", 20 * time.Second, func(c context.Context) (*http.Response, error) {
+		stages = append(stages, stage{"Яндекс Маяк", yandexBeaconStageTimeout, func(c context.Context) (*http.Response, error) {
 			return b.requestViaYandexBeacon(c, grant, body)
 		}})
 	}
+	// VK Teams — последним: его анонимный TURN только доставляет запрос на сервер,
+	// воркеры всё равно работают на кредах привязанного аккаунта.
+	stages = append(stages, stage{"VK Teams (только доставка запроса)", 9 * time.Second, func(c context.Context) (*http.Response, error) {
+		return b.requestViaTeamsBootstrap(c, grant, body)
+	}})
 
-	var failures []string
-	for _, st := range stages {
-		if ctx.Err() != nil {
-			break
-		}
-		stageCtx, cancel := context.WithTimeout(ctx, st.timeout)
-		resp, err := st.run(stageCtx)
-		cancel()
-		if err == nil && resp != nil {
-			return resp, nil
-		}
-		if err == nil {
-			err = errors.New("пустой ответ")
-		}
-		log.Printf("[TURN] Запасной путь «%s» не удался: %v", st.name, err)
-		failures = append(failures, st.name+": "+err.Error())
+	ctx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+	type outcome struct {
+		name     string
+		response *http.Response
+		err      error
 	}
-	if len(failures) == 0 {
-		return nil, errors.New("запасные пути получения кредов недоступны")
+	results := make(chan outcome, len(stages))
+	next, pending := 0, 0
+	launch := func() {
+		if next >= len(stages) || ctx.Err() != nil {
+			return
+		}
+		st := stages[next]
+		next++
+		pending++
+		log.Printf("[ПРИВЯЗКА] Прямой HTTPS до сервера закрыт, запрашиваем креды так: %s", st.name)
+		go func() {
+			stageCtx, cancel := context.WithTimeout(ctx, st.timeout)
+			defer cancel()
+			response, err := st.run(stageCtx)
+			if err == nil && response == nil {
+				err = errors.New("пустой ответ")
+			}
+			results <- outcome{st.name, response, err}
+		}()
+	}
+	launch()
+	// Медленный путь не держит следующий: в сетях с белым списком прямой UDP
+	// молчит до своего срока, а Маяк отвечает за секунды.
+	ticker := time.NewTicker(bootstrapNextStageAfter)
+	defer ticker.Stop()
+	var failures []string
+	for pending > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			if next < len(stages)-1 {
+				launch()
+			}
+		case r := <-results:
+			pending--
+			if r.err == nil {
+				return r.response, nil
+			}
+			log.Printf("[ПРИВЯЗКА] Запасной путь «%s» не удался: %v", r.name, r.err)
+			failures = append(failures, r.name+": "+r.err.Error())
+			if pending == 0 {
+				launch()
+			}
+		}
 	}
 	return nil, errors.New(strings.Join(failures, "; "))
 }
+
+const bootstrapNextStageAfter = 1500 * time.Millisecond
 
 // requestViaDirectUDPBootstrap sends the /api/turn-binding request directly to
 // mrtt-server:56000 over UDP wrapped in RTP-obfs AEAD (Opus/H.264 masquerade).

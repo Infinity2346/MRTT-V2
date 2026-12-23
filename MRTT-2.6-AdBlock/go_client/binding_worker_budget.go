@@ -16,13 +16,16 @@ type bindingWorkerRequest struct {
 	Peer        string `json:"peer"`
 	AltProvider string `json:"alt_provider,omitempty"`
 	AltGrant    string `json:"alt_grant,omitempty"`
-	Device      string `json:"worker_device,omitempty"`
-	Demand      int    `json:"worker_demand,omitempty"`
-	Active      int    `json:"worker_active,omitempty"`
-	Quota       bool   `json:"worker_quota,omitempty"`
-	Only        bool   `json:"worker_budget_only,omitempty"`
-	CallSlot    int    `json:"call_slot,omitempty"`
-	CallSession string `json:"call_session,omitempty"`
+	// Третий сервис; сервер прежних сборок поле пропускает.
+	Alt2Provider string `json:"alt2_provider,omitempty"`
+	Alt2Grant    string `json:"alt2_grant,omitempty"`
+	Device       string `json:"worker_device,omitempty"`
+	Demand       int    `json:"worker_demand,omitempty"`
+	Active       int    `json:"worker_active,omitempty"`
+	Quota        bool   `json:"worker_quota,omitempty"`
+	Only         bool   `json:"worker_budget_only,omitempty"`
+	CallSlot     int    `json:"call_slot,omitempty"`
+	CallSession  string `json:"call_session,omitempty"`
 }
 
 type bindingClientBudget struct {

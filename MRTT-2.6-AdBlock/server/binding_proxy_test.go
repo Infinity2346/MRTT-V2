@@ -53,3 +53,39 @@ func TestBindingProxyRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected response fields: %#v", parsed)
 	}
 }
+
+// Этап отказа сервиса доходит до клиента и по запасному пути без HTTP.
+func TestBindingProxyKeepsRefusalStage(t *testing.T) {
+	defer setActiveTurnBindingHandler(nil)
+	setActiveTurnBindingHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("MRTT-VK-Stage", "token-ip")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go handleBindingProxy(context.Background(), c2, `{"grant":"stage-grant-token","body":{}}`)
+	buf := make([]byte, 2048)
+	n, err := c1.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(buf[:n]); got != "BINDING_OK:502:\nMRTT-VK-Stage: token-ip" {
+		t.Fatalf("unexpected reply: %q", got)
+	}
+}
+
+// Запрос с тремя сервисами должен помещаться в первый пакет (raw.go читает 1600 байт).
+func TestBindingProxyRequestWithThreeGrantsFits(t *testing.T) {
+	grant := strings.Repeat("g", 43)
+	body, _ := json.Marshal(map[string]any{
+		"provider": "vk", "peer": "[2001:db8:1111:2222:3333:4444:5555:6666]:56000",
+		"alt_provider": "max", "alt_grant": grant, "alt2_provider": "ok", "alt2_grant": grant,
+		"worker_device": strings.Repeat("d", 64), "worker_demand": 100, "worker_active": 100,
+		"worker_quota": true, "worker_budget_only": true, "call_slot": 10, "call_session": strings.Repeat("s", 64),
+	})
+	payload, _ := json.Marshal(bindingProxyRequest{Grant: grant, Body: body})
+	if size := len("BINDING:") + len(payload); size > 1200 {
+		t.Fatalf("request is %d bytes", size)
+	}
+}

@@ -262,6 +262,16 @@ internal class AdBlock(private val dir: File) {
         status()
     }
 
+    /** Реклама, которую Go распознал сам: в следующий раз она закрыта сразу, до первого запроса. */
+    fun addFound(raw: String) = synchronized(lock) {
+        val domain = ListParser.domainFromInput(raw) ?: return@synchronized
+        val state = readState()
+        // Место в списке оставляем и для доменов, которые пользователь добавит сам.
+        if (!state.master || domain in state.custom || domain in state.allow || state.custom.size >= MAX_CUSTOM - 100) return@synchronized
+        state.custom.add(domain)
+        commit(state)
+    }
+
     fun removeCustom(raw: String): Status = synchronized(lock) {
         val state = readState()
         state.custom.remove(ListParser.domainFromInput(raw) ?: raw.trim())

@@ -555,8 +555,29 @@ func RunSession(
 	}
 	d.Register(slot)
 	defer d.Unregister(slot)
-	stats.ActiveConnections.Add(1)
+	active := stats.ActiveConnections.Add(1)
 	defer stats.ActiveConnections.Add(-1)
+	sessionStarted := time.Now()
+	log.Printf("[ВОРКЕР #%d] + %s, звонок %d, relay %s | %s", sessionID, workerServiceName(creds.Service),
+		creds.CallSlot, relay.LocalAddr(), stats.noteWorker(creds.Service, 1, active))
+	defer func() {
+		log.Printf("[ВОРКЕР #%d] - %s, звонок %d, прожил %d с | %s", sessionID, workerServiceName(creds.Service),
+			creds.CallSlot, int(time.Since(sessionStarted).Seconds()),
+			stats.noteWorker(creds.Service, -1, stats.ActiveConnections.Load()-1))
+	}()
+	if tp.RawMode {
+		// Сервер прежних сборок этот кадр пропускает: он не похож на IPv4-пакет.
+		info := []byte(fmt.Sprintf("WORKERINFO:%d|%s|%d", sessionID, creds.Service, creds.CallSlot))
+		for range 2 {
+			pkt := getPktBuf(len(info))
+			copy(pkt, info)
+			select {
+			case slot.PrioCh <- pkt:
+			default:
+				putPktBuf(pkt)
+			}
+		}
+	}
 
 	// Proxy activeConn ↔ Dispatcher
 	var proxyWg sync.WaitGroup

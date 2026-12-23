@@ -20,7 +20,6 @@ import (
 	"log"
 	"net"
 	"net/netip"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,27 +33,11 @@ const (
 )
 
 var (
-	appDNSEnabled atomic.Bool
-	// Отдельный семафор, чтобы медленные ответы DNS (DoH до 4 с) не забивали
-	// быстрый пул запросов UID (adOwnerSem).
-	appDNSSem = make(chan struct{}, 256)
-
 	appDNSNetworkMu sync.RWMutex
 	appDNSNetwork   []string
 
 	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 )
-
-func init() {
-	if os.Getenv("MRTT_APP_DNS") != "" {
-		appDNSEnabled.Store(true)
-		log.Printf("[DNS-APP] Переопределения DNS приложений включены (env MRTT_APP_DNS)")
-	}
-}
-
-func setAppDNSEnabled(enabled bool) {
-	appDNSEnabled.Store(enabled)
-}
 
 func setAppDNSNetworkServers(servers []string) {
 	copied := append([]string(nil), servers...)
@@ -178,161 +161,8 @@ func (d *Dispatcher) getAppDNSChain(arg string) *dnsChain {
 	d.appDNSChains[key] = chain
 	d.appDNSMu.Unlock()
 
-	log.Printf("[DNS-APP] Активен отдельный DNS: %s (%s) — %s", label, strings.Join(list, ", "), routeDesc)
+	log.Printf("[DNS] Подключён %s (%s), %s", label, strings.Join(list, ", "), routeDesc)
 	return chain
-}
-
-func (d *Dispatcher) handlePerAppDNS(raw []byte, filter *AdFilter, adBlocked bool, adEnd int) bool {
-	select {
-	case adOwnerSem <- struct{}{}:
-	default:
-		return false
-	}
-	q := getPktBuf(len(raw))
-	copy(q, raw)
-	tun := d.tunFile
-	d.wg.Add(1)
-	go func() {
-		defer func() {
-			putPktBuf(q)
-			d.wg.Done()
-		}()
-		if !appDNSEnabled.Load() && (!adBlocked || filter == nil || filter.disabled.Load()) {
-			<-adOwnerSem
-			if d.ctx.Err() == nil {
-				d.stats.TotalBytesUp.Add(int64(len(q)))
-				d.tunReadCount.Add(1)
-				d.dispatchPacket(q)
-			}
-			return
-		}
-		// Priority 1: per-domain DNS override (works for Chrome and any app
-		// independently of Android UID / netd lookup).
-		if domDnsArg, matchedDom, domOK := lookupDomainDNS(q); domOK {
-			<-adOwnerSem
-			if d.ctx.Err() != nil {
-				return
-			}
-			semTimer := time.NewTimer(1500 * time.Millisecond)
-			select {
-			case appDNSSem <- struct{}{}:
-				semTimer.Stop()
-				defer func() { <-appDNSSem }()
-			case <-d.ctx.Done():
-				semTimer.Stop()
-				return
-			case <-semTimer.C:
-				if p := buildDNSServFailPacket(q); p != nil && d.ctx.Err() == nil {
-					_, _ = tun.Write(p)
-				}
-				return
-			}
-			replies := d.resolvePerAppDNS(q, domDnsArg)
-			if len(replies) > 0 {
-				log.Printf("[DNS-DOMAIN] %s → %s ✓", matchedDom, domDnsArg)
-			}
-			for _, replyPkt := range replies {
-				if d.ctx.Err() != nil {
-					break
-				}
-				_, _ = tun.Write(replyPkt)
-			}
-			return
-		}
-		info, ok := queryDNSOwner(d.ctx, q)
-		<-adOwnerSem
-		if d.ctx.Err() != nil {
-			return
-		}
-		if appDNSEnabled.Load() && !ok {
-			noteAppDNSFallback("timeout: владелец DNS-запроса не ответил — запрос ушёл в DNS туннеля")
-		}
-		if adBlocked && filter != nil && ok && info.wantsFilter && !filter.disabled.Load() {
-			if replyLen, written := writeDNSBlockReply(q, adEnd); written && d.ctx.Err() == nil {
-				_, _ = tun.Write(q[:replyLen])
-			}
-			return
-		}
-		if ok && info.dnsArg != "" && appDNSEnabled.Load() {
-			semTimer := time.NewTimer(1500 * time.Millisecond)
-			select {
-			case appDNSSem <- struct{}{}:
-				semTimer.Stop()
-				defer func() { <-appDNSSem }()
-			case <-d.ctx.Done():
-				semTimer.Stop()
-				return
-			case <-semTimer.C:
-				// Не сливаем запрос в глобальный DNS туннеля: возвращаем SERVFAIL,
-				// чтобы приложение повторило запрос строго через свой DNS.
-				noteAppDNSFallback("очередь отдельного DNS переполнена — возвращён SERVFAIL без утечки в общий DNS")
-				if p := buildDNSServFailPacket(q); p != nil && d.ctx.Err() == nil {
-					_, _ = tun.Write(p)
-				}
-				return
-			}
-			for _, replyPkt := range d.resolvePerAppDNS(q, info.dnsArg) {
-				if d.ctx.Err() != nil {
-					break
-				}
-				_, _ = tun.Write(replyPkt)
-			}
-			return
-		}
-		if appDNSEnabled.Load() && ok && info.dnsArg == "" {
-			if autoDNSEnabled.Load() {
-				semTimer := time.NewTimer(1500 * time.Millisecond)
-				select {
-				case appDNSSem <- struct{}{}:
-					semTimer.Stop()
-					defer func() { <-appDNSSem }()
-				case <-d.ctx.Done():
-					semTimer.Stop()
-					return
-				case <-semTimer.C:
-					if p := buildDNSServFailPacket(q); p != nil && d.ctx.Err() == nil {
-						_, _ = tun.Write(p)
-					}
-					return
-				}
-				for _, replyPkt := range d.resolveAutoDNS(q) {
-					if d.ctx.Err() != nil {
-						break
-					}
-					_, _ = tun.Write(replyPkt)
-				}
-				return
-			}
-			noteAppDNSFallback("у этого пакета нет своего DNS — запрос ушёл в DNS туннеля")
-		}
-		if autoDNSEnabled.Load() {
-			semTimer := time.NewTimer(1500 * time.Millisecond)
-			select {
-			case appDNSSem <- struct{}{}:
-				semTimer.Stop()
-				defer func() { <-appDNSSem }()
-			case <-d.ctx.Done():
-				semTimer.Stop()
-				return
-			case <-semTimer.C:
-				if p := buildDNSServFailPacket(q); p != nil && d.ctx.Err() == nil {
-					_, _ = tun.Write(p)
-				}
-				return
-			}
-			for _, replyPkt := range d.resolveAutoDNS(q) {
-				if d.ctx.Err() != nil {
-					break
-				}
-				_, _ = tun.Write(replyPkt)
-			}
-			return
-		}
-		d.stats.TotalBytesUp.Add(int64(len(q)))
-		d.tunReadCount.Add(1)
-		d.dispatchPacket(q)
-	}()
-	return true
 }
 
 var (
@@ -340,9 +170,7 @@ var (
 	appDNSFallbackLast time.Time
 )
 
-// noteAppDNSFallback пишет в лог (не чаще раза в 15 с), что запрос ушёл в DNS
-// туннеля вместо отдельного DNS приложения. Помогает увидеть, на каком этапе
-// срабатывает откат: таймаут владельца сокета или отсутствие переопределения.
+// noteAppDNSFallback пишет об отказах DNS не чаще раза в 15 с.
 func noteAppDNSFallback(reason string) {
 	appDNSFallbackMu.Lock()
 	defer appDNSFallbackMu.Unlock()
@@ -350,52 +178,7 @@ func noteAppDNSFallback(reason string) {
 		return
 	}
 	appDNSFallbackLast = time.Now()
-	log.Printf("[DNS-APP] %s", reason)
-}
-
-// resolvePerAppDNS возвращает один или несколько IPv4-пакетов с ответом:
-// обычно один, а при ответе длиннее MTU — серию IP-фрагментов (см.
-// buildDNSReplyPackets).
-func (d *Dispatcher) resolvePerAppDNS(queryPkt []byte, dnsArg string) [][]byte {
-	if len(queryPkt) < 40 {
-		return nil
-	}
-	chain := d.getAppDNSChain(dnsArg)
-	if chain == nil {
-		if p := buildDNSServFailPacket(queryPkt); p != nil {
-			return [][]byte{p}
-		}
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(d.ctx, appDNSResolveTimeout)
-	defer cancel()
-	resp, err := chain.resolve(ctx, queryPkt[28:])
-	if err != nil {
-		if d.ctx.Err() != nil {
-			return nil
-		}
-		noteAppDNSFallback("ошибка отдельного DNS (" + dnsArg + "): " + err.Error())
-		if p := buildDNSServFailPacket(queryPkt); p != nil {
-			return [][]byte{p}
-		}
-		return nil
-	}
-	mtu := int(d.tunMTU.Load())
-	if mtu <= 0 {
-		mtu = appDNSDefaultMTU
-	}
-	maxPayload := mtu - 28
-	if maxPayload < 512 {
-		maxPayload = 512
-	} else if maxPayload > 1472 {
-		maxPayload = 1472
-	}
-	// Zero TTLs before returning to Android TUN so system netd does not share
-	// this app's DNS answer across other apps via its netId-wide cache.
-	// Per-resolver caching remains active inside each isolated dnsChain.
-	outResp := append([]byte(nil), resp...)
-	zeroDNSResponseTTLs(outResp)
-	return buildDNSReplyPackets(queryPkt, outResp, maxPayload)
+	log.Printf("[DNS] %s", reason)
 }
 
 // skipDNSName advances offset past a wire-format DNS name (including compression pointers).
@@ -421,71 +204,6 @@ func skipDNSName(msg []byte, off int) (int, bool) {
 		off += 1 + int(b)
 	}
 	return 0, false
-}
-
-// zeroDNSResponseTTLs sets TTL=0 on all resource records (except OPT/EDNS0)
-// in-place so Android netd does not cache responses across different apps.
-func zeroDNSResponseTTLs(msg []byte) bool {
-	if len(msg) < 12 || msg[2]&0x80 == 0 {
-		return false
-	}
-	qd := int(binary.BigEndian.Uint16(msg[4:6]))
-	an := int(binary.BigEndian.Uint16(msg[6:8]))
-	ns := int(binary.BigEndian.Uint16(msg[8:10]))
-	ar := int(binary.BigEndian.Uint16(msg[10:12]))
-	off := 12
-	var ok bool
-	for i := 0; i < qd; i++ {
-		off, ok = skipDNSName(msg, off)
-		if !ok || off+4 > len(msg) {
-			return false
-		}
-		off += 4
-	}
-	modified := false
-	totalRR := an + ns + ar
-	for i := 0; i < totalRR; i++ {
-		off, ok = skipDNSName(msg, off)
-		if !ok || off+10 > len(msg) {
-			return modified
-		}
-		rrType := binary.BigEndian.Uint16(msg[off : off+2])
-		rdLen := int(binary.BigEndian.Uint16(msg[off+8 : off+10]))
-		if off+10+rdLen > len(msg) {
-			return modified
-		}
-		if rrType != 41 { // preserve OPT (EDNS0) extended RCODE/flags
-			if msg[off+4] != 0 || msg[off+5] != 0 || msg[off+6] != 0 || msg[off+7] != 0 {
-				msg[off+4], msg[off+5], msg[off+6], msg[off+7] = 0, 0, 0, 0
-				modified = true
-			}
-		}
-		off += 10 + rdLen
-	}
-	return modified
-}
-
-// zeroDNSResponseTTLsInIPv4UDPPacket zeroes DNS RR TTLs in an incoming IPv4/UDP:53
-// response packet before writing it to Android TUN when per-app DNS is active.
-func zeroDNSResponseTTLsInIPv4UDPPacket(pkt []byte) {
-	if len(pkt) < 40 || pkt[0]>>4 != 4 || pkt[9] != 17 {
-		return
-	}
-	if binary.BigEndian.Uint16(pkt[6:8])&0x1fff != 0 {
-		return
-	}
-	ihl := int(pkt[0]&0x0f) * 4
-	if ihl < 20 || len(pkt) < ihl+8+12 {
-		return
-	}
-	if binary.BigEndian.Uint16(pkt[ihl:ihl+2]) != 53 {
-		return
-	}
-	if zeroDNSResponseTTLs(pkt[ihl+8:]) {
-		// IPv4 UDP checksum 0 means checksum disabled (valid per RFC 768 on local TUN).
-		pkt[ihl+6] = 0
-		pkt[ihl+7] = 0
-	}
 }
 
 func dnsQuestionEnd(p []byte) int {

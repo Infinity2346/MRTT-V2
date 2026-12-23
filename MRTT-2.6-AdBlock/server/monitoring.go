@@ -25,7 +25,7 @@ import (
 // ==================== Мониторинг и серверные логи ====================
 
 const (
-	maxServerLogLines = 4000
+	maxServerLogLines = 12000
 	logChunkLines     = 250
 )
 

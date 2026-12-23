@@ -545,7 +545,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				return 0, addr, errors.New("wrap: replay")
 			}
 			if atomic.CompareAndSwapInt32(&c.authLog, 0, 1) {
-				log.Printf("[WRAP] OK: ключ выбран для %s (keys=%d)", addr.String(), c.keys.Count())
+				debugLogf("[WRAP] OK: ключ выбран для %s (keys=%d)", addr.String(), c.keys.Count())
 			}
 			return m, addr, nil
 		}

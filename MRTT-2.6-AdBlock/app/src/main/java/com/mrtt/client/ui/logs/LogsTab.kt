@@ -380,6 +380,9 @@ private fun exportFullLog(context: android.content.Context, uiLogText: String) {
                 appendLine("=== Журнал MRTT ===")
                 appendLine(uiLogText)
                 appendLine()
+                appendLine("=== Подробный журнал клиента (по порядку) ===")
+                appendLine(com.mrtt.client.GoJournal.text())
+                appendLine()
                 appendLine("=== logcat ===")
                 append(logcatOutput)
             }

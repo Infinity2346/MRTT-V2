@@ -62,6 +62,7 @@ import com.mrtt.client.AdBlock
 import com.mrtt.client.AdBlockVpnService
 import com.mrtt.client.AppRouting
 import com.mrtt.client.TunnelManager
+import com.mrtt.client.VideoAds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -533,14 +534,84 @@ private fun SettingsPane(
             }
         }
     }
+    VideoAdsCard()
     AppSectionCard(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("Как это работает", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         Text(
             "Выбранные списки объединяются в один файл правил. Заблокированные DNS-запросы получают ответ " +
-                "NXDOMAIN — внутри VPN это делает Rust-движок, без VPN — локальный DNS-фильтр. " +
-                "Фильтруются DNS-запросы по UDP/IPv4.",
+                "NXDOMAIN — внутри VPN это делает клиент туннеля, без VPN — локальный DNS-фильтр. " +
+                "Внутри VPN реклама распознаётся и без списков: по нескольким признакам сразу. " +
+                "Найденные домены появляются в «Домены»; если сайт закрылся по ошибке, добавьте его в исключения.",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
         )
+    }
+}
+
+/** Реклама внутри плееров Kodik: отдельный выключатель, нужен сертификат. */
+@Composable
+private fun VideoAdsCard() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val colors = MaterialTheme.colorScheme
+    var enabled by remember { mutableStateOf(VideoAds.isEnabled(context)) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+
+    fun run(done: String, action: () -> Unit) {
+        busy = true
+        message = ""
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { action() }
+                message = done
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = e.localizedMessage ?: "Не получилось"
+            } finally {
+                enabled = VideoAds.isEnabled(context)
+                busy = false
+            }
+        }
+    }
+
+    AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Реклама в плеере Kodik", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Вырезает рекламу из видео на сайтах с фильмами и аниме. Работает внутри туннеля в Chrome " +
+                        "и браузерах, которые доверяют сертификатам пользователя.",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = enabled, enabled = !busy,
+                onCheckedChange = { on ->
+                    run(if (on) "Включено. Осталось установить сертификат" else "Выключено") { VideoAds.setEnabled(context, on) }
+                },
+            )
+        }
+        if (enabled) {
+            Text(
+                "1. Сохраните сертификат. 2. В настройках телефона найдите «Сертификат ЦС» и выберите файл " +
+                    "${VideoAds.CERT_NAME} из «Загрузок». Сертификат создан на этом телефоне и действует только для сайтов Kodik.",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+            )
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = { run("Сертификат готов: ${VideoAds.CERT_NAME}") { VideoAds.saveCertificateToDownloads(context) } },
+                ) { Text("Сохранить сертификат") }
+                OutlinedButton(
+                    onClick = {
+                        runCatching { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)) }
+                            .onFailure { message = "Откройте настройки безопасности телефона вручную" }
+                    },
+                ) { Text("Настройки телефона") }
+            }
+        }
+        if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
     }
 }
 

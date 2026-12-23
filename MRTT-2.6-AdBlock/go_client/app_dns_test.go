@@ -228,7 +228,18 @@ func mustSingleDNSReply(t *testing.T, pkts [][]byte) []byte {
 	return pkts[0]
 }
 
-func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
+// resolveWith — ответ одного DNS пакетами для приложения.
+func (d *Dispatcher) resolveWith(pkt []byte, arg string) [][]byte {
+	ctx, cancel := context.WithTimeout(d.ctx, appDNSResolveTimeout)
+	defer cancel()
+	resp, err := siteDNS.ask(ctx, d, arg, pkt[28:])
+	if err != nil {
+		return [][]byte{buildDNSServFailPacket(pkt)}
+	}
+	return d.wrapDNSReplyPackets(pkt, resp)
+}
+
+func TestDNSRoutingAndFailClosed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -275,19 +286,19 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 	q := buildTestDNSQuery("gemini.google.com", 0x1111, [4]byte{10, 77, 0, 2}, [4]byte{1, 1, 1, 1}, 50100, 0)
 
 	// 1. Xbox DNS (публичный) должен идти через туннель (direct=false).
-	reply := mustSingleDNSReply(t, d.resolvePerAppDNS(q, "xbox"))
+	reply := mustSingleDNSReply(t, d.resolveWith(q, "xbox"))
 	if reply == nil || len(reply) < 32 || !bytes.Equal(reply[len(reply)-4:], []byte{203, 0, 113, 42}) {
 		t.Fatalf("expected 203.0.113.42 from xbox override, got %x", reply)
 	}
 
 	// 2. Операторский DNS (-dns-fallback, даже с публичным IP) идёт напрямую (direct=true).
-	opReply := mustSingleDNSReply(t, d.resolvePerAppDNS(q, "operator"))
+	opReply := mustSingleDNSReply(t, d.resolveWith(q, "operator"))
 	if opReply == nil || !bytes.Equal(opReply[len(opReply)-4:], []byte{198, 51, 100, 9}) {
 		t.Fatalf("expected 198.51.100.9 from operator DNS, got %x", opReply)
 	}
 
 	// 3. Локальный LAN DNS (192.168.1.53) идёт напрямую (direct=true).
-	lanReply := mustSingleDNSReply(t, d.resolvePerAppDNS(q, "custom:192.168.1.53"))
+	lanReply := mustSingleDNSReply(t, d.resolveWith(q, "custom:192.168.1.53"))
 	if lanReply == nil || !bytes.Equal(lanReply[len(lanReply)-4:], []byte{192, 168, 1, 99}) {
 		t.Fatalf("expected 192.168.1.99 from LAN DNS, got %x", lanReply)
 	}
@@ -311,7 +322,7 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 
 	// 4. При отказе выбранного DNS возвращается SERVFAIL, без отката на ISP DNS.
 	ispBefore := ispSrv.count.Load()
-	failReply := mustSingleDNSReply(t, d.resolvePerAppDNS(q, "custom:198.18.0.1"))
+	failReply := mustSingleDNSReply(t, d.resolveWith(q, "custom:198.18.0.1"))
 	if failReply == nil || failReply[31]&0x0f != 2 {
 		t.Fatalf("expected SERVFAIL on refused override, got %x", failReply)
 	}
@@ -322,7 +333,7 @@ func TestResolvePerAppDNSRoutingAndFailClosed(t *testing.T) {
 	// 5. Без активного httpProxy публичный override не утекает напрямую.
 	dNoProxy := NewDispatcherPendingTUN(ctx, NewStats())
 	defer dNoProxy.Shutdown()
-	noProxyReply := mustSingleDNSReply(t, dNoProxy.resolvePerAppDNS(q, "xbox"))
+	noProxyReply := mustSingleDNSReply(t, dNoProxy.resolveWith(q, "xbox"))
 	if noProxyReply == nil || noProxyReply[31]&0x0f != 2 {
 		t.Fatalf("expected SERVFAIL when tunnel proxy is absent, got %x", noProxyReply)
 	}
@@ -387,30 +398,5 @@ func TestQueryDNSOwnerAcceptsDelayedAnswer(t *testing.T) {
 	res := <-done
 	if !res.ok || res.info.dnsArg != "xbox" {
 		t.Fatalf("delayed owner answer mismatch: ok=%v info=%+v", res.ok, res.info)
-	}
-}
-
-func TestZeroDNSResponseTTLs(t *testing.T) {
-	// Build a minimal DNS response with 1 A record (TTL=300) and 1 OPT record (TTL=0x00008000).
-	msg := []byte{
-		0x12, 0x34, 0x81, 0x80, // ID, Flags (QR=1, RD=1, RA=1)
-		0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // QD=1, AN=1, NS=0, AR=1
-		// Question: a.b IN A
-		1, 'a', 1, 'b', 0, 0x00, 0x01, 0x00, 0x01,
-		// Answer: ptr 0xc00c, Type A, Class IN, TTL=300 (0x0000012c), RDLEN=4, 1.2.3.4
-		0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x04, 1, 2, 3, 4,
-		// Additional: root 0x00, Type OPT (41), UDP size 1232, ExtRCODE/Flags=0x00008000, RDLEN=0
-		0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-	}
-	if !zeroDNSResponseTTLs(msg) {
-		t.Fatal("expected A record TTL to be zeroed")
-	}
-	// A record TTL offset: 12 + 9 (question) + 6 = 27..31
-	if msg[27] != 0 || msg[28] != 0 || msg[29] != 0 || msg[30] != 0 {
-		t.Fatalf("A record TTL was not zeroed: %x", msg[27:31])
-	}
-	// OPT record flags at offset: 37 + 5 = 42..46 must be preserved
-	if msg[44] != 0x80 {
-		t.Fatalf("OPT record flags were corrupted: %x", msg[42:46])
 	}
 }

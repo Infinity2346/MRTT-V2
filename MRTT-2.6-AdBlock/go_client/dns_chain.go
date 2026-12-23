@@ -388,6 +388,10 @@ func dohEquivalentForUDP(addr string) string {
 		return "https://dns.adguard-dns.com/dns-query"
 	case "77.88.8.8", "77.88.8.1":
 		return "https://common.dot.dns.yandex.net/dns-query"
+	case "111.88.96.54", "111.88.96.55":
+		return "https://xbox-dns.ru/dns-query"
+	case "83.220.169.155", "212.109.195.93":
+		return "https://dns.comss.one/dns-query"
 	default:
 		return ""
 	}
@@ -403,7 +407,7 @@ func (c *dnsChain) verifyUnspoofedReply(ctx context.Context, u dnsUpstream, quer
 	if dohURL := dohEquivalentForUDP(u.addr); dohURL != "" {
 		dohUp := dnsUpstream{kind: "doh", addr: dohURL}
 		if resp, err := c.exchangeFn(verifyCtx, dohUp, query); err == nil && validateDNSReply(query, resp) == nil {
-			if (resp[3] & 0x0F) == 0 && !isSuspiciousUDPDNSReply(resp) {
+			if (resp[3]&0x0F) == 0 && !isSuspiciousUDPDNSReply(resp) {
 				log.Printf("[DNS-ANTISPOOF] Подмена UDP %s отбита через DoH (%s)", u.addr, dohURL)
 				return resp, true
 			}
@@ -412,7 +416,7 @@ func (c *dnsChain) verifyUnspoofedReply(ctx context.Context, u dnsUpstream, quer
 
 	// 2. Fallback: verify over TCP:53 to the same DNS server (bypasses stateless UDP:53 spoofers).
 	if resp, err := c.exchangeTCP(verifyCtx, u.addr, query); err == nil && validateDNSReply(query, resp) == nil {
-		if (resp[3] & 0x0F) == 0 && !isSuspiciousUDPDNSReply(resp) {
+		if (resp[3]&0x0F) == 0 && !isSuspiciousUDPDNSReply(resp) {
 			log.Printf("[DNS-ANTISPOOF] Подмена UDP %s отбита через TCP:53", u.addr)
 			return resp, true
 		}

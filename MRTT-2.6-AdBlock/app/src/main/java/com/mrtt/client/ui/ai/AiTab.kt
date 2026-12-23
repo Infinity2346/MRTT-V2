@@ -615,7 +615,7 @@ fun AiTab() {
                                 enabled = !busy,
                                 onClick = {
                                     scope.launch {
-                                        val best = SmartAiEngine.runSmartDnsBenchmarkAndSelect(context, applyBest = settings.smartDnsAutoApply)
+                                        val best = SmartAiEngine.runSmartDnsBenchmarkAndSelect(context)
                                         val msg = best?.let { "Лучший DNS: ${it.title} (${it.latencyMs} мс)" } ?: "Доступных DNS не найдено"
                                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     }
@@ -1028,11 +1028,8 @@ fun AiTab() {
                 item(key = "settings_modules") {
                     AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("Модули Smart AI", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        AiToggleRow("Smart DNS (выбор из DNS MRTT)", settings.smartDnsEnabled) { v ->
+                        AiToggleRow("Smart DNS (подсказывает DNS сайту)", settings.smartDnsEnabled) { v ->
                             SmartAiEngine.updateSettings(context) { it.copy(smartDnsEnabled = v) }
-                        }
-                        AiToggleRow("Автоприменение лучшего DNS", settings.smartDnsAutoApply, enabled = settings.smartDnsEnabled) { v ->
-                            SmartAiEngine.updateSettings(context) { it.copy(smartDnsAutoApply = v) }
                         }
                         HorizontalDivider()
                         AiToggleRow("Smart Routing (РФ напрямую / зарубежные VPN)", settings.smartRoutingEnabled) { v ->
