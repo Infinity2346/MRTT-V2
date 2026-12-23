@@ -13,7 +13,16 @@ import (
 	"time"
 )
 
-const okDefaultCallTokenURL = "https://ok.ru/web-api/v2/videochat/getCallToken"
+const (
+	okDefaultCallTokenURL = "https://ok.ru/web-api/v2/videochat/getCallToken"
+	okWebOrigin           = "https://ok.ru"
+	// okPortalKey — публичный ключ приложения веб-версии ok.ru в API звонков.
+	okPortalKey     = "CPCCMQKGDIHBABABA"
+	okCallsEndpoint = "https://calls.okcdn.ru/fb.do"
+	okCallsFallback = "https://api.ok.ru/fb.do"
+)
+
+type okCookieJar struct{ source, current string }
 
 type okBindingError struct {
 	stage string
@@ -81,42 +90,150 @@ func (p *accountBindingProvider) clearCachedOK(accountID string) {
 	delete(p.okTokens, accountID)
 }
 
-func (p *accountBindingProvider) fetchOKCallToken(ctx context.Context, account maxAccount) (okCallTokenResult, error) {
-	bodyMap := map[string]any{}
-	if account.GroupID != "" {
-		bodyMap["groupId"] = account.GroupID
+// okCookies — куки аккаунта OK с учётом ротации. ok.ru меняет JSESSIONID и
+// AUTHCODE через Set-Cookie; новые значения держим в памяти, пока в аккаунте
+// записаны те же исходные куки (новый вход их сбрасывает).
+func (p *accountBindingProvider) okCookies(accountID string, account maxAccount) string {
+	p.okCacheMu.Lock()
+	defer p.okCacheMu.Unlock()
+	if jar, ok := p.okJars[accountID]; ok && jar.source == account.Cookies {
+		return jar.current
 	}
-	rawBody, _ := json.Marshal(bodyMap)
+	return account.Cookies
+}
+
+func (p *accountBindingProvider) rememberOKCookies(accountID string, account maxAccount, current string) {
+	p.okCacheMu.Lock()
+	defer p.okCacheMu.Unlock()
+	if p.okJars == nil {
+		p.okJars = make(map[string]okCookieJar)
+	}
+	p.okJars[accountID] = okCookieJar{source: account.Cookies, current: current}
+}
+
+// mergeOKCookies накладывает Set-Cookie на строку Cookie, сохраняя порядок.
+func mergeOKCookies(header string, updates []*http.Cookie) string {
+	var names []string
+	values := make(map[string]string)
+	put := func(name, value string) {
+		if _, ok := values[name]; !ok {
+			names = append(names, name)
+		}
+		values[name] = value
+	}
+	for _, part := range strings.Split(header, ";") {
+		if name, value, ok := strings.Cut(strings.TrimSpace(part), "="); ok && name != "" {
+			put(name, value)
+		}
+	}
+	for _, c := range updates {
+		// Пустое значение или MaxAge<0 — просьба удалить куку. Сессию вошедшего
+		// аккаунта так не теряем: OK присылает это и на анонимные куки.
+		if c.Name == "" || c.Value == "" || c.MaxAge < 0 || strings.ContainsAny(c.Value, "\r\n;") {
+			continue
+		}
+		put(c.Name, c.Value)
+	}
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, name+"="+values[name])
+	}
+	merged := strings.Join(parts, "; ")
+	if len(merged) > 16384 {
+		return header
+	}
+	return merged
+}
+
+const okUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+// refreshOKCookies открывает главную и раздел сообщений, как это делает
+// браузер, и забирает обновлённые куки сессии.
+func (p *accountBindingProvider) refreshOKCookies(ctx context.Context, cookies string) string {
+	base, err := url.Parse(p.okCallTokenEndpoint())
+	if err != nil {
+		return cookies
+	}
+	for _, path := range []string{"/", "/messages"} {
+		reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base.Scheme+"://"+base.Host+path, nil)
+		if err == nil {
+			req.Header.Set("Accept", "text/html,application/xhtml+xml")
+			req.Header.Set("User-Agent", okUserAgent)
+			req.Header.Set("Cookie", cookies)
+			if resp, doErr := p.http.Do(req); doErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+				resp.Body.Close()
+				cookies = mergeOKCookies(cookies, resp.Cookies())
+			}
+		}
+		cancel()
+	}
+	return cookies
+}
+
+func (p *accountBindingProvider) fetchOKCallToken(ctx context.Context, accountID string, account maxAccount) (okCallTokenResult, error) {
+	legacy := map[string]any{}
+	if account.GroupID != "" {
+		legacy["groupId"] = account.GroupID
+	}
+	cookies := p.okCookies(accountID, account)
+	// Так токен берёт сам сайт ok.ru. Прежнее тело запроса — последний вариант.
+	portal := map[string]any{"id": 30}
+	res, rotated, firstErr := p.requestOKCallToken(ctx, cookies, portal)
+	if firstErr != nil && ctx.Err() == nil {
+		rotated = p.refreshOKCookies(ctx, rotated)
+		var err error
+		if res, rotated, err = p.requestOKCallToken(ctx, rotated, portal); err != nil && ctx.Err() == nil {
+			res, rotated, err = p.requestOKCallToken(ctx, rotated, legacy)
+		}
+		if err != nil {
+			return okCallTokenResult{}, firstErr
+		}
+	}
+	if res.Token == "" {
+		return okCallTokenResult{}, firstErr
+	}
+	if rotated != cookies {
+		p.rememberOKCookies(accountID, account, rotated)
+	}
+	return res, nil
+}
+
+func (p *accountBindingProvider) requestOKCallToken(ctx context.Context, cookies string, body map[string]any) (okCallTokenResult, string, error) {
+	rawBody, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.okCallTokenEndpoint(), bytes.NewReader(rawBody))
 	if err != nil {
-		return okCallTokenResult{}, err
+		return okCallTokenResult{}, cookies, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Origin", "https://ok.ru")
-	req.Header.Set("Referer", "https://ok.ru/")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36")
-	if account.Cookies != "" {
-		req.Header.Set("Cookie", account.Cookies)
+	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
+	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
+	req.Header.Set("Origin", okWebOrigin)
+	req.Header.Set("Referer", okWebOrigin+"/messages")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("User-Agent", okUserAgent)
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
 	}
 	resp, err := p.http.Do(req)
 	if err != nil {
-		return okCallTokenResult{}, err
+		return okCallTokenResult{}, cookies, fmt.Errorf("OK: getCallToken: нет связи с ok.ru (%s)", transportCause(err))
 	}
 	defer resp.Body.Close()
+	cookies = mergeOKCookies(cookies, resp.Cookies())
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
 	if err != nil {
-		return okCallTokenResult{}, err
+		return okCallTokenResult{}, cookies, fmt.Errorf("OK: getCallToken: ответ не дочитан (%s)", transportCause(err))
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return okCallTokenResult{}, errors.New("OK: сессия Одноклассников истекла, войдите заново")
+		return okCallTokenResult{}, cookies, errors.New("OK: сессия Одноклассников истекла, войдите заново")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return okCallTokenResult{}, fmt.Errorf("OK: videochat/getCallToken вернул HTTP %d", resp.StatusCode)
+		return okCallTokenResult{}, cookies, fmt.Errorf("OK: videochat/getCallToken вернул HTTP %d", resp.StatusCode)
 	}
 	var parsed map[string]json.RawMessage
 	if json.Unmarshal(data, &parsed) != nil {
-		return okCallTokenResult{}, errors.New("OK: некорректный ответ getCallToken (войдите в аккаунт OK заново)")
+		return okCallTokenResult{}, cookies, errors.New("OK: некорректный ответ getCallToken (войдите в аккаунт OK заново)")
 	}
 	extract := func(m map[string]json.RawMessage) okCallTokenResult {
 		var res okCallTokenResult
@@ -127,7 +244,7 @@ func (p *accountBindingProvider) fetchOKCallToken(ctx context.Context, account m
 				break
 			}
 		}
-		for _, k := range []string{"api_base_url", "apiBaseUrl", "endpoint", "callsApiUrl"} {
+		for _, k := range []string{"apiUrl", "api_base_url", "apiBaseUrl", "endpoint", "callsApiUrl"} {
 			var v string
 			if raw, ok := m[k]; ok && json.Unmarshal(raw, &v) == nil && v != "" {
 				res.APIBase = v
@@ -138,7 +255,7 @@ func (p *accountBindingProvider) fetchOKCallToken(ctx context.Context, account m
 	}
 	res := extract(parsed)
 	if res.Token == "" {
-		for _, wrapper := range []string{"response", "data", "result"} {
+		for _, wrapper := range []string{"result", "response", "data"} {
 			var nested map[string]json.RawMessage
 			if raw, ok := parsed[wrapper]; ok && json.Unmarshal(raw, &nested) == nil {
 				res = extract(nested)
@@ -154,13 +271,51 @@ func (p *accountBindingProvider) fetchOKCallToken(ctx context.Context, account m
 	}
 	debugLogf("[OK (Beta)] getCallToken ответ: keys=%v token_len=%d api_base=%v", keys, len(res.Token), res.APIBase != "")
 	if res.Token == "" {
-		return okCallTokenResult{}, fmt.Errorf("OK: в ответе getCallToken нет токена звонка (keys=%v)", keys)
+		return okCallTokenResult{}, cookies, fmt.Errorf("OK: в ответе getCallToken нет токена звонка (keys=%v)", keys)
 	}
-	return res, nil
+	return res, cookies, nil
+}
+
+// okCallsLogin меняет токен звонка на session_key. Токен выписан веб-версией
+// ok.ru и принимается только с ключом приложения самого портала: с ключами VK
+// и MAX сервис отвечал «100 PARAM» и «4 REQUEST».
+func (p *accountBindingProvider) okCallsLogin(ctx context.Context, endpoint, deviceID, token string) (sessionKey, usedEndpoint string, _ error) {
+	session, _ := json.Marshal(map[string]any{
+		"version": 3, "device_id": deviceID, "client_version": 1.1,
+		"client_type": "SDK_JS", "auth_token": token,
+	})
+	endpoints := []string{endpoint}
+	if endpoint == okCallsEndpoint {
+		// Запасной адрес того же API: сеть VPS может не пускать на okcdn.ru.
+		endpoints = append(endpoints, okCallsFallback)
+	}
+	var refusals []string
+	for _, target := range endpoints {
+		for try := 0; try < 2 && ctx.Err() == nil; try++ {
+			attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			login, err := p.postProviderCalls(attemptCtx, target, okWebOrigin, okPortalKey, "auth.anonymLogin",
+				url.Values{"session_data": {string(session)}})
+			cancel()
+			if err == nil {
+				if json.Unmarshal(login["session_key"], &sessionKey) == nil && sessionKey != "" {
+					return sessionKey, target, nil
+				}
+				err = errors.New("нет session_key в ответе")
+			}
+			host := target
+			if u, parseErr := url.Parse(target); parseErr == nil {
+				host = u.Host
+			}
+			refusals = append(refusals, host+": "+err.Error())
+			if errors.Is(err, errCallsRefused) {
+				break // отказ по существу, повтор того же запроса его не изменит
+			}
+		}
+	}
+	return "", "", fmt.Errorf("OK: вход в Calls не удался (%s)", strings.Join(refusals, "; "))
 }
 
 func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindingGrant, account maxAccount, callState *vkCallState) (_ bindingLease, err error) {
-	const origin = "https://ok.ru"
 	stage := "session"
 	defer func() {
 		if err != nil {
@@ -171,127 +326,63 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 	stage = "call-token"
 	tokenRes, cached := p.getCachedOKToken(grant.Account)
 	if !cached {
-		tokenRes, err = p.fetchOKCallToken(ctx, account)
+		tokenRes, err = p.fetchOKCallToken(ctx, grant.Account, account)
 		if err != nil {
 			return lease, err
 		}
 		p.putCachedOKToken(grant.Account, tokenRes)
 	}
-
-	endpoint := p.calls
-	if tokenRes.APIBase != "" {
-		if verified, vErr := verifiedVKCallsEndpoint(tokenRes.APIBase); vErr == nil {
-			endpoint = verified
+	callsEndpoint := func() string {
+		if tokenRes.APIBase != "" {
+			if verified, vErr := verifiedVKCallsEndpoint(tokenRes.APIBase); vErr == nil {
+				return verified
+			}
 		}
+		return p.calls
 	}
 
 	stage = "calls-login"
 	deviceID := account.DeviceID
-	if deviceID == "" {
-		deviceID = newCallID()
+	if !maxConversationID.MatchString(deviceID) {
+		deviceID = newCallID() // Calls ждёт UUID
 	}
-	type loginAttempt struct {
-		appKey     string
-		clientType string
-		version    int
-		directKey  bool
-	}
-	loginWith := func(at loginAttempt) (string, error) {
-		if at.directKey {
-			return tokenRes.Token, nil
-		}
-		attemptCtx, attemptCancel := context.WithTimeout(ctx, 4*time.Second)
-		defer attemptCancel()
-		session := map[string]any{
-			"auth_token":     tokenRes.Token,
-			"device_id":      deviceID,
-			"client_type":    at.clientType,
-			"client_version": "1.1",
-			"version":        at.version,
-		}
-		data, _ := json.Marshal(session)
-		login, err := p.postProviderCalls(attemptCtx, endpoint, origin, at.appKey, "auth.anonymLogin", url.Values{
-			"session_data": {string(data)},
-			"device_id":    {deviceID},
-		})
-		if err != nil {
-			return "", err
-		}
-		var sessionKey string
-		if json.Unmarshal(login["session_key"], &sessionKey) != nil || sessionKey == "" {
-			return "", errors.New("нет session_key в ответе")
-		}
-		return sessionKey, nil
-	}
-	// Пробуем варианты авторизации Calls API с коротким таймаутом на каждый,
-	// чтобы один зависший вариант не съедал весь контекст.
-	attempts := []loginAttempt{
-		{"CGMMEJLGDIHBABABA", "PORTAL", 3, false},
-		{"CGMMEJLGDIHBABABA", "WEB", 3, false},
-		{"CNHIJPLGDIHBABABA", "SDK_JS", 3, false},
-		{"CGMMEJLGDIHBABABA", "SDK_JS", 3, false},
-		{"CGMMEJLGDIHBABABA", "PORTAL", 2, false},
-		{"CGMMEJLGDIHBABABA", "", 0, true},
-	}
-	appKey := attempts[0].appKey
-	var sessionKey string
-	var attemptErrs []string
-	tryLogin := func() bool {
-		attemptErrs = attemptErrs[:0]
-		for i, at := range attempts {
-			if ctx.Err() != nil {
-				break
-			}
-			sk, lerr := loginWith(at)
-			if lerr == nil {
-				appKey = at.appKey
-				sessionKey = sk
-				if at.directKey {
-					debugLogf("[OK (Beta)] Используем токен getCallToken напрямую как session_key (после отказов: %s)", strings.Join(attemptErrs, "; "))
-				}
-				return true
-			}
-			msg := lerr.Error()
-			if len(msg) > 80 {
-				msg = msg[:80]
-			}
-			attemptErrs = append(attemptErrs, fmt.Sprintf("#%d(%s) %s", i+1, at.clientType, msg))
-		}
-		return false
-	}
-	if !tryLogin() && cached {
+	sessionKey, endpoint, err := p.okCallsLogin(ctx, callsEndpoint(), deviceID, tokenRes.Token)
+	if err != nil {
 		p.clearCachedOK(grant.Account)
-		if freshRes, fErr := p.fetchOKCallToken(ctx, account); fErr == nil {
-			tokenRes = freshRes
-			p.putCachedOKToken(grant.Account, tokenRes)
-			tryLogin()
+		if !cached {
+			return lease, err
 		}
-	}
-	if sessionKey == "" {
-		return lease, fmt.Errorf("OK: вход в Calls не удался (%s)", strings.Join(attemptErrs, "; "))
+		// Токен из кэша мог устареть: берём новый и пробуем ещё раз.
+		freshRes, fErr := p.fetchOKCallToken(ctx, grant.Account, account)
+		if fErr != nil {
+			return lease, err
+		}
+		tokenRes = freshRes
+		if sessionKey, endpoint, err = p.okCallsLogin(ctx, callsEndpoint(), deviceID, tokenRes.Token); err != nil {
+			return lease, err
+		}
+		p.putCachedOKToken(grant.Account, tokenRes)
 	}
 
 	post := func(method string, values url.Values) (map[string]json.RawMessage, error) {
-		return p.postProviderCalls(ctx, endpoint, origin, appKey, method, values)
+		values.Set("session_key", sessionKey)
+		return p.postProviderCalls(ctx, endpoint, okWebOrigin, okPortalKey, method, values)
 	}
-
-	startNewCall := func() (string, bindingLease, error) {
-		id := newCallID()
-		payload := `{"is_video":false,"with_join_link":false,"join_by_link":false}`
-		vals := url.Values{
-			"session_key":     {sessionKey},
+	usable := func(candidate bindingLease) (bindingLease, bool) {
+		candidate.ExpiresAt = min(time.Now().Add(2*time.Minute).Unix(), grant.ExpiresAt)
+		return candidate, validBindingLease(candidate, grant)
+	}
+	// Звонок создаётся так же, как на сайте: личный, со ссылкой, без группы.
+	startNewCall := func() (id, joinLink string, direct bindingLease, _ error) {
+		id = newCallID()
+		call, err := post("vchat.startConversation", url.Values{
 			"conversationId":  {id},
 			"protocolVersion": {"5"},
 			"isVideo":         {"false"},
-			"createJoinLink":  {"false"},
-			"payload":         {payload},
-		}
-		if account.GroupID != "" {
-			vals.Set("chatId", account.GroupID)
-		}
-		call, err := post("vchat.startConversation", vals)
+			"createJoinLink":  {"true"},
+		})
 		if err != nil {
-			return "", bindingLease{}, err
+			return "", "", bindingLease{}, err
 		}
 		for _, field := range []string{"id", "conversationId"} {
 			var returned string
@@ -300,62 +391,70 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 				break
 			}
 		}
-		directLease := parseCallsTURNParameters(call)
-		return id, directLease, nil
+		for _, field := range []string{"join_link", "joinLink"} {
+			var link string
+			if json.Unmarshal(call[field], &link) == nil && link != "" {
+				link, _, _ = strings.Cut(link, "?")
+				link = strings.TrimRight(link, "/")
+				joinLink = link[strings.LastIndex(link, "/")+1:]
+				break
+			}
+		}
+		return id, joinLink, parseCallsTURNParameters(call), nil
 	}
 
-	conversationID := callState.ID
-	if conversationID == "" {
-		stage = "start-call"
-		var directLease bindingLease
-		conversationID, directLease, err = startNewCall()
-		if err != nil {
-			return lease, err
-		}
-		directLease.ExpiresAt = min(time.Now().Add(2*time.Minute).Unix(), grant.ExpiresAt)
-		if validBindingLease(directLease, grant) {
-			callState.ID = conversationID
-			debugLogf("[OK (Beta)] Выдан TURN-доступ (из startConversation) account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(directLease.URLs))
-			return directLease, nil
-		}
-	}
-
-	stage = "turn"
-	response, err := post("vchat.getConversationParams", url.Values{
-		"session_key":    {sessionKey},
-		"conversationId": {conversationID},
-	})
-	if err != nil && errors.Is(err, errCallsGone) && callState.ID != "" {
-		// Saved OK conversation expired: start a fresh one and retry immediately.
-		stage = "start-call"
-		var directLease bindingLease
-		conversationID, directLease, err = startNewCall()
-		if err != nil {
-			return lease, err
-		}
-		directLease.ExpiresAt = min(time.Now().Add(2*time.Minute).Unix(), grant.ExpiresAt)
-		if validBindingLease(directLease, grant) {
-			callState.ID = conversationID
-			debugLogf("[OK (Beta)] Выдан TURN-доступ (после пересоздания) account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(directLease.URLs))
-			return directLease, nil
-		}
+	if callState.ID != "" {
 		stage = "turn"
-		response, err = post("vchat.getConversationParams", url.Values{
-			"session_key":    {sessionKey},
-			"conversationId": {conversationID},
-		})
+		response, paramErr := post("vchat.getConversationParams", url.Values{"conversationId": {callState.ID}})
+		if paramErr == nil {
+			if saved, ok := usable(parseCallsTURNParameters(response)); ok {
+				debugLogf("[OK (Beta)] Выдан TURN-доступ account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(saved.URLs))
+				return saved, nil
+			}
+		} else if !errors.Is(paramErr, errCallsGone) && !errors.Is(paramErr, errCallsRefused) {
+			return lease, paramErr // сбой связи: звонок, скорее всего, жив
+		}
+		// Сохранённый звонок завершён или больше не выдаёт TURN: создаём новый.
 	}
+
+	stage = "start-call"
+	conversationID, joinLink, direct, err := startNewCall()
 	if err != nil {
 		return lease, err
 	}
-	lease = parseCallsTURNParameters(response)
-	lease.ExpiresAt = min(time.Now().Add(2*time.Minute).Unix(), grant.ExpiresAt)
-	if !validBindingLease(lease, grant) {
-		return bindingLease{}, errors.New("OK: unusable TURN parameters")
+	if ready, ok := usable(direct); ok {
+		callState.ID = conversationID
+		debugLogf("[OK (Beta)] Выдан TURN-доступ (из startConversation) account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(ready.URLs))
+		return ready, nil
+	}
+	stage = "turn"
+	response, err := post("vchat.getConversationParams", url.Values{"conversationId": {conversationID}})
+	if err == nil {
+		if ready, ok := usable(parseCallsTURNParameters(response)); ok {
+			callState.ID = conversationID
+			debugLogf("[OK (Beta)] Выдан TURN-доступ account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(ready.URLs))
+			return ready, nil
+		}
+		err = errors.New("OK: в параметрах звонка нет TURN")
+	}
+	if joinLink == "" {
+		return lease, err
+	}
+	// Последний путь: войти в свой же звонок по ссылке, как второй участник.
+	joined, joinErr := post("vchat.joinConversationByLink", url.Values{
+		"joinLink": {joinLink}, "isVideo": {"false"}, "protocolVersion": {"6"},
+		"capabilities": {"253F"}, "anonymToken": {tokenRes.Token},
+	})
+	if joinErr != nil {
+		return lease, errors.Join(err, joinErr)
+	}
+	ready, ok := usable(parseCallsTURNParameters(joined))
+	if !ok {
+		return lease, err
 	}
 	callState.ID = conversationID
-	debugLogf("[OK (Beta)] Выдан TURN-доступ account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(lease.URLs))
-	return lease, nil
+	debugLogf("[OK (Beta)] Выдан TURN-доступ (по ссылке звонка) account=%s slot=%d urls=%d", grant.Account, grant.callSlot, len(ready.URLs))
+	return ready, nil
 }
 
 func isValidBindingProvider(provider string) bool {

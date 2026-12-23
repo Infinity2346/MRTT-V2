@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,6 +15,9 @@ import (
 )
 
 var errCallsGone = errors.New("provider call no longer exists")
+
+// errCallsRefused — API звонков ответило отказом (в отличие от сбоя связи).
+var errCallsRefused = errors.New("provider refused operation")
 var errMAXAuthorize = errors.New("MAX authorization failed")
 var errMAXStartCall = errors.New("MAX call creation failed")
 var errMAXReadTURN = errors.New("MAX TURN parameters unavailable")
@@ -112,9 +116,14 @@ func (p *accountBindingProvider) postProviderForm(ctx context.Context, endpoint,
 		request.Header.Set("Sec-Fetch-Dest", "empty")
 		request.Header.Set("Sec-Fetch-Site", "cross-site")
 	}
+	if origin == okWebOrigin {
+		request.Header.Set("Accept", "*/*")
+		request.Header.Set("Referer", okWebOrigin+"/")
+		request.Header.Set("User-Agent", okUserAgent)
+	}
 	response, err := p.http.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("Calls %s: request failed", method)
+		return nil, fmt.Errorf("Calls %s: request failed (%s)", method, transportCause(err))
 	}
 	defer response.Body.Close()
 	const maxCallsResponse = 1 << 20
@@ -146,10 +155,23 @@ func (p *accountBindingProvider) postProviderForm(ctx context.Context, endpoint,
 			if len(refusal.Message) > 120 {
 				refusal.Message = refusal.Message[:120]
 			}
-			return nil, fmt.Errorf("Calls %s: provider refused operation (%s %s)", method, code, refusal.Message)
+			return nil, fmt.Errorf("Calls %s: %w (%s %s)", method, errCallsRefused, code, refusal.Message)
 		}
 	}
 	return out, nil
+}
+
+// transportCause — причина сбоя связи без адреса запроса и его параметров.
+func transportCause(err error) string {
+	var timeout net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+		return "таймаут"
+	}
+	var wrapped *url.Error
+	if errors.As(err, &wrapped) {
+		err = wrapped.Err
+	}
+	return err.Error()
 }
 
 func parseCallsTURNParameters(response map[string]json.RawMessage) bindingLease {

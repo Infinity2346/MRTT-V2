@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRequestConfigReassemblesDatagramsOutOfOrder(t *testing.T) {
@@ -115,5 +116,31 @@ func TestRawConfigRetriesLostFirstReply(t *testing.T) {
 	ip, _, _, err := RequestRawConfig(local, "device", "password")
 	if err != nil || ip != "10.70.0.2" {
 		t.Fatalf("configuration retry: %q, %v", ip, err)
+	}
+}
+
+// Relay молчит: пока остальные потоки работают, воркер должен отпустить его за
+// несколько секунд, а не за девять, и успеть повторить запрос.
+func TestRawConfigGivesUpFastBesideLiveWorkers(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	sent := make(chan int, 1)
+	go func() {
+		buf, n := make([]byte, 128), 0
+		for {
+			if _, err := peer.Read(buf); err != nil {
+				sent <- n
+				return
+			}
+			n++
+		}
+	}()
+	start := time.Now()
+	_, _, _, _, err := requestRawConfigBeside(local, "device", "password", false, func() bool { return true })
+	elapsed := time.Since(start)
+	local.Close()
+	if n := <-sent; err == nil || elapsed > 4*time.Second || n < 4 || n > 6 {
+		t.Fatalf("err=%v elapsed=%v requests=%d", err, elapsed, n)
 	}
 }

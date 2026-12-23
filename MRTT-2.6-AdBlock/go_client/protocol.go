@@ -134,7 +134,27 @@ func RequestRawConfig(conn net.Conn, deviceID, password string) (ip, dnsCSV stri
 	return
 }
 
+// rawConfigWaits — сколько ждать ответ на каждую отправку GETCONF_RAW.
+// Отправок не больше шести: сервер прежних сборок отвечает на первую и ещё на
+// пять повторов.
+var rawConfigWaits = []time.Duration{400 * time.Millisecond, 500 * time.Millisecond, 700 * time.Millisecond,
+	900 * time.Millisecond, time.Second, 3500 * time.Millisecond}
+
+// rawConfigGiveUp — после какого молчания поток бросает свой relay, если
+// остальные уже работают: сеть исправна, ответ приходит за доли секунды, и
+// ждать дальше нечего. Раньше поток держался 9 с при четырёх отправках, и
+// последние воркеры из сотни добирались по полминуты.
+const rawConfigGiveUp = 3 * time.Second
+
+// errRawConfigLost — сервер не ответил на GETCONF_RAW ни разу.
+var errRawConfigLost = errors.New("чтение ответа RAWCONF")
+
 func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (ip, dnsCSV string, mtu int, rule string, err error) {
+	return requestRawConfigBeside(conn, deviceID, password, routing, func() bool { return false })
+}
+
+// requestRawConfigBeside — othersAlive сообщает, работают ли другие потоки.
+func requestRawConfigBeside(conn net.Conn, deviceID, password string, routing bool, othersAlive func() bool) (ip, dnsCSV string, mtu int, rule string, err error) {
 	payload := fmt.Sprintf("GETCONF_RAW:%s|%s", deviceID, password)
 	if routing {
 		payload += "|app-routing2"
@@ -142,7 +162,8 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 	b := make([]byte, 4096)
 	defer conn.SetReadDeadline(time.Time{})
 	var n int
-	for _, wait := range []time.Duration{1200 * time.Millisecond, 1800 * time.Millisecond, 2500 * time.Millisecond, 3500 * time.Millisecond} {
+	started := time.Now()
+	for _, wait := range rawConfigWaits {
 		if _, err = conn.Write([]byte(payload)); err != nil {
 			return "", "", 0, "", fmt.Errorf("отправка GETCONF_RAW: %w", err)
 		}
@@ -161,9 +182,12 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 		if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
 			break
 		}
+		if time.Since(started) >= rawConfigGiveUp && othersAlive() {
+			break
+		}
 	}
 	if err != nil {
-		return "", "", 0, "", fmt.Errorf("чтение ответа RAWCONF: %w", err)
+		return "", "", 0, "", fmt.Errorf("%w: %w", errRawConfigLost, err)
 	}
 
 	resp := string(b[:n])

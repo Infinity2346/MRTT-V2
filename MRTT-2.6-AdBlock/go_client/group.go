@@ -69,6 +69,17 @@ func workerRetryDelay(attempt int) time.Duration {
 	return d + time.Duration(rand.Intn(500))*time.Millisecond
 }
 
+// configLostRetryDelay — пауза после потерянного RAWCONF, когда остальные
+// потоки работают. Новая аллокация — это новый relay, и чаще всего он отвечает
+// сразу, поэтому первые три раза повторяем почти без паузы, дальше — как после
+// любой ошибки. Частоту аллокаций всё равно ограничивает allocateGate.
+func configLostRetryDelay(streak int) time.Duration {
+	if streak <= 3 {
+		return time.Duration(50+rand.Intn(200)) * time.Millisecond
+	}
+	return workerRetryDelay(streak - 3)
+}
+
 // groupCredsRetryAllowed — повторять ли запрос кредов группы. Пока ни одна
 // группа не получила креды (первый запуск), даём 3 попытки, чтобы неверная
 // привязка или мёртвый сервер давали ошибку, а не вечное ожидание. Если
@@ -475,6 +486,7 @@ func WorkerGroup(
 
 			shouldGetConfig := getConfig
 			attempt := 0
+			configLost := 0  // сколько раз подряд сервер не ответил на GETCONF_RAW
 			quotaStreak := 0 // сколько раз подряд VK ответил «квота исчерпана»
 			workerTransport := *tp
 
@@ -642,7 +654,14 @@ func WorkerGroup(
 					quotaStuck.Add(-1)
 				}
 				retryDelay := workerRetryDelay(attempt)
-				if quotaRetry {
+				if errors.Is(sessErr, errRawConfigLost) {
+					configLost++
+				} else {
+					configLost = 0
+				}
+				if configLost > 0 && stats.ActiveConnections.Load() > 0 {
+					retryDelay = configLostRetryDelay(configLost)
+				} else if quotaRetry {
 					retryDelay = quotaRetryDelay(quotaStreak)
 				} else if slowRetry {
 					retryDelay = slowTurnRetryDelay(attempt)

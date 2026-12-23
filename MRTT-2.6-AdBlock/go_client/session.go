@@ -491,7 +491,8 @@ func RunSession(
 		// GETCONF_RAW also acknowledges authorization on servers predating
 		// this client. Each worker waits for it before entering the dispatcher.
 		wantsRouting := getConfig && configCh != nil && tp.NativeSRTP != ""
-		ip, dnsCSV, mtu, rule, err := requestRawConfig(activeConn, deviceID, password, wantsRouting)
+		ip, dnsCSV, mtu, rule, err := requestRawConfigBeside(activeConn, deviceID, password, wantsRouting,
+			func() bool { return stats.ActiveConnections.Load() > 0 })
 		if err != nil {
 			return false, err
 		}
@@ -583,6 +584,7 @@ func RunSession(
 				return
 			case now := <-t.C:
 				st := planner.step(now, lowPowerMode.Load())
+				slot.suspect.Store(st.suspect)
 				if st.dead {
 					log.Printf("[ВОРКЕР #%d] Сервер не отвечает %d с — поток мёртв, переподключаем", sessionID, int(st.silent.Seconds()))
 					select {
@@ -736,6 +738,7 @@ func RunSession(
 			if n == 1 && pkt[0] == keepaliveByte {
 				putPktBuf(pkt)
 				liveness.notePong(time.Now())
+				slot.suspect.Store(false)
 				continue
 			}
 			if tp.RawMode && (n < 20 || pkt[0]>>4 != 4) {
@@ -743,6 +746,9 @@ func RunSession(
 				continue
 			}
 			liveness.noteRx(time.Now())
+			if slot.suspect.Load() {
+				slot.suspect.Store(false)
+			}
 
 			if atomic.CompareAndSwapUint32(&firstWireRead, 0, 1) {
 				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Получен ПЕРВЫЙ пакет из соединения (%d байт)", sessionID, n)

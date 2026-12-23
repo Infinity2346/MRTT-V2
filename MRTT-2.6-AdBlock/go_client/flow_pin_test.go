@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 func ipv4Packet(proto byte, src, dst [4]byte, sport, dport uint16, size int) []byte {
@@ -363,5 +364,39 @@ func TestNewDispatcherPendingTUNInitializesClock(t *testing.T) {
 	defer d.Shutdown()
 	if d.started.IsZero() {
 		t.Fatal("NewDispatcherPendingTUN must initialize started timestamp")
+	}
+}
+
+func TestSilentWorkerGetsNoTraffic(t *testing.T) {
+	workers := make([]*WorkerSlot, 3)
+	for i := range workers {
+		workers[i] = &WorkerSlot{ID: i, SendCh: make(chan []byte, 64), PrioCh: make(chan []byte, 64), OrderedCh: make(chan []byte, 64)}
+	}
+	var p flowPinner
+	key := flowKey{proto: 6, sport: 1, dport: 2}
+	pinned := p.orderedWorker(workers, key, 1, 100)
+	pinned.suspect.Store(true)
+	moved := p.orderedWorker(workers, key, 2, 100)
+	if moved == pinned {
+		t.Fatal("a TCP flow stayed on a worker that stopped answering")
+	}
+	if again := p.orderedWorker(workers, key, 3, 100); again != moved {
+		t.Fatal("the flow must settle on its new worker")
+	}
+
+	d := &Dispatcher{workers: workers, started: time.Now(), stats: &Stats{}}
+	for i := 0; i < 90; i++ {
+		d.dispatchPacket(make([]byte, 60+i%2*400))
+	}
+	if n := len(pinned.SendCh) + len(pinned.PrioCh); n != 0 {
+		t.Fatalf("%d packets were queued on the silent worker", n)
+	}
+
+	// Молчат все — это обрыв сети: потоки остаются на своих местах.
+	for _, w := range workers {
+		w.suspect.Store(true)
+	}
+	if p.orderedWorker(workers, key, 4, 100) != moved {
+		t.Fatal("a common outage must not reshuffle flows")
 	}
 }

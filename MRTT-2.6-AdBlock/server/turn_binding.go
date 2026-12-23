@@ -431,7 +431,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				fbGrant, fbKey = primaryGrant, primaryKey
 			}
 			fbSession := ""
-			if fbGrant.Provider == "vk" {
+			if fbGrant.Provider == "vk" || fbGrant.Provider == "ok" {
 				fbSession = request.CallSession
 			}
 			if fbLease, fbSocket, fbStatus, fbErr := tryGrantLease(fbGrant, fbKey, fbSession); fbErr == nil {

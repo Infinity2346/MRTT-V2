@@ -34,6 +34,14 @@ const (
 	keepaliveInterval = 5 * time.Second
 	livenessTimeout   = 30 * time.Second
 
+	// Молчит один поток, а соседние отвечают: дело не в сети, а в его relay.
+	// Через livenessProbeAfter без ответа на keepalive поток проверяется раз в
+	// секунду и новые пакеты на него не ставятся; если за livenessSoloTimeout
+	// не ответил ни на одну пробу, а соседи за это время отвечали, — снимаем,
+	// не дожидаясь общих 30 с. Когда молчат все, действует обычный порог.
+	livenessProbeAfter  = 2 * time.Second
+	livenessSoloTimeout = 12 * time.Second
+
 	// Экран выключен: keepalive раз в 20 с, смерть — 60 с тишины. NAT
 	// операторов и TURN-разрешения (300 с) это переживают; сервер
 	// закрывает простаивающую Raw-сессию через 90 с — с запасом.
@@ -64,24 +72,35 @@ var lowPowerMode atomic.Bool
 // него не включалась, и мёртвые потоки висели как живые.
 var serverAnswersKeepalive atomic.Bool
 
+// tunnelLastRx — когда хоть один поток туннеля последний раз что-то получил
+// (unix ms). По нему видно, молчит вся сеть или один поток.
+var tunnelLastRx atomic.Int64
+
 type sessionLiveness struct {
-	lastRx   atomic.Int64 // unix ms последнего пакета от сервера (данные или ответ)
-	pongSeen *atomic.Bool // сервер умеет отвечать на keepalive (общий признак)
+	tunnelRx *atomic.Int64 // последний пакет любого потока
+	lastRx   atomic.Int64  // unix ms последнего пакета от сервера (данные или ответ)
+	pongSeen *atomic.Bool  // сервер умеет отвечать на keepalive (общий признак)
 }
 
 func newSessionLiveness(now time.Time) *sessionLiveness {
-	return newSessionLivenessShared(now, &serverAnswersKeepalive)
+	l := newSessionLivenessShared(now, &serverAnswersKeepalive)
+	l.tunnelRx = &tunnelLastRx
+	return l
 }
 
 // newSessionLivenessShared — с явным общим признаком (для тестов).
 func newSessionLivenessShared(now time.Time, pongSeen *atomic.Bool) *sessionLiveness {
-	l := &sessionLiveness{pongSeen: pongSeen}
+	l := &sessionLiveness{pongSeen: pongSeen, tunnelRx: new(atomic.Int64)}
 	l.lastRx.Store(now.UnixMilli())
 	return l
 }
 
 // noteRx — пришёл любой пакет от сервера.
-func (l *sessionLiveness) noteRx(now time.Time) { l.lastRx.Store(now.UnixMilli()) }
+func (l *sessionLiveness) noteRx(now time.Time) {
+	ms := now.UnixMilli()
+	l.lastRx.Store(ms)
+	l.tunnelRx.Store(ms)
+}
 
 // notePong — пришёл ответ на keepalive.
 func (l *sessionLiveness) notePong(now time.Time) {
@@ -115,6 +134,8 @@ type livenessPlanner struct {
 	nextKeepalive time.Time
 	wakeUntil     time.Time // до какого момента идёт окно проверки после пробуждения
 	wasSleeping   bool
+
+	unanswered []time.Time // keepalive, ушедшие после последнего принятого пакета
 }
 
 func newLivenessPlanner(l *sessionLiveness, now time.Time) *livenessPlanner {
@@ -126,6 +147,7 @@ type livenessStep struct {
 	dead          bool
 	silent        time.Duration
 	woke          bool // процесс вышел из заморозки или включился экран
+	suspect       bool // поток не ответил на keepalive, хотя соседние отвечают
 }
 
 // step — один тик. Время берётся по настенным часам, как и lastRx: они
@@ -153,8 +175,20 @@ func (p *livenessPlanner) step(now time.Time, sleeping bool) livenessStep {
 	}
 
 	st.silent, st.dead = p.l.silentFor(now, timeout)
+	if !st.dead && !sleeping && !now.Before(p.wakeUntil) {
+		st.suspect = p.soloSilence(now)
+		// Соседи должны отвечать и после половины проб, а не только сразу
+		// после первой: иначе это общий обрыв, который начался секундой позже.
+		st.dead = st.suspect && st.silent >= livenessSoloTimeout && len(p.unanswered) >= 4 &&
+			p.l.tunnelRx.Load() > p.unanswered[len(p.unanswered)/2].UnixMilli()
+	} else if sleeping || st.woke {
+		p.unanswered = p.unanswered[:0]
+	}
 	if st.dead {
 		return st
+	}
+	if st.suspect && p.nextKeepalive.After(now) {
+		p.nextKeepalive = now
 	}
 	if !now.Before(p.nextKeepalive) {
 		st.sendKeepalive = true
@@ -164,6 +198,26 @@ func (p *livenessPlanner) step(now time.Time, sleeping bool) livenessStep {
 			interval = livenessWakeProbe
 		}
 		p.nextKeepalive = now.Add(interval)
+		if !sleeping && len(p.unanswered) < 16 {
+			p.unanswered = append(p.unanswered, now)
+		}
 	}
 	return st
+}
+
+// soloSilence — keepalive остался без ответа, хотя кто-то из соседних потоков
+// получил пакет уже после него.
+func (p *livenessPlanner) soloSilence(now time.Time) bool {
+	last := p.l.lastRx.Load()
+	kept := p.unanswered[:0]
+	for _, at := range p.unanswered {
+		if at.UnixMilli() > last {
+			kept = append(kept, at)
+		}
+	}
+	p.unanswered = kept
+	if len(kept) == 0 || !p.l.pongSeen.Load() || now.Sub(kept[0]) < livenessProbeAfter {
+		return false
+	}
+	return p.l.tunnelRx.Load() > kept[0].UnixMilli()
 }

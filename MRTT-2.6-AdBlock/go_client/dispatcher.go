@@ -88,6 +88,24 @@ type WorkerSlot struct {
 	SendCh    chan []byte
 	PrioCh    chan []byte
 	OrderedCh chan []byte // инициализируется до старта writer и не меняется
+
+	// suspect — поток не отвечает на keepalive, хотя соседние отвечают (см.
+	// liveness.go). Пока он не ответит или не переподключится, пакеты идут
+	// через остальных: иначе его доля трафика и закреплённые за ним
+	// TCP-соединения пропадали до самого снятия потока.
+	suspect atomic.Bool
+}
+
+const suspectLoad = 1 << 20
+
+// load — длина очередей; у подозрительного потока она заведомо больше любой
+// настоящей, поэтому он выбирается только когда подозрительны все.
+func (w *WorkerSlot) load() int {
+	n := len(w.SendCh) + len(w.PrioCh) + len(w.OrderedCh)
+	if w.suspect.Load() {
+		n += suspectLoad
+	}
+	return n
 }
 
 // enqueueOrdered кладёт пакет в FIFO ordered-потока без блокирования
@@ -417,10 +435,10 @@ func (d *Dispatcher) nextLeastLoaded(start int) int {
 	}
 	base := start % nw
 	bestIdx := base
-	bestLoad := len(d.workers[base].SendCh) + len(d.workers[base].PrioCh) + len(d.workers[base].OrderedCh)
+	bestLoad := d.workers[base].load()
 	for i := 1; i < nw && bestLoad > 0; i++ {
 		idx := (base + i) % nw
-		if load := len(d.workers[idx].SendCh) + len(d.workers[idx].PrioCh) + len(d.workers[idx].OrderedCh); load < bestLoad {
+		if load := d.workers[idx].load(); load < bestLoad {
 			bestIdx = idx
 			bestLoad = load
 		}
@@ -448,8 +466,10 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 	now := time.Since(d.started).Milliseconds() + 1
 	lastTime := d.lastPktTime
 	d.lastPktTime = now
-	if lastTime > 0 && now-lastTime > maxDwellMS {
-		// Была пауза >maxDwellMS — начинаем новый chunk на самом свободном worker'е.
+	if lastTime > 0 && now-lastTime > maxDwellMS ||
+		d.workers[d.rrIndex%nw].suspect.Load() && hasResponsive(d.workers) {
+		// Была пауза >maxDwellMS или текущий worker перестал отвечать —
+		// начинаем новый chunk на самом свободном worker'е.
 		d.rrIndex = d.nextLeastLoaded(d.rrIndex + 1)
 		d.rrCount = 0
 		d.chunkTarget = 0

@@ -851,6 +851,23 @@ func (r *rawRouter) register(ip string, conn net.Conn, deviceID string) *downlin
 	return w
 }
 
+// hasFreshPeer — есть ли у клиента ip другой поток, от которого недавно что-то
+// приходило.
+func (r *rawRouter) hasFreshPeer(ip string, self *downlinkWorker, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cs := r.sessions[ip]
+	if cs == nil {
+		return false
+	}
+	for _, w := range cs.workers {
+		if w != self && !w.failed.Load() && !w.stale(now.UnixMilli()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *rawRouter) unregister(ip string, w *downlinkWorker) {
 	r.mu.Lock()
 	if cs := r.sessions[ip]; cs != nil {
@@ -1129,13 +1146,19 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	// ни keepalive (клиент шлёт keepalive каждые 15с — см. keepaliveInterval
 	// в session.go), вместо того чтобы просто бесконечно перевзводить дедлайн.
 	const (
-		idleTimeout         = 150 * time.Second
+		idleTimeout = 150 * time.Second
+		// Клиент снимает молчащий поток не позже чем через 60 с и заводит
+		// новый. Если у устройства есть живые потоки, ждать 150 с незачем:
+		// брошенная сессия только завышала «Активных» и занимала память.
+		replacedTimeout     = 75 * time.Second
 		readTimeout         = 20 * time.Second
 		readDeadlineRefresh = 5 * time.Second
 	)
 	lastActivity := time.Now()
 	var readDeadlineSetAt time.Time
-	configRetries := 5
+	// Клиент повторяет запрос до шести раз за пару секунд; с запасом на копии
+	// пакета, размноженные сетью.
+	configRetries := 12
 	for {
 		select {
 		case <-ctx.Done():
@@ -1152,7 +1175,8 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 				if ctx.Err() != nil {
 					return
 				}
-				if time.Since(lastActivity) > idleTimeout {
+				silence := time.Since(lastActivity)
+				if silence > idleTimeout || silence > replacedTimeout && router.hasFreshPeer(assignedIP, dlWorker, time.Now()) {
 					return
 				}
 				continue

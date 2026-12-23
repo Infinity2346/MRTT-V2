@@ -247,6 +247,7 @@ type accountBindingProvider struct {
 	// Per-account OK callToken cache (45 s) for parallel OK (Beta) leases.
 	okCacheMu sync.Mutex
 	okTokens  map[string]cachedOKToken
+	okJars    map[string]okCookieJar // ротированные куки ok.ru, только в памяти
 	// Short-TTL (12 s) per-(provider, account, session, slot) lease cache + singleflight
 	// so bursts of duplicate requests for the same slot do not hammer VK/MAX APIs.
 	leaseMu      sync.Mutex

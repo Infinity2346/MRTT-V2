@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,151 @@ import (
 	"testing"
 	"time"
 )
+
+// okMock — ok.ru и API звонков в одном сервере; повторяет обмен веб-версии.
+type okMock struct {
+	*httptest.Server
+	needFreshCookie bool // токен выдаётся только с кукой, обновлённой через GET /
+	turnByLinkOnly  bool // TURN приходит только при входе по ссылке
+	savedCallGone   bool // сохранённый звонок получает отказ (не 951)
+	pages, tokens   atomic.Int32
+	starts, logins  atomic.Int32
+	lastSession     atomic.Value
+}
+
+func newOKMock(t *testing.T) *okMock {
+	t.Helper()
+	m := &okMock{}
+	turn := map[string]any{"username": "u", "credential": "p", "urls": []string{"turn:185.16.148.52:3478?transport=udp"}}
+	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := func(v map[string]any) { _ = json.NewEncoder(w).Encode(v) }
+		switch r.URL.Path {
+		case "/", "/messages":
+			m.pages.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "JSESSIONID", Value: "fresh"})
+			http.SetCookie(w, &http.Cookie{Name: "AUTHCODE", Value: "", MaxAge: -1})
+		case "/web-api/v2/videochat/getCallToken":
+			m.tokens.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			cookie := r.Header.Get("Cookie")
+			if string(body) != `{"id":30}` || !strings.Contains(cookie, "AUTHCODE=secret") ||
+				m.needFreshCookie && !strings.Contains(cookie, "JSESSIONID=fresh") {
+				answer(map[string]any{"success": false})
+				return
+			}
+			answer(map[string]any{"success": true, "result": map[string]any{"token": "call-token"}})
+		case "/fb.do":
+			_ = r.ParseForm()
+			if r.Form.Get("application_key") != okPortalKey {
+				answer(map[string]any{"error_code": 100, "error_msg": "PARAM : Invalid parameter"})
+				return
+			}
+			switch r.Form.Get("method") {
+			case "auth.anonymLogin":
+				m.logins.Add(1)
+				m.lastSession.Store(r.Form.Get("session_data"))
+				answer(map[string]any{"session_key": "sk"})
+			case "vchat.startConversation":
+				m.starts.Add(1)
+				answer(map[string]any{"id": r.Form.Get("conversationId"), "join_link": "https://ok.ru/joincall/LinkCode?x=1"})
+			case "vchat.getConversationParams":
+				if m.savedCallGone && m.starts.Load() == 0 {
+					answer(map[string]any{"error_code": 1101, "error_msg": "call is closed"})
+				} else if m.turnByLinkOnly {
+					answer(map[string]any{"endpoint": "wss://x"})
+				} else {
+					answer(map[string]any{"turn_server": turn})
+				}
+			case "vchat.joinConversationByLink":
+				if r.Form.Get("joinLink") != "LinkCode" || r.Form.Get("anonymToken") != "call-token" {
+					answer(map[string]any{"error_code": 100, "error_msg": "PARAM"})
+					return
+				}
+				answer(map[string]any{"turn_server": turn})
+			}
+		}
+	}))
+	t.Cleanup(m.Close)
+	return m
+}
+
+func (m *okMock) provider() *accountBindingProvider {
+	return &accountBindingProvider{
+		calls: m.URL + "/fb.do", okAPI: m.URL + "/web-api/v2/videochat/getCallToken", http: m.Client(),
+	}
+}
+
+func TestOKLeaseFollowsPortalExchange(t *testing.T) {
+	grant := bindingGrant{Provider: "ok", Account: "ok-main", Peer: "1.2.3.4:56000", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	account := maxAccount{Transport: "ok", Cookies: "AUTHCODE=secret; JSESSIONID=old", DeviceID: "not-a-uuid", GroupID: "505"}
+	saved := "11111111-1111-1111-1111-111111111111"
+	for _, tc := range []struct {
+		name   string
+		setup  func(*okMock)
+		call   string
+		starts int32
+		pages  int32
+	}{
+		{"first call", func(*okMock) {}, "", 1, 0},
+		{"saved call", func(*okMock) {}, saved, 0, 0},
+		{"rotated session cookie", func(m *okMock) { m.needFreshCookie = true }, "", 1, 2},
+		{"TURN only by join link", func(m *okMock) { m.turnByLinkOnly = true }, "", 1, 0},
+		{"saved call refused", func(m *okMock) { m.savedCallGone = true }, saved, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newOKMock(t)
+			tc.setup(mock)
+			prov := mock.provider()
+			call := vkCallState{ID: tc.call}
+			lease, err := prov.okLeaseForCall(context.Background(), grant, account, &call)
+			if err != nil || lease.Username != "u" || len(lease.URLs) != 1 {
+				t.Fatalf("lease=%+v err=%v", lease, err)
+			}
+			if !maxConversationID.MatchString(call.ID) || mock.starts.Load() != tc.starts || mock.pages.Load() != tc.pages {
+				t.Fatalf("call=%q starts=%d pages=%d", call.ID, mock.starts.Load(), mock.pages.Load())
+			}
+			var session struct {
+				Version       int     `json:"version"`
+				DeviceID      string  `json:"device_id"`
+				ClientVersion float64 `json:"client_version"`
+				ClientType    string  `json:"client_type"`
+				AuthToken     string  `json:"auth_token"`
+			}
+			if err := json.Unmarshal([]byte(mock.lastSession.Load().(string)), &session); err != nil ||
+				session.Version != 3 || session.ClientVersion != 1.1 || session.ClientType != "SDK_JS" ||
+				session.AuthToken != "call-token" || !maxConversationID.MatchString(session.DeviceID) {
+				t.Fatalf("session_data=%+v err=%v", session, err)
+			}
+			// Второй слот берёт токен из кэша и не трогает ok.ru.
+			tokens := mock.tokens.Load()
+			if _, err := prov.okLeaseForCall(context.Background(), grant, account, &vkCallState{}); err != nil || mock.tokens.Load() != tokens {
+				t.Fatalf("second slot: err=%v tokens %d -> %d", err, tokens, mock.tokens.Load())
+			}
+			if tc.pages > 0 {
+				if got := prov.okCookies(grant.Account, account); got != "AUTHCODE=secret; JSESSIONID=fresh" {
+					t.Fatalf("cookies after rotation: %q", got)
+				}
+				relogin := account
+				relogin.Cookies = "AUTHCODE=new"
+				if got := prov.okCookies(grant.Account, relogin); got != "AUTHCODE=new" {
+					t.Fatalf("a new login must replace rotated cookies, got %q", got)
+				}
+			}
+		})
+	}
+}
+
+func TestOKLoginReportsRefusal(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"error_code":100,"error_msg":"PARAM : Invalid parameter session_data"}`))
+	}))
+	defer mock.Close()
+	prov := &accountBindingProvider{http: mock.Client()}
+	_, _, err := prov.okCallsLogin(context.Background(), mock.URL+"/fb.do", newCallID(), "secret-token")
+	if err == nil || !strings.Contains(err.Error(), "Invalid parameter session_data") || strings.Contains(err.Error(), "secret-token") {
+		t.Fatalf("refusal must be complete and carry no token: %v", err)
+	}
+}
 
 func TestOKBetaAccountImportLeaseAndCallRecovery(t *testing.T) {
 	dir := t.TempDir()
@@ -52,6 +198,11 @@ func TestOKBetaAccountImportLeaseAndCallRecovery(t *testing.T) {
 			_ = r.ParseForm()
 			switch r.Form.Get("method") {
 			case "auth.anonymLogin":
+				// Как настоящий сервис: чужой ключ приложения — отказ 100 PARAM.
+				if r.Form.Get("application_key") != okPortalKey {
+					_ = json.NewEncoder(w).Encode(map[string]any{"error_code": 100, "error_msg": "PARAM : Invalid parameter"})
+					return
+				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"session_key": "ok-sess-key"})
 			case "vchat.startConversation":
 				n := startCalls.Add(1)

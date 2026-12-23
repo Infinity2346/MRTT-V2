@@ -219,3 +219,67 @@ func TestLivenessWakeToleratesLostFirstProbes(t *testing.T) {
 		}
 	}
 }
+
+// runBeside — как run, но рядом работает другой поток того же туннеля: он
+// получает пакеты каждые every (0 — тоже молчит).
+func (s *sim) runBeside(d, every time.Duration) (dead, suspect time.Duration) {
+	start := s.now
+	next := start.Add(every)
+	for end := s.now.Add(d); s.now.Before(end); {
+		s.now = s.now.Add(livenessTick)
+		if every > 0 && !s.now.Before(next) {
+			s.l.tunnelRx.Store(s.now.UnixMilli())
+			next = next.Add(every)
+		}
+		st := s.p.step(s.now, false)
+		if st.suspect && suspect == 0 {
+			suspect = s.now.Sub(start)
+		}
+		if st.dead {
+			return s.now.Sub(start), suspect
+		}
+	}
+	return 0, suspect
+}
+
+func TestLivenessSoloDeadFlowDroppedFast(t *testing.T) {
+	s := newSim(t)
+	s.run(30*time.Second, false, true)
+	dead, suspect := s.runBeside(time.Minute, time.Second)
+	if suspect == 0 || suspect > 8*time.Second {
+		t.Fatalf("silent flow stopped receiving traffic after %v, want ≤ 8 s", suspect)
+	}
+	if dead < livenessSoloTimeout-time.Second || dead > livenessSoloTimeout+4*time.Second {
+		t.Fatalf("silent flow beside live ones dropped after %v, want about %v", dead, livenessSoloTimeout)
+	}
+}
+
+func TestLivenessCommonOutageKeepsLongTimeout(t *testing.T) {
+	s := newSim(t)
+	s.run(30*time.Second, false, true)
+	// Сосед получил последний пакет через 6 с, затем замолчала вся сеть.
+	if dead, _ := s.runBeside(6*time.Second, 6*time.Second); dead != 0 {
+		t.Fatalf("dropped after %v", dead)
+	}
+	if dead, _ := s.runBeside(20*time.Second, 0); dead != 0 {
+		t.Fatalf("whole tunnel silent, but the flow was dropped after 6+%v", dead)
+	}
+}
+
+func TestLivenessSuspectRecovers(t *testing.T) {
+	s := newSim(t)
+	s.run(30*time.Second, false, true)
+	if dead, suspect := s.runBeside(9*time.Second, time.Second); dead != 0 || suspect == 0 {
+		t.Fatalf("dead=%v suspect=%v", dead, suspect)
+	}
+	s.l.notePong(s.now)
+	s.now = s.now.Add(livenessTick)
+	if st := s.p.step(s.now, false); st.suspect || st.dead {
+		t.Fatalf("answered flow is still suspect: %+v", st)
+	}
+	from := s.now.Sub(s.t0)
+	s.run(30*time.Second, false, true)
+	if got := s.keepalivesBetween(from, from+30*time.Second); got > 7 {
+		t.Fatalf("%d keepalives in 30 s after recovery, want the usual rhythm", got)
+	}
+}

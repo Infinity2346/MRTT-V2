@@ -204,7 +204,7 @@ func (p *flowPinner) orderedWorker(workers []*WorkerSlot, key flowKey, now int64
 		f = &pinnedFlow{}
 		p.orderedFlows[key] = f
 	}
-	needPick := !containsWorker(workers, f.worker)
+	needPick := !containsWorker(workers, f.worker) || p.shouldLeave(workers, f.worker)
 	if !needPick && len(workers) > 1 {
 		rotateBytes := int64(orderedRotateTCPBytes)
 		if key.proto == 17 {
@@ -270,7 +270,7 @@ func (p *flowPinner) sendUDP(workers []*WorkerSlot, pkt []byte, key flowKey, now
 		return udpBulk
 	}
 
-	if !containsWorker(workers, f.worker) {
+	if !containsWorker(workers, f.worker) || p.shouldLeave(workers, f.worker) {
 		f.worker = p.leastLoaded(workers)
 	}
 	if trySendWorker(f.worker, pkt) {
@@ -286,6 +286,21 @@ func (p *flowPinner) sendUDP(workers []*WorkerSlot, pkt []byte, key flowKey, now
 		}
 	}
 	return udpUndecided
+}
+
+// shouldLeave — worker перестал отвечать, а отвечающие есть. Если молчат все,
+// потоки остаются на местах: переезд только перемешал бы пакеты.
+func (p *flowPinner) shouldLeave(workers []*WorkerSlot, w *WorkerSlot) bool {
+	return w.suspect.Load() && hasResponsive(workers)
+}
+
+func hasResponsive(workers []*WorkerSlot) bool {
+	for _, w := range workers {
+		if !w.suspect.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 func trySendWorker(w *WorkerSlot, pkt []byte) bool {
@@ -313,10 +328,10 @@ func (p *flowPinner) leastLoaded(workers []*WorkerSlot) *WorkerSlot {
 	start := p.rr % n
 	p.rr++
 	best := workers[start]
-	bestLoad := len(best.SendCh) + len(best.PrioCh) + len(best.OrderedCh)
+	bestLoad := best.load()
 	for i := 1; i < n && bestLoad > 0; i++ {
 		w := workers[(start+i)%n]
-		if load := len(w.SendCh) + len(w.PrioCh) + len(w.OrderedCh); load < bestLoad {
+		if load := w.load(); load < bestLoad {
 			best, bestLoad = w, load
 		}
 	}
