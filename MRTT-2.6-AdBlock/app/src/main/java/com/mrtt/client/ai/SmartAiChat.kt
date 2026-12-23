@@ -603,7 +603,7 @@ internal object SmartAiChat {
             )
         }
         if (lower.contains("шутк") || lower.contains("пошут") || lower.contains("анекдот") || lower.contains("рассмеш")) {
-            val llmJoke = queryLocalLlmIfLoaded(trimmed)
+            val llmJoke = queryActiveBrain(trimmed)
             return AiChatMessage(
                 id = UUID.randomUUID().toString().take(8),
                 timestampMs = System.currentTimeMillis(),
@@ -625,7 +625,7 @@ internal object SmartAiChat {
 
         // 5. Свободное общение на ЛЮБЫЕ темы через живую локальную GGUF-модель (llama.cpp),
         //    если она загружена в RAM; иначе — встроенный офлайн-ассистент.
-        val llmReply = queryLocalLlmIfLoaded(trimmed)
+        val llmReply = queryActiveBrain(trimmed)
         return AiChatMessage(
             id = UUID.randomUUID().toString().take(8),
             timestampMs = System.currentTimeMillis(),
