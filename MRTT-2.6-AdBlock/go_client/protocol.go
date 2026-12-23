@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -149,6 +151,20 @@ const rawConfigGiveUp = 3 * time.Second
 // errRawConfigLost — сервер не ответил на GETCONF_RAW ни разу.
 var errRawConfigLost = errors.New("чтение ответа RAWCONF")
 
+// deviceInfo — название и отпечаток телефона (-device-info), base64 от JSON.
+// Сервер показывает его владельцу и узнаёт телефон после переустановки.
+var deviceInfo string
+
+// nameDeviceInRequest — слать deviceInfo прямо в GETCONF_RAW. Только после отказа
+// по лимиту: сервер прежних сборок на лишнее поле не присылает правила приложений.
+var nameDeviceInRequest atomic.Bool
+
+func setDeviceInfo(value string) {
+	if data, err := base64.RawURLEncoding.DecodeString(value); err == nil && len(data) > 0 && len(value) <= 640 {
+		deviceInfo = value
+	}
+}
+
 func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (ip, dnsCSV string, mtu int, rule string, err error) {
 	return requestRawConfigBeside(conn, deviceID, password, routing, func() bool { return false })
 }
@@ -158,6 +174,10 @@ func requestRawConfigBeside(conn net.Conn, deviceID, password string, routing bo
 	payload := fmt.Sprintf("GETCONF_RAW:%s|%s", deviceID, password)
 	if routing {
 		payload += "|app-routing2"
+	}
+	named := deviceInfo != "" && nameDeviceInRequest.Load()
+	if named {
+		payload += "|dev=" + deviceInfo
 	}
 	b := make([]byte, 4096)
 	defer conn.SetReadDeadline(time.Time{})
@@ -225,6 +245,12 @@ func requestRawConfigBeside(conn net.Conn, deviceID, password string, routing bo
 		case "device_mismatch":
 			return "", "", 0, "", fmt.Errorf("FATAL_AUTH: пароль привязан к другому устройству")
 		case "device_limit":
+			// Лимит может занимать прежняя запись этого же телефона: приложение
+			// переустановили, и его номер сменился. Повторяем, назвав телефон.
+			if deviceInfo != "" && !named {
+				nameDeviceInRequest.Store(true)
+				return "", "", 0, "", errors.New("лимит устройств: уточняем, не этот ли телефон уже привязан")
+			}
 			return "", "", 0, "", fmt.Errorf("FATAL_AUTH: достигнут лимит устройств")
 		default:
 			return "", "", 0, "", fmt.Errorf("FATAL_AUTH: доступ запрещён (%s)", reason)

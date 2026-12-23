@@ -567,8 +567,12 @@ func RunSession(
 	}()
 	if tp.RawMode {
 		// Сервер прежних сборок этот кадр пропускает: он не похож на IPv4-пакет.
-		info := []byte(fmt.Sprintf("WORKERINFO:%d|%s|%d", sessionID, creds.Service, creds.CallSlot))
-		for range 2 {
+		frames := []string{fmt.Sprintf("WORKERINFO:%d|%s|%d", sessionID, creds.Service, creds.CallSlot)}
+		frames = append(frames, frames[0])
+		if deviceInfo != "" {
+			frames = append(frames, "DEVICEINFO:"+deviceInfo)
+		}
+		for _, info := range frames {
 			pkt := getPktBuf(len(info))
 			copy(pkt, info)
 			select {

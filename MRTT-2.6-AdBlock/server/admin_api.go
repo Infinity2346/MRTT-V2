@@ -105,19 +105,20 @@ func setAdminCORSHeaders(w http.ResponseWriter, methods string) {
 }
 
 type adminPasswordView struct {
-	Password          string   `json:"password"`
-	Label             string   `json:"label"`
-	VkHash            string   `json:"vk_hash"`
-	Ports             string   `json:"ports"`
-	MaxDevices        int      `json:"max_devices"`
-	DeviceIDs         []string `json:"device_ids"`
-	ExpiresAt         int64    `json:"expires_at"`
-	IsDeactivated     bool     `json:"is_deactivated"`
-	DownBytes         int64    `json:"down_bytes"`
-	UpBytes           int64    `json:"up_bytes"`
-	ActiveDevices     int      `json:"active_devices"`
-	SubscriptionSlots []string `json:"subscription_slots,omitempty"`
-	GroupID           string   `json:"group_id,omitempty"`
+	Password          string            `json:"password"`
+	Label             string            `json:"label"`
+	VkHash            string            `json:"vk_hash"`
+	Ports             string            `json:"ports"`
+	MaxDevices        int               `json:"max_devices"`
+	DeviceIDs         []string          `json:"device_ids"`
+	Devices           []adminDeviceView `json:"devices,omitempty"`
+	ExpiresAt         int64             `json:"expires_at"`
+	IsDeactivated     bool              `json:"is_deactivated"`
+	DownBytes         int64             `json:"down_bytes"`
+	UpBytes           int64             `json:"up_bytes"`
+	ActiveDevices     int               `json:"active_devices"`
+	SubscriptionSlots []string          `json:"subscription_slots,omitempty"`
+	GroupID           string            `json:"group_id,omitempty"`
 	// Старые версии приложения эти поля игнорируют.
 	DiagKey       string              `json:"diag_key,omitempty"`
 	RawPort       int                 `json:"raw_port,omitempty"`
@@ -179,10 +180,12 @@ func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
 
 	activeDevicesMu.Lock()
 	active := 0
+	devices := make([]adminDeviceView, 0, len(deviceIDs))
 	for _, id := range deviceIDs {
 		if activeDevices[id] > 0 {
 			active++
 		}
+		devices = append(devices, adminDeviceViewLocked(id, db.Devices[id], activeDevices[id] > 0))
 	}
 	activeDevicesMu.Unlock()
 
@@ -193,6 +196,7 @@ func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
 		Ports:             entry.Ports,
 		MaxDevices:        maxDevs,
 		DeviceIDs:         deviceIDs,
+		Devices:           devices,
 		ExpiresAt:         effectiveExpiryLocked(entry),
 		SubscriptionSlots: slots,
 		IsDeactivated:     entry.IsDeactivated,

@@ -49,7 +49,9 @@ data class DiagnosticsState(
 
     companion object {
         /** Сервер прямо сказал, что с паролем; повторять подключение бессмысленно. */
-        val FATAL_CODES = setOf("password_unknown", "password_expired", "password_deactivated", "device_limit")
+        // Лимита устройств здесь нет: после отказа клиент называет свой телефон ещё раз,
+        // и сервер узнаёт уже привязанный. Окончательный отказ приходит как FATAL_AUTH.
+        val FATAL_CODES = setOf("password_unknown", "password_expired", "password_deactivated")
     }
 }
 

@@ -48,6 +48,18 @@ object AdminApiClient {
         val groupId: String = "",
         /** Привязки серверных аккаунтов (vk/max -> id); null — старый сервер без этого поля или ошибка чтения. */
         val bindings: Map<String, List<String>>? = null,
+        /** Те же устройства, что в [deviceIds], с названиями; на старом сервере — только номера. */
+        val devices: List<AdminDevice> = deviceIds.map { AdminDevice(it) },
+    )
+
+    /** Телефон, привязанный к конфигу. Без названия — он ещё не подключался с приложения новой сборки. */
+    data class AdminDevice(
+        val id: String,
+        val name: String = "",
+        val brand: String = "",
+        val model: String = "",
+        val lastSeen: Long = 0,
+        val online: Boolean = false,
     )
 
     sealed class Result<out T> {
@@ -171,12 +183,22 @@ object AdminApiClient {
         return if (text.isNullOrBlank()) this::class.java.simpleName else "${this::class.java.simpleName}: $text"
     }
 
+    internal fun parseDevices(values: org.json.JSONArray?): List<AdminDevice> = values?.let { list ->
+        List(list.length()) { index ->
+            val o = list.getJSONObject(index)
+            AdminDevice(o.optString("id"), o.optString("name"), o.optString("brand"), o.optString("model"),
+                o.optLong("last_seen"), o.optBoolean("online"))
+        }
+    }.orEmpty()
+
     internal fun parsePassword(o: JSONObject): AdminPassword {
         val deviceIds = mutableListOf<String>()
         o.optJSONArray("device_ids")?.let { arr ->
             for (i in 0 until arr.length()) deviceIds.add(arr.optString(i))
         }
+        val named = parseDevices(o.optJSONArray("devices")).associateBy { it.id }
         return AdminPassword(
+            devices = deviceIds.map { named[it] ?: AdminDevice(it) },
             password = o.optString("password"),
             label = o.optString("label"),
             vkHash = o.optString("vk_hash"),

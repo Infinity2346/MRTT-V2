@@ -150,6 +150,7 @@ type managedSubscriptionView struct {
 	managedSubscription
 	Members []managedSubscriptionMember `json:"members"`
 	Devices []string                    `json:"devices"`
+	Phones  []adminDeviceView           `json:"phones,omitempty"`
 }
 
 func subscriptionViewsLocked() []managedSubscriptionView {
@@ -165,6 +166,7 @@ func subscriptionViewsLocked() []managedSubscriptionView {
 		if view.Devices == nil {
 			view.Devices = []string{}
 		}
+		view.Phones = subscriptionDeviceViewsLocked(view.Devices)
 		views = append(views, view)
 	}
 	return views

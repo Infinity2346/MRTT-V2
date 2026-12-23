@@ -103,6 +103,7 @@ func flushRawDeviceTrafficLocked() {
 		if dev, ok := db.Devices[deviceID]; ok {
 			dev.UpBytes += up
 			dev.DownBytes += down
+			dev.LastSeen = time.Now().Unix()
 			if entry := generatedOwnerEntryLocked(dev, deviceID); entry != nil {
 				entry.UpBytes += up
 				entry.DownBytes += down

@@ -388,6 +388,7 @@ internal fun MrttChoice(
     selected: String,
     options: List<Pair<String, String>>,
     enabled: Boolean = true,
+    icons: (@Composable (String) -> Unit)? = null,
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -398,6 +399,7 @@ internal fun MrttChoice(
             OutlinedButton(onClick = { expanded = true }, enabled = enabled, shape = CircleShape,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
                 Column(Modifier.weight(1f).padding(start = 5.dp)) {
+                    icons?.invoke(selected)
                     Text(options.firstOrNull { it.first == selected }?.second ?: selected, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -405,6 +407,7 @@ internal fun MrttChoice(
             MrttMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 options.forEach { (value, label) ->
                     DropdownMenuItem(text = { Text(label, fontWeight = if (value == selected) FontWeight.Bold else FontWeight.Normal) },
+                        leadingIcon = icons?.let { draw -> { draw(value) } },
                         onClick = { expanded = false; if (value != selected) onSelect(value) })
                 }
             }

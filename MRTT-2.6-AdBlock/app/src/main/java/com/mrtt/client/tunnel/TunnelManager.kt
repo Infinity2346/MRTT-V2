@@ -570,6 +570,7 @@ object TunnelManager {
                 val androidId = android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: "unknown"
                 cmd.add("-device-id")
                 cmd.add(androidId)
+                PhoneIdentity.encoded(appContext).takeIf(String::isNotEmpty)?.let { cmd.addAll(listOf("-device-info", it)) }
 
                 cmd.add("-password")
                 cmd.add(params.connectionPassword)

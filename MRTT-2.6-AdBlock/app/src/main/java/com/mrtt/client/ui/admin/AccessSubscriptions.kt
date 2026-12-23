@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.AdminApiClient
 import com.mrtt.client.PROVIDER_ALL
+import com.mrtt.client.TRANSPORT_SERVICES
 import com.mrtt.client.providerFits
 import com.mrtt.client.LegacyMrttLink
 import com.mrtt.client.MRTTColors
@@ -54,6 +55,7 @@ private data class AccessSubscription(
     val maxDevices: Int = 0,
     val expiresAt: Long? = null,
     val devices: List<String> = emptyList(),
+    val phones: List<AdminApiClient.AdminDevice> = emptyList(),
     val admission: JSONObject? = null,
     val nodes: List<String> = emptyList(),
     val memberBindings: Map<String, Map<String, List<String>>> = emptyMap(),
@@ -65,7 +67,7 @@ private fun effectiveSubscriptionAccounts(
 ): Map<String, Set<String>> {
     val merged = linkedMapOf<String, MutableSet<String>>()
     fun addList(provider: String, ids: List<String>) {
-        if (provider != "vk" && provider != "max") return
+        if (provider !in TRANSPORT_SERVICES) return
         for (id in ids) {
             if (id.isNotBlank()) merged.getOrPut(provider) { linkedSetOf() }.add(id)
         }
@@ -135,6 +137,7 @@ private suspend fun ManagedServer.subscriptions(body: JSONObject? = null): List<
             groupId = item.optString("group_id"), maxDevices = item.optInt("max_devices"),
             expiresAt = item.optLong("expires_at").takeUnless { item.isNull("expires_at") },
             devices = item.optJSONArray("devices").strings(),
+            phones = AdminApiClient.parseDevices(item.optJSONArray("phones")),
             admission = item.optJSONObject("admission"), nodes = item.optJSONArray("nodes").strings(),
             memberBindings = memberBindings)
     }.sortedBy { it.name.lowercase() }
@@ -747,10 +750,11 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         }
                     }
                     Text("Устройства · ${devices.size} / ${subscription.maxDevices.takeIf { it > 0 } ?: "∞"}")
-                    devices.forEach { id ->
-                        Text(id.take(12), style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    // Один телефон может быть на нескольких VPS подписки: берём запись с названием.
+                    val phones = fragments.orEmpty().values.flatMap { it.phones }.groupBy { it.id }
+                        .mapValues { (_, same) -> same.maxBy { (if (it.name.isNotEmpty()) 1L shl 40 else 0L) + it.lastSeen }
+                            .copy(online = same.any { it.online }) }
+                    sortedPhones(devices.map { phones[it] ?: AdminApiClient.AdminDevice(it) }).forEach { BoundPhoneRow(it) }
                     if (loadError.isNotBlank()) Text(loadError, color = MaterialTheme.colorScheme.error)
                     else if (fragments == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                     else if (link == null) Text("Нет доступной ссылки подписки.")

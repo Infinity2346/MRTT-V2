@@ -33,6 +33,12 @@ type ClientDevice struct {
 	RawIP                string `json:"raw_ip,omitempty"`
 	RawOwnerID           string `json:"raw_owner_id,omitempty"`
 	SubscriptionDeviceID string `json:"subscription_device_id,omitempty"`
+	// Что телефон сообщил о себе, см. device_identity.go.
+	Hardware string `json:"hardware,omitempty"`
+	Brand    string `json:"brand,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Name     string `json:"name,omitempty"`
+	LastSeen int64  `json:"last_seen,omitempty"`
 }
 
 type PasswordEntry struct {

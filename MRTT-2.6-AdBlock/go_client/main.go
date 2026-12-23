@@ -212,6 +212,7 @@ func main() {
 	pingOnly := flag.Bool("ping-only", false, "запустить только замер задержки и выйти")
 
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
+	deviceInfoFlag := flag.String("device-info", "", "название и отпечаток телефона для владельца сервера (base64url от JSON)")
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
 	vkAuthMode := flag.String("vk-auth", "account", "авторизация VK: account | teams (VK Teams без аккаунта и ссылки на звонок)")
@@ -241,6 +242,7 @@ func main() {
 	videoCA := flag.String("video-ca", "", "создать сертификат для вырезания рекламы из плеера Kodik в этой папке и выйти")
 
 	flag.Parse()
+	setDeviceInfo(*deviceInfoFlag)
 	if *videoCA != "" {
 		if _, _, err := ensureVideoCA(*videoCA); err != nil {
 			log.Fatal(err)

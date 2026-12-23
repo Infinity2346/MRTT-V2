@@ -1064,6 +1064,10 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	}
 
 	if isGetConf {
+		// Старая запись того же телефона переносится до проверки лимита.
+		if info, ok := deviceInfoFromFields(parts[min(2, len(parts)):]); ok {
+			rememberDevice(password, deviceID, info, true)
+		}
 		if denial := remoteSubscriptionAdmission(ctx, password, deviceID); denial != "" {
 			log.Printf("[ВОРКЕР] ОТКАЗ подписки %s, устройство %s", denial, shortDevice(deviceID))
 			clientConn.Write([]byte(denial))
@@ -1101,7 +1105,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	if isGetConf {
 		config := fmt.Sprintf("RAWCONF:%s|%s|%d", assignedIP, dns, rawMTU)
 		_ = clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if len(parts) == 3 && parts[2] == "app-routing2" {
+		if len(parts) >= 3 && parts[2] == "app-routing2" {
 			if comment := routing.wireComment(); comment != "" {
 				config += "|" + strings.TrimPrefix(comment, "\n# MRTT-APP-ROUTING ")
 			}
@@ -1161,6 +1165,8 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	// Клиент повторяет запрос до шести раз за пару секунд; с запасом на копии
 	// пакета, размноженные сетью.
 	configRetries := 12
+	// Каждое новое название — запись базы на диск, поэтому за сессию их немного.
+	deviceInfos := 2
 	for {
 		select {
 		case <-ctx.Done():
@@ -1218,6 +1224,11 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		}
 		if nn < 64 && bytes.HasPrefix((*b)[:nn], []byte(workerInfoPrefix)) {
 			session.applyInfo(string((*b)[:nn]))
+			continue
+		}
+		if deviceInfos > 0 && nn <= len(deviceInfoPrefix)+maxDeviceInfoLen && bytes.HasPrefix((*b)[:nn], []byte(deviceInfoPrefix)) {
+			deviceInfos--
+			noteDeviceInfo(password, wireDeviceID, string((*b)[len(deviceInfoPrefix):nn]))
 			continue
 		}
 		if string((*b)[:nn]) == "DISCONNECT_RAW:"+wireDeviceID {

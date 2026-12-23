@@ -77,6 +77,7 @@ object PingHelper {
                 val androidId = android.provider.Settings.Secure.getString(
                     context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: "unknown"
                 cmd += listOf("-http-probe", httpUrl, "-device-id", androidId, "-listen", "127.0.0.1:0")
+                PhoneIdentity.encoded(context).takeIf(String::isNotEmpty)?.let { cmd += listOf("-device-info", it) }
             }
             if (binding == null) {
                 store.turnHosts.first().trim().takeIf(String::isNotEmpty)?.let { cmd += listOf("-turn", it) }

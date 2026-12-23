@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.PersistableBundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -321,9 +322,10 @@ internal fun ProviderAccountFields(
     manage: Boolean = false,
     usageCounts: Map<String, Int> = emptyMap(),
     usageKnown: Boolean = false,
+    configCount: Int = 0,
     onChanged: () -> Unit = {},
     onAccountList: (Result<Map<String, String>>?) -> Unit,
-    onAddToAllConfigs: ((id: String, provider: String) -> Unit)? = null,
+    onSetForAllConfigs: ((id: String, provider: String, add: Boolean) -> Unit)? = null,
     bulkBusy: Boolean = false,
 ) {
     val context = LocalContext.current
@@ -362,16 +364,10 @@ internal fun ProviderAccountFields(
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (manage) {
-            Text(
-                "Аккаунты VK, MAX и OK (Beta) для конфигов и подписок.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (provider in listOf("vk", "max", "ok")) {
+                for (provider in TRANSPORT_SERVICES) {
                     val count = accounts.values.count { it == provider }
-                    val baseLabel = if (provider == "ok") "OK (Beta)" else provider.uppercase()
-                    val chipText = if (!busy && (count > 0 || accounts.isNotEmpty())) "$baseLabel ($count)" else baseLabel
+                    val chipText = provider.uppercase() + if (!busy && accounts.isNotEmpty()) " · $count" else ""
                     FilterChip(
                         selected = tab == provider,
                         onClick = { tab = provider },
@@ -407,7 +403,7 @@ internal fun ProviderAccountFields(
                             if (shownName != id) add("ID: $id")
                             if (usageKnown) {
                                 val used = usageCounts[id] ?: 0
-                                add(if (used > 0) "В конфигах: $used" else "Пока не назначен")
+                                add(if (used > 0) "В конфигах: $used из $configCount" else "Не добавлен в конфиги")
                             }
                         }.joinToString(" · ")
                         if (meta.isNotEmpty()) {
@@ -433,12 +429,14 @@ internal fun ProviderAccountFields(
                         enabled = enabled && !busy && !removing && !renaming && !bulkBusy,
                         onClick = { refreshAccount = provider to id },
                     ) { Text("Обновить вход", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    if (onAddToAllConfigs != null) {
+                    if (onSetForAllConfigs != null) {
+                        val everywhere = (usageCounts[id] ?: 0) >= configCount
                         FilledTonalButton(
                             modifier = Modifier.weight(1f),
-                            enabled = enabled && !busy && !removing && !renaming && !bulkBusy,
-                            onClick = { onAddToAllConfigs(id, provider) },
-                        ) { Text("Ко всем конфигам", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            // Пока привязки не прочитаны, запись стёрла бы остальные аккаунты конфигов.
+                            enabled = enabled && usageKnown && !busy && !removing && !renaming && !bulkBusy,
+                            onClick = { onSetForAllConfigs(id, provider, !everywhere) },
+                        ) { Text(if (everywhere) "Убрать из всех" else "Во все конфиги", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     }
                 }
             } else Row {
@@ -643,7 +641,8 @@ internal fun formatProviderLabel(provider: String): String = transportProviderTi
 internal data class ConfigBindingBatchItem(
     val password: String,
     val label: String,
-    val accounts: Map<String, List<String>>,
+    /** null — привязки не трогать, меняется только транспорт. */
+    val accounts: Map<String, List<String>>?,
     val days: Int,
     val defaultProvider: String?,
     val clearDefault: Boolean,
@@ -668,15 +667,17 @@ internal suspend fun applyConfigBindingsBatch(
         ManagedServerSSH.connect(context, server).use { ssh ->
             for (item in items) {
                 try {
-                    val flatIds = normalizeAccountBindings(item.accounts).values.flatten().distinct()
-                    val body = JSONObject().put("accounts", JSONArray(flatIds)).put("peer", peer)
-                        .put("days", if (item.days <= 0) 365 else item.days.coerceAtMost(365))
-                        .put("password", item.password)
-                    val payload = body.toString().toByteArray()
-                    try {
-                        ssh.runRoot(issueBindingCommand(flatIds.isEmpty()), payload)
-                    } finally {
-                        payload.fill(0)
+                    if (item.accounts != null) {
+                        val flatIds = normalizeAccountBindings(item.accounts).values.flatten().distinct()
+                        val body = JSONObject().put("accounts", JSONArray(flatIds)).put("peer", peer)
+                            .put("days", if (item.days <= 0) 365 else item.days.coerceAtMost(365))
+                            .put("password", item.password)
+                        val payload = body.toString().toByteArray()
+                        try {
+                            ssh.runRoot(issueBindingCommand(flatIds.isEmpty()), payload)
+                        } finally {
+                            payload.fill(0)
+                        }
                     }
                     if (item.defaultProvider != null || item.clearDefault) {
                         val provValue = if (item.clearDefault) "" else item.defaultProvider.orEmpty()
@@ -857,7 +858,7 @@ internal suspend fun listServerAccounts(context: Context, server: ManagedServer)
 }
 
 /**
- * Мультивыбор аккаунтов VK и MAX для конфига/подписки и режим транспорта
+ * Выбор аккаунтов VK, MAX и OK для конфига/подписки и режим транспорта
  * (VK, MAX, OK, VK + MAX или VK + MAX + OK). [selected] — провайдер → список ID аккаунтов.
  */
 @Composable
@@ -901,92 +902,39 @@ internal fun AccountSlotFields(
     labels: Map<String, String> = emptyMap(),
 ) {
     val normSelected = remember(selected) { normalizeAccountBindings(selected) }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (loaded != null && loaded.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    modifier = Modifier.weight(1f),
-                    enabled = enabled,
-                    onClick = {
-                        val allByProvider = buildMap<String, List<String>> {
-                            for (provider in listOf("vk", "max", "ok")) {
-                                val ids = loaded.filterValues { it == provider }
-                                    .keys
-                                    .sortedWith(compareBy<String> { displayAccountName(it, labels).lowercase(Locale.getDefault()) }.thenBy { it })
-                                if (ids.isNotEmpty()) put(provider, ids)
-                            }
-                        }
-                        onSelected(allByProvider)
-                        widestProvider(allByProvider.keys)?.let(onDefaultProvider)
-                    },
-                ) { Text("Выбрать все", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                if (normSelected.isNotEmpty()) {
-                    TextButton(
-                        enabled = enabled,
-                        onClick = { onSelected(emptyMap()) },
-                    ) { Text("Сбросить") }
-                }
-            }
-        }
-        for ((provider, title) in listOf("vk" to "Аккаунты VK", "max" to "Аккаунты MAX", "ok" to "Аккаунты OK (Beta)")) {
+    fun select(provider: String, ids: List<String>) {
+        val next = if (ids.isEmpty()) normSelected - provider else normSelected + (provider to ids)
+        onSelected(next)
+        val nextProvider = transportAfterSelection(defaultProvider, normSelected.keys, next.keys)
+        if (nextProvider != defaultProvider) onDefaultProvider(nextProvider)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Аккаунты", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        for (provider in TRANSPORT_SERVICES) {
             val providerIds = loaded.orEmpty()
                 .filterValues { it == provider }
                 .keys
                 .sortedWith(compareBy<String> { displayAccountName(it, labels).lowercase(Locale.getDefault()) }.thenBy { it })
             val currentIds = normSelected[provider].orEmpty()
             val missingIds = if (loaded != null) currentIds.filter { it !in providerIds } else emptyList()
-            val allShown = providerIds.map { it to displayAccountName(it, labels) } +
-                missingIds.map { it to "${displayAccountName(it, labels)} (нет на сервере)" }
-
-            Text(
-                if (currentIds.isNotEmpty()) "$title (${currentIds.size})" else title,
-                style = MaterialTheme.typography.titleSmall,
-            )
-            if (allShown.isEmpty()) {
-                Text(
-                    if (loaded == null) "Загрузка…" else "Нет аккаунтов ${provider.uppercase()}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    allShown.chunked(2).forEach { pair ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            pair.forEach { (id, shownLabel) ->
-                                val isSelected = id in currentIds
-                                FilterChip(
-                                    selected = isSelected,
-                                    enabled = enabled && loaded != null,
-                                    onClick = {
-                                        val nextList = if (isSelected) currentIds - id else currentIds + id
-                                        val nextMap = if (nextList.isEmpty()) {
-                                            normSelected - provider
-                                        } else {
-                                            normSelected + (provider to nextList)
-                                        }
-                                        onSelected(nextMap)
-                                    },
-                                    leadingIcon = if (isSelected) ({
-                                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    }) else null,
-                                    label = { Text(shownLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            if (pair.size == 1) {
-                                Spacer(Modifier.weight(1f))
-                            }
-                        }
-                    }
-                }
-            }
+            ServiceAccountsCard(
+                provider = provider,
+                accounts = providerIds.map { it to displayAccountName(it, labels) } +
+                    missingIds.map { it to "${displayAccountName(it, labels)} (нет на сервере)" },
+                chosen = currentIds,
+                loading = loaded == null && error == null,
+                enabled = enabled && loaded != null,
+            ) { select(provider, it) }
         }
-        val providerOptions = (TRANSPORT_SERVICES + PROVIDER_BOTH + PROVIDER_ALL).map { it to transportProviderTitle(it) }
-        MrttChoice("Транспорт", defaultProvider, providerOptions, enabled, onSelect = onDefaultProvider)
+        // Только режимы, для которых выбраны аккаунты: остальные всё равно не заработают.
+        val providerOptions = (TRANSPORT_SERVICES + PROVIDER_BOTH + PROVIDER_ALL)
+            .filter { normSelected.isEmpty() || it == defaultProvider || providerFits(it, normSelected.keys) }
+            .map { it to transportProviderTitle(it, normSelected.keys.ifEmpty { TRANSPORT_SERVICES }) }
+        MrttChoice("Транспорт", defaultProvider, providerOptions, enabled,
+            icons = { ProviderIcons(providerServices(it, normSelected.keys.ifEmpty { TRANSPORT_SERVICES })) }, onSelect = onDefaultProvider)
         if (isMultiProvider(defaultProvider)) {
             Text(
-                if (defaultProvider == PROVIDER_ALL) "VK, MAX и OK работают одновременно, воркеры делятся поровну. Если один сервис откажет, работают остальные."
-                else "VK и MAX работают одновременно с авторезервом.",
+                "Сервисы работают одновременно, воркеры делятся поровну.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -997,6 +945,74 @@ internal fun AccountSlotFields(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+/**
+ * Транспорт после смены аккаунтов. Если стоял самый полный режим, он и остаётся самым
+ * полным: добавили MAX к VK — работают оба. Осознанный выбор одного сервиса не меняется,
+ * пока его аккаунт на месте.
+ */
+internal fun transportAfterSelection(current: String, before: Collection<String>, after: Collection<String>): String {
+    if (after.isEmpty()) return current
+    if (current != widestProvider(before) && before.isNotEmpty() && providerFits(current, after)) return current
+    return widestProvider(after) ?: current
+}
+
+/** Один сервис: значок, сколько выбрано и его аккаунты с галочками. */
+@Composable
+private fun ServiceAccountsCard(
+    provider: String,
+    accounts: List<Pair<String, String>>,
+    chosen: List<String>,
+    loading: Boolean,
+    enabled: Boolean,
+    onChosen: (List<String>) -> Unit,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(providerIcon(provider)), null, Modifier.size(24.dp),
+                    tint = androidx.compose.ui.graphics.Color.Unspecified)
+                Text(formatProviderLabel(provider), Modifier.weight(1f).padding(start = 10.dp),
+                    style = MaterialTheme.typography.titleSmall)
+                Text(
+                    when {
+                        loading -> "Загрузка…"
+                        accounts.isEmpty() -> "нет аккаунтов"
+                        chosen.isEmpty() -> "не выбран"
+                        else -> "выбрано ${chosen.size} из ${accounts.size}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            accounts.forEach { (id, name) ->
+                val checked = id in chosen
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 44.dp).toggleable(
+                        value = checked,
+                        enabled = enabled,
+                        role = androidx.compose.ui.semantics.Role.Checkbox,
+                    ) { onChosen(if (checked) chosen - id else chosen + id) },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(name, Modifier.weight(1f).padding(start = 34.dp), style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+                }
+            }
+            if (accounts.size > 2) {
+                val all = accounts.map { it.first }
+                val full = chosen.containsAll(all)
+                TextButton(enabled = enabled, onClick = { onChosen(if (full) emptyList() else all) },
+                    modifier = Modifier.align(Alignment.End)) { Text(if (full) "Снять все" else "Выбрать все") }
+            }
         }
     }
 }
