@@ -34,11 +34,18 @@ import (
 var aeadCache sync.Map
 
 const replayWindowSpan = uint64(4096 * 961)
-const replayWindowMaxEntries = 8192
 
+const (
+	replayPageSize = 512
+	replayPages    = 16
+)
+
+// replayWindow отсекает повторы. На каждый номер пакета по модулю 8192 хранится
+// только последнее время, а память берётся страницами по 2 КБ по мере надобности:
+// таблица на каждый воркер занимала до 400 КБ и при 100 воркерах съедала десятки МБ.
 type replayWindow struct {
 	mu          sync.Mutex
-	seen        map[[12]byte]uint64
+	pages       [replayPages]*[replayPageSize]uint32
 	ssrc        uint32
 	highestTime uint64
 	initialized bool
@@ -51,18 +58,13 @@ func (w *replayWindow) accept(wire []byte) bool {
 	ssrc := binary.BigEndian.Uint32(wire[8:12])
 	seq := binary.BigEndian.Uint16(wire[2:4])
 	ts := binary.BigEndian.Uint32(wire[4:8])
-	nonce := obfsBuildNonce(ssrc, seq, ts)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.initialized {
 		w.ssrc = ssrc
 		w.highestTime = (uint64(1) << 32) | uint64(ts)
-		w.seen = make(map[[12]byte]uint64)
 		w.initialized = true
 	} else if w.ssrc != ssrc {
-		return false
-	}
-	if _, exists := w.seen[nonce]; exists {
 		return false
 	}
 	base := w.highestTime &^ uint64(0xffffffff)
@@ -75,21 +77,24 @@ func (w *replayWindow) accept(wire []byte) bool {
 	if extended+replayWindowSpan < w.highestTime {
 		return false
 	}
+	index := int(seq) % (replayPageSize * replayPages)
+	page := &w.pages[index/replayPageSize]
+	if *page == nil {
+		*page = new([replayPageSize]uint32)
+	}
+	// 0 — место свободно. Время с тем же номером обязано расти: равное или
+	// меньшее — это повтор или пакет, который опоздал на весь круг.
+	last := &(*page)[index%replayPageSize]
+	if *last != 0 && int32(ts-*last) <= 0 {
+		return false
+	}
+	if ts == 0 {
+		ts = 1
+	}
+	*last = ts
 	if extended > w.highestTime {
 		w.highestTime = extended
 	}
-	if len(w.seen) >= replayWindowMaxEntries {
-		cutoff := w.highestTime - min(w.highestTime, replayWindowSpan)
-		for value, packetTime := range w.seen {
-			if packetTime < cutoff {
-				delete(w.seen, value)
-			}
-		}
-		if len(w.seen) >= replayWindowMaxEntries {
-			return false
-		}
-	}
-	w.seen[nonce] = extended
 	return true
 }
 

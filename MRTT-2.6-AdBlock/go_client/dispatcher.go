@@ -35,9 +35,9 @@ const (
 	// returnChBuf — глубина канала пакетов, готовых к записи в TUN. С запасом
 	// под всплески downlink (Chrome/Telegram) через несколько TURN-воркеров,
 	// чтобы Reader не дропал пакеты при кратких паузах записи в TUN.
-	returnChBuf     = 16384
-	prioBuf         = 512
-	orderedQueueBuf = workerSendBuf * 4
+	returnChBuf     = 8192
+	prioBuf         = 256
+	orderedQueueBuf = workerSendBuf * 2
 
 	// maxDwellMS — сколько максимум миллисекунд подряд пакеты идут через один
 	// и тот же worker, даже если chunk по счётчику ещё не закончился. Не режем

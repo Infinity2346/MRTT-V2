@@ -3,6 +3,7 @@ package com.mrtt.client.ui
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WbAuthBridgeTest {
@@ -35,6 +36,9 @@ class WbAuthBridgeTest {
     fun readsPageEvents() {
         assertEquals(WbPageEvent.Login(WbSession("a.b.c", "", "100")), parseWbEvent("""{"type":"session","token":"a.b.c","key":"","user":"100"}"""))
         assertEquals(WbPageEvent.Found("denisvc", "200"), parseWbEvent("""{"type":"callee","name":"denisvc","user":"200"}"""))
+        assertFalse((parseWbEvent("""{"type":"session","token":"a.b.c","key":"","user":"5","sure":false}""") as WbPageEvent.Login).session.sure)
+        assertTrue((parseWbEvent("""{"type":"session","token":"a.b.c","key":"","user":"5"}""") as WbPageEvent.Login).session.sure)
+        assertEquals("Токен (cookie): bad", wbAnswers(listOf("Страница: /web/", "Токен (cookie): bad", "Связь: x")))
         assertEquals(WbPageEvent.Report("no-token", listOf("a", "b")), parseWbEvent("""{"type":"report","reason":"no-token","lines":["a","b"]}"""))
         for (bad in listOf("", "{}", """{"type":"callee","user":"../1"}""", """{"type":"session","token":""}""")) assertNull(bad, parseWbEvent(bad))
     }

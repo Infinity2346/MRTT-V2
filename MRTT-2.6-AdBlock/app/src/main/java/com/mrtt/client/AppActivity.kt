@@ -21,6 +21,7 @@ import com.mrtt.client.ui.rememberAppWindowLayout
 import com.mrtt.client.ui.rememberWindowFold
 import com.mrtt.client.ui.MissingAppsGlassOverlay
 import com.mrtt.client.ui.layerLiquidBackdrop
+import com.mrtt.client.ui.rememberCombinedLiquidBackdrop
 import com.mrtt.client.ui.rememberLayerLiquidBackdrop
 
 import com.mrtt.client.ui.rememberQrScanner
@@ -407,7 +408,10 @@ fun MainScreen(
     var checkingUpdate by remember { mutableStateOf(false) }
     var missingAppsMessage by remember { mutableStateOf<String?>(null) }
     var openAppsRequest by rememberSaveable { mutableLongStateOf(0L) }
-    val appBackdrop = rememberLayerLiquidBackdrop()
+    // Два снимка для стеклянного меню: фон и содержимое. Движущийся праздник в них не входит.
+    val wallBackdrop = rememberLayerLiquidBackdrop()
+    val contentBackdrop = rememberLayerLiquidBackdrop()
+    val appBackdrop = rememberCombinedLiquidBackdrop(wallBackdrop, contentBackdrop)
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
     val layout = rememberAppWindowLayout()
     val fold = rememberWindowFold()
@@ -671,9 +675,12 @@ fun MainScreen(
     val tabContent = remember { movableContentOf { currentBody() } }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        Box(modifier = Modifier.matchParentSize().layerLiquidBackdrop(appBackdrop)) {
-            LookBackdrop(Modifier.matchParentSize(), look, holiday, lookPicture, showPlanet = tab == 0 || companion, profile = activeProfile)
-
+        Box(modifier = Modifier.matchParentSize().layerLiquidBackdrop(wallBackdrop)) {
+            LookBackdrop(Modifier.matchParentSize(), look, holiday, lookPicture, showPlanet = tab == 0 || companion, profile = activeProfile,
+                drawHoliday = false)
+        }
+        HolidayBackdrop(Modifier.matchParentSize(), look, holiday)
+        Box(modifier = Modifier.matchParentSize().layerLiquidBackdrop(contentBackdrop)) {
             Scaffold(
                 modifier = Modifier.padding(start = railSpace)
                     .then(if (layout.rail) Modifier.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)) else Modifier),

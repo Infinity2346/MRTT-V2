@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -169,8 +170,8 @@ private fun PipelineNode(
     pendingColor: Color,
     failedColor: Color,
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "pipeline_pulse")
-    val pulse by infiniteTransition.animateFloat(
+    // Анимация нужна только текущему шагу: у остальных она зря перерисовывала бы экран.
+    val pulse = if (visual != StepVisual.Current) null else rememberInfiniteTransition(label = "pipeline_pulse").animateFloat(
         initialValue = 0.85f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -200,7 +201,12 @@ private fun PipelineNode(
             }
             Surface(
                 modifier = Modifier
-                    .size(if (visual == StepVisual.Current) (22.dp * pulse) else 22.dp),
+                    .size(22.dp)
+                    .graphicsLayer {
+                        val scale = pulse?.value ?: 1f
+                        scaleX = scale
+                        scaleY = scale
+                    },
                 shape = RoundedCornerShape(50),
                 color = bg,
                 border = androidx.compose.foundation.BorderStroke(1.5.dp, border),

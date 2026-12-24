@@ -5,10 +5,15 @@ package main
 // Linux server/cascade binaries (CGO_ENABLED=0).
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/maphash"
+	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,23 +21,31 @@ import (
 	"time"
 )
 
+// domainSet хранит вместо строк 64-битные хеши по порядку. В списках сотни тысяч
+// доменов: строки в map занимали около 40 МБ, хеши — меньше 3 МБ.
+type domainSet []uint64
+
+var adHashSeed = maphash.MakeSeed()
+
+func (s domainSet) has(domain string) bool {
+	_, ok := slices.BinarySearch(s, maphash.String(adHashSeed, domain))
+	return ok
+}
+
+func (s domainSet) sorted() domainSet {
+	slices.Sort(s)
+	return slices.Clip(slices.Compact(s))
+}
+
 type adRules struct {
-	exact  map[string]struct{}
-	suffix map[string]struct{}
-	allow  map[string]struct{}
+	exact  domainSet
+	suffix domainSet
+	allow  domainSet
 }
 
-func newAdRules() adRules {
-	return adRules{
-		exact:  make(map[string]struct{}),
-		suffix: make(map[string]struct{}),
-		allow:  make(map[string]struct{}),
-	}
-}
-
-func adSuffixIn(set map[string]struct{}, domain string) bool {
+func adSuffixIn(set domainSet, domain string) bool {
 	for {
-		if _, ok := set[domain]; ok {
+		if set.has(domain) {
 			return true
 		}
 		i := strings.IndexByte(domain, '.')
@@ -44,32 +57,56 @@ func adSuffixIn(set map[string]struct{}, domain string) bool {
 }
 
 func parseAdRules(text string) adRules {
-	rules := newAdRules()
-	for _, raw := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
-		if line == "" {
+	rules, _ := readAdRules(strings.NewReader(text))
+	return rules
+}
+
+// readAdRules читает список по строке и не держит весь файл в памяти.
+func readAdRules(source io.Reader) (adRules, error) {
+	var rules adRules
+	lines := bufio.NewScanner(source)
+	lines.Buffer(make([]byte, 4096), 1<<20)
+	for lines.Scan() {
+		line := bytes.TrimSpace(lines.Bytes())
+		if len(line) == 0 {
 			continue
 		}
-		switch {
-		case strings.HasPrefix(line, "@@"):
-			rules.allow[strings.ToLower(line[2:])] = struct{}{}
-		case strings.HasPrefix(line, "+."):
-			rules.suffix[strings.ToLower(line[2:])] = struct{}{}
-		default:
-			rules.exact[strings.ToLower(line)] = struct{}{}
+		set := &rules.exact
+		if bytes.HasPrefix(line, []byte("@@")) {
+			set, line = &rules.allow, line[2:]
+		} else if bytes.HasPrefix(line, []byte("+.")) {
+			set, line = &rules.suffix, line[2:]
+		}
+		*set = append(*set, maphash.Bytes(adHashSeed, lowerASCII(line)))
+	}
+	rules.exact, rules.suffix, rules.allow = rules.exact.sorted(), rules.suffix.sorted(), rules.allow.sorted()
+	return rules, lines.Err()
+}
+
+// lowerASCII меняет строку на месте: домены в списках уже в punycode.
+func lowerASCII(line []byte) []byte {
+	for i, c := range line {
+		if 'A' <= c && c <= 'Z' {
+			line[i] = c + 'a' - 'A'
 		}
 	}
-	return rules
+	return line
+}
+
+func readAdRulesFile(path string) (adRules, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return adRules{}, err
+	}
+	defer file.Close()
+	return readAdRules(file)
 }
 
 func (r adRules) matches(domain string) bool {
 	if len(r.allow) > 0 && adSuffixIn(r.allow, domain) {
 		return false
 	}
-	if _, ok := r.exact[domain]; ok {
-		return true
-	}
-	return adSuffixIn(r.suffix, domain)
+	return r.exact.has(domain) || adSuffixIn(r.suffix, domain)
 }
 
 const adRefreshInterval = 500 * time.Millisecond
@@ -126,7 +163,7 @@ func (f *AdFilter) SetEnabled(enabled bool) {
 	f.checkedAt = time.Time{}
 	if !enabled {
 		f.hasStamp = false
-		f.rules = newAdRules()
+		f.rules = adRules{}
 	}
 	f.mu.Unlock()
 }
@@ -462,7 +499,7 @@ func (f *AdFilter) refresh() bool {
 	if err != nil {
 		f.mu.Lock()
 		f.hasStamp = false
-		f.rules = newAdRules()
+		f.rules = adRules{}
 		f.mu.Unlock()
 		return false
 	}
@@ -473,11 +510,11 @@ func (f *AdFilter) refresh() bool {
 	defer f.mu.Unlock()
 	if f.disabled.Load() {
 		f.hasStamp = false
-		f.rules = newAdRules()
+		f.rules = adRules{}
 		return false
 	}
 	if size == 0 {
-		f.rules = newAdRules()
+		f.rules = adRules{}
 		f.modTime = mod
 		f.fileSize = 0
 		f.checkedAt = now
@@ -488,13 +525,13 @@ func (f *AdFilter) refresh() bool {
 		f.checkedAt = now
 		return len(f.rules.exact) > 0 || len(f.rules.suffix) > 0
 	}
-	data, err := os.ReadFile(f.path)
+	rules, err := readAdRulesFile(f.path)
 	if err != nil {
 		f.hasStamp = false
-		f.rules = newAdRules()
+		f.rules = adRules{}
 		return false
 	}
-	f.rules = parseAdRules(string(data))
+	f.rules = rules
 	f.modTime = mod
 	f.fileSize = size
 	f.checkedAt = now

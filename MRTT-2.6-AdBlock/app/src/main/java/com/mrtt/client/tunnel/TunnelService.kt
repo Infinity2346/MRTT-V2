@@ -37,6 +37,7 @@ class TunnelService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var updateJob: Job? = null
     private var lastNotificationText: String? = null
+    private var lastTileRunning: Boolean? = null
     
     // Network Monitoring
     private var connectivityManager: ConnectivityManager? = null
@@ -700,6 +701,7 @@ class TunnelService : Service() {
             // Сторож следит за пропажей уже поднятого VPN-интерфейса, а не за его
             // отсутствием во время подключения (капча, VK-креды и т.д.).
             var wasEverUp = false
+            val power = getSystemService(PowerManager::class.java)
             delay(1000)
 
             val reconnectObserver = launch {
@@ -729,10 +731,11 @@ class TunnelService : Service() {
                         stopSelf()
                         break
                     }
-                    if (!isTunnelPaused && !TunnelManager.isReconnecting.value) {
+                    // Экран выключен: скорость в уведомлении никто не видит, телефон зря не будим.
+                    if (!isTunnelPaused && !TunnelManager.isReconnecting.value && power?.isInteractive != false) {
                         updateNotification(buildTunnelNotificationText())
                     }
-                    delay(2000)
+                    delay(3000)
                 }
             } finally {
                 reconnectObserver.cancel()
@@ -815,8 +818,12 @@ class TunnelService : Service() {
         // Обновляем через startForeground — так надёжнее на Android 13+ и китайских прошивках.
         startPersistentForeground(notification)
         TunnelWidgetProvider.updateWidgetState(applicationContext, TunnelManager.running.value, text)
-        QuickToggleTileService.requestTileUpdate(applicationContext)
-        AppShortcuts.refreshAsync(applicationContext)
+        // Плитка показывает только «включено» или «выключено», а не скорость.
+        val running = TunnelManager.running.value
+        if (lastTileRunning != running) {
+            lastTileRunning = running
+            QuickToggleTileService.requestTileUpdate(applicationContext)
+        }
     }
 
     override fun onDestroy() {

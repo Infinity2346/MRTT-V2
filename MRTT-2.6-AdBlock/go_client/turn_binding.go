@@ -518,14 +518,30 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 	return b.requestCredentials(ctx, false)
 }
 
+// paceGate пропускает не чаще раза в interval и спит, пока никто не ждёт: обычный
+// таймер будил бы телефон десятки раз в секунду всё время работы туннеля.
+func paceGate(ctx context.Context, interval time.Duration) <-chan time.Time {
+	gate := make(chan time.Time)
+	go func() {
+		for {
+			select {
+			case gate <- time.Now():
+			case <-ctx.Done():
+				return
+			}
+			select {
+			case <-time.After(interval):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return gate
+}
+
 func (b *turnBinding) allocateGate(ctx context.Context) <-chan time.Time {
 	b.allocateOnce.Do(func() {
-		ticker := time.NewTicker(20 * time.Millisecond)
-		b.allocateTick = ticker.C
-		go func() {
-			<-ctx.Done()
-			ticker.Stop()
-		}()
+		b.allocateTick = paceGate(ctx, 20*time.Millisecond)
 	})
 	return b.allocateTick
 }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -160,6 +161,46 @@ type connectedUDPConn struct{ *net.UDPConn }
 
 func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c.Write(p) }
 
+// udpSocketBuf — буфер одного сокета TURN. Android выделяет под него память ядра,
+// когда сеть не успевает, поэтому общий запас делится между воркерами: по 16 МБ на
+// каждый из 100 сокетов могли занять гигабайты.
+var udpSocketBuf atomic.Int64
+
+const minSocketBuf, maxSocketBuf = 1 << 20, 4 << 20
+
+func shareSocketBuffers(workers int) {
+	udpSocketBuf.Store(int64(min(maxSocketBuf, max(minSocketBuf, 100<<20/max(1, workers)))))
+}
+
+func socketBuffer() int {
+	if size := udpSocketBuf.Load(); size > 0 {
+		return int(size)
+	}
+	return maxSocketBuf
+}
+
+// turnPacketSize вмещает любой пакет TURN по UDP: он ограничен MTU сети.
+const turnPacketSize = 4096
+
+// listenTURN заменяет tc.Listen для UDP: тот держит на каждого воркера 64 КБ.
+func listenTURN(tc *turn.Client, conn net.PacketConn) error {
+	if _, udp := conn.(*connectedUDPConn); !udp {
+		return tc.Listen()
+	}
+	go func() {
+		buf := make([]byte, turnPacketSize)
+		for {
+			n, from, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			// Один испорченный пакет не причина терять весь канал.
+			_, _ = tc.HandleInbound(buf[:n], from)
+		}
+	}()
+	return nil
+}
+
 // dialTURNConn открывает сокет до TURN-сервера и оборачивает его в
 // net.PacketConn, которого ждёт turn.ClientConfig.Conn.
 //
@@ -198,8 +239,8 @@ func setLargeSocketBuffers(network, address string, c syscall.RawConn) error {
 	}
 	// Best-effort: restricted kernels/SELinux may reject oversized buffers.
 	_ = c.Control(func(fd uintptr) {
-		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, socketBufSize)
-		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, socketBufSize)
+		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, socketBuffer())
+		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, minSocketBuf)
 	})
 	return nil
 }
@@ -225,7 +266,7 @@ func dialTURNConn(ctx context.Context, t turnTarget) (net.PacketConn, io.Closer,
 		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
 	}
 	c := socket.(*net.UDPConn)
-	_ = c.SetReadBuffer(socketBufSize)
-	_ = c.SetWriteBuffer(socketBufSize)
+	_ = c.SetReadBuffer(socketBuffer())
+	_ = c.SetWriteBuffer(minSocketBuf)
 	return &connectedUDPConn{c}, c, nil
 }

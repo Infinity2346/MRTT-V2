@@ -138,6 +138,13 @@ object TunnelManager {
 
     private var activeProfileId = ""
     private var lastSavedTrafficMb = 0.0
+    private var lastTrafficSaveAtMs = 0L
+    private const val TRAFFIC_SAVE_INTERVAL_MS = 30_000L
+    private val GO_DATE_REGEX = Regex("^\\d{4}/\\d{2}/\\d{2}\\s\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?\\s")
+    private val ACTIVE_REGEX = Regex("Активных:\\s*(\\d+)")
+    private val TRAFFIC_REGEX = Regex("Трафик:\\s*([\\d.,]+)")
+    private val DOWN_REGEX = Regex("↓\\s*([\\d.,]+)")
+    private val UP_REGEX = Regex("↑\\s*([\\d.,]+)")
     private var lastSessionTrafficMb = 0.0
 
     val running = MutableStateFlow(false)
@@ -354,6 +361,8 @@ object TunnelManager {
                 // Обновляем текст и счётчик НА МЕСТЕ
                 val entry = current[index]
                 current[index] = entry.copy(count = entry.count + 1, message = message, priority = priority, isError = isError)
+                // Место в списке то же — сортировать нечего.
+                if (entry.priority == priority && entry.isError == isError) return@update current
             } else {
                 // Новая запись
                 current.add(LogEntry(key, message, 1, priority, isError))
@@ -859,8 +868,9 @@ object TunnelManager {
                     }
                 }
                 env["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
-                SmartAiEngine.ensureInitialized(appContext)
-                env["MRTT_SMART_AI"] = if (SmartAiEngine.isEnabled()) "1" else "0"
+                val smartAi = SmartAiEngine.isEnabled(appContext)
+                if (smartAi) SmartAiEngine.ensureInitialized(appContext)
+                env["MRTT_SMART_AI"] = if (smartAi) "1" else "0"
                 if (binding != null) {
                     val tb = TurnBindings(appContext)
                     val alternates = runCatching {
@@ -1055,7 +1065,7 @@ object TunnelManager {
                     }
 
                     // Чистим лог от даты из Go (например, "2023/10/24 12:34:56.123456 [ВОРКЕР...")
-                    val msgPrefixReplaced = line.replace(Regex("^\\d{4}/\\d{2}/\\d{2}\\s\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?\\s"), "")
+                    val msgPrefixReplaced = line.replace(GO_DATE_REGEX, "")
                     val lineTrim = msgPrefixReplaced.trim()
                     GoJournal.add(line)
 
@@ -1379,7 +1389,7 @@ object TunnelManager {
 
                         payload.substringAfter(" | нужно=", "").takeWhile(Char::isDigit).toIntOrNull()
                             ?.let { targetWorkers.value = it }
-                        val match = Regex("Активных:\\s*(\\d+)").find(msg)
+                        val match = ACTIVE_REGEX.find(msg)
                         if (match != null) {
                             val active = match.groupValues[1].toIntOrNull() ?: 0
                             val justConnected = active > 0 && activeWorkers.value <= 0
@@ -1401,14 +1411,17 @@ object TunnelManager {
                         }
 
                         // Парсинг и инкрементальное сохранение трафика для активного профиля
-                        val matchTraffic = Regex("Трафик:\\s*([\\d.,]+)").find(msg)
+                        val matchTraffic = TRAFFIC_REGEX.find(msg)
                         val currentTraffic = matchTraffic?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
                         if (currentTraffic != null) {
                             lastSessionTrafficMb = currentTraffic
                             val profId = activeProfileId
                             if (profId.isNotEmpty()) {
                                 val diff = currentTraffic - lastSavedTrafficMb
-                                if (diff >= 1.0) { // Каждые 1 МБ трафика
+                                // Не чаще раза в 30 с: на быстрой закачке запись на каждый МБ
+                                // переписывала файл настроек каждую секунду. Остаток сохранит остановка.
+                                if (diff >= 1.0 && now - lastTrafficSaveAtMs >= TRAFFIC_SAVE_INTERVAL_MS) {
+                                    lastTrafficSaveAtMs = now
                                     val toSave = diff
                                     scope.launch {
                                         try {
@@ -1421,9 +1434,9 @@ object TunnelManager {
                             }
                         }
 
-                        val downlinkMb = Regex("↓\\s*([\\d.,]+)").find(msg)
+                        val downlinkMb = DOWN_REGEX.find(msg)
                             ?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
-                        val uplinkMb = Regex("↑\\s*([\\d.,]+)").find(msg)
+                        val uplinkMb = UP_REGEX.find(msg)
                             ?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
                         if (downlinkMb != null && uplinkMb != null) {
                             if (downlinkMb > lastDownlinkMb) lastDownlinkChangedAtMs = now

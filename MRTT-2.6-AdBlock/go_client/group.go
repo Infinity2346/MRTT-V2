@@ -464,9 +464,7 @@ func WorkerGroup(
 	if activeTurnBinding != nil {
 		allocateGate = activeTurnBinding.allocateGate(ctx)
 	} else {
-		ticker := time.NewTicker(allocateGateInterval)
-		defer ticker.Stop()
-		allocateGate = ticker.C
+		allocateGate = paceGate(ctx, allocateGateInterval)
 	}
 
 	for i, wid := range workerIDs {

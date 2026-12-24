@@ -8,6 +8,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -130,6 +131,20 @@ object SmartAiEngine {
     }
 
     fun isEnabled(): Boolean = _settings.value.enabled
+
+    @Volatile private var offOnDisk = false
+
+    /**
+     * Включён ли AI, не загружая его память, журнал и сеть. Пока он выключен, туннель их
+     * не трогает. Включают его только через [updateSettings], а он загружает всё сам.
+     */
+    fun isEnabled(context: Context): Boolean {
+        if (initialized) return _settings.value.enabled
+        if (offOnDisk) return false
+        val enabled = SmartAiStore(context).loadSettings().enabled
+        offOnDisk = !enabled
+        return enabled
+    }
 
     fun activeApiProvider(): AiApiProviderConfig? {
         val id = _settings.value.activeApiProviderId
@@ -273,6 +288,7 @@ object SmartAiEngine {
     // ───────────── Живое наблюдение за DNS-запросами (из AdBlockVpnService) ─────────────
 
     fun observeLiveDomain(context: Context, rawDomain: String, blockedByExistingFilter: Boolean) {
+        if (!isEnabled(context)) return
         ensureInitialized(context)
         if (!_settings.value.enabled) return
         val domain = ListParser.domainFromInput(rawDomain) ?: return
@@ -303,6 +319,8 @@ object SmartAiEngine {
             }
         }
     }
+
+    private val logsSavePending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun cachedAdVerdict(adBlock: AdBlock, domain: String): Pair<Boolean, Boolean> {
         val activeFile = adBlock.active
@@ -1274,8 +1292,18 @@ object SmartAiEngine {
         synchronized(stateLock) {
             logsList.add(0, entry)
             if (logsList.size > 1500) logsList.subList(1500, logsList.size).clear()
-            store.saveLogs(logsList)
             _logs.value = logsList.toList()
+        }
+        saveLogsSoon()
+    }
+
+    /** Файл журнала пишется целиком, поэтому не на каждую запись, а раз в 10 секунд. */
+    private fun saveLogsSoon() {
+        if (!logsSavePending.compareAndSet(false, true)) return
+        scope.launch {
+            delay(10_000L)
+            logsSavePending.set(false)
+            synchronized(stateLock) { store.saveLogs(logsList) }
         }
     }
 

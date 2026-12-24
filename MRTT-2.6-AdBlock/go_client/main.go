@@ -530,6 +530,7 @@ func main() {
 	log.Printf("[КЛИЕНТ] Captcha: %s", captchaStatus)
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 
+	shareSocketBuffers(*numW)
 	stats := NewStats()
 	stats.wanted = *numW
 	shutdownCh := make(chan struct{})

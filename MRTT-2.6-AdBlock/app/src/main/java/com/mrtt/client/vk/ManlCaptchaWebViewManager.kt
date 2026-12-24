@@ -286,6 +286,11 @@ class ManlCaptchaActivity : ComponentActivity() {
                             ) {
                                 AndroidView(
                                     modifier = Modifier.fillMaxSize(),
+                                    // Брошенная страница держит в памяти целый процесс браузера.
+                                    onRelease = { page ->
+                                        page.stopLoading()
+                                        page.destroy()
+                                    },
                                     factory = { ctx ->
                                         WebView(ctx).apply {
                                             setBackgroundColor(android.graphics.Color.TRANSPARENT)

@@ -20,8 +20,8 @@ internal fun readWbCookies(manager: CookieManager): String {
     return WB_COOKIE_URLS.mapNotNull { manager.getCookie(it) }.joinToString("; ")
 }
 
-/** Вход в WB Chat, как его видит сама страница chat.wb.ru. */
-internal data class WbSession(val token: String, val validationKey: String, val userId: String)
+/** Вход в WB Chat, как его видит сама страница chat.wb.ru. [sure] — WB подтвердил, что токен действует. */
+internal data class WbSession(val token: String, val validationKey: String, val userId: String, val sure: Boolean = true)
 
 private val wbUserIdRegex = Regex("[A-Za-z0-9_.:-]{1,128}")
 private val wbSecretRegex = Regex("[!-~]+")
@@ -95,8 +95,12 @@ internal fun parseWbSession(message: String): WbSession? {
     val key = json.optString("key")
     val user = json.optString("user")
     if (token.length > 8192 || !wbSecretRegex.matches(token) || !isWbUserId(user)) return null
-    return WbSession(token, key.takeIf { it.length <= 1024 && ';' !in it && wbSecretRegex.matches(it) }.orEmpty(), user)
+    return WbSession(token, key.takeIf { it.length <= 1024 && ';' !in it && wbSecretRegex.matches(it) }.orEmpty(), user, json.optBoolean("sure", true))
 }
+
+/** Ответы WB о найденных токенах — чтобы причина была видна и на снимке экрана. */
+internal fun wbAnswers(report: List<String>): String =
+    report.filter { it.startsWith("Токен") || it.startsWith("Запрос токена") }.take(4).joinToString("\n") { it.take(220) }
 
 /** Запись аккаунта для сервера; её формат проверяет validWB в server/wb_binding.go. */
 internal fun wbAccountPayload(session: WbSession, cookies: String, calleeId: String, deviceId: String): JSONObject {

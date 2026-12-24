@@ -215,7 +215,11 @@ internal fun WbOwnerDialog(
     fun receive(event: WbPageEvent) {
         when (event) {
             is WbPageEvent.Login -> {
-                if (session == null) TunnelManager.noteWbLogin("Вход в WB Chat определён")
+                // Подтверждённый вход неподтверждённым не заменяем.
+                if (session?.sure == true && !event.session.sure) return
+                if (session?.sure != event.session.sure) TunnelManager.noteWbLogin(
+                    if (event.session.sure) "Вход в WB Chat определён" else "Данные входа WB Chat найдены, но сам WB их не подтвердил"
+                )
                 session = event.session
                 checking = false
                 message = ""
@@ -231,10 +235,10 @@ internal fun WbOwnerDialog(
             is WbPageEvent.Report -> {
                 checking = false
                 if (session == null) message = wbCheckResult(event.reason)
-                if (session == null || searchFailed) {
+                if (session?.sure != true || searchFailed) {
                     report = event.lines
                     TunnelManager.noteWbLogin(
-                        if (session == null) "Вход в WB Chat не определён (${event.reason})" else "Номер второго аккаунта по имени не найден",
+                        if (session?.sure != true) "Вход в WB Chat не подтверждён (${event.reason})" else "Номер второго аккаунта по имени не найден",
                         event.lines,
                     )
                 }
@@ -281,7 +285,8 @@ internal fun WbOwnerDialog(
 
     Dialog(
         onDismissRequest = { if (!busy) onClose() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        // Без второго флага отступы от системных полос не приходят, и низ сайта уходит под кнопки.
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Surface(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
             Column(Modifier.fillMaxSize()) {
@@ -320,6 +325,7 @@ internal fun WbOwnerDialog(
                     when {
                         message.isNotBlank() -> message
                         ready == null -> "Войдите в WB Chat. Когда вход определится, здесь появится «Готово». Если вошли, а её нет, нажмите «Проверить вход»."
+                        !ready.sure && (calleeName.isEmpty() || foundId.isNotEmpty()) -> "Данные входа найдены, но сам WB их не подтвердил. Если список чатов виден, нажмите «Готово»: вход проверит сервер."
                         searchFailed -> "Вход выполнен ✓ Но номер @$calleeName WB не показал. Откройте чат с ним и нажмите на трубку: номер возьмётся из звонка. Или сохраните без него и добавьте второй аккаунт WB входом."
                         calleeName.isNotEmpty() && foundId.isEmpty() -> "Вход выполнен ✓ Ищу номер @$calleeName…"
                         calleeName.isNotEmpty() -> "Вход выполнен ✓ @$calleeName найден ✓ Нажмите «Готово»."
@@ -336,6 +342,12 @@ internal fun WbOwnerDialog(
                     }) { Text("Скопировать отчёт") }
                     if (ready != null && searchFailed) TextButton(enabled = !busy, onClick = { saveAccount(ready) }) { Text("Сохранить без него") }
                 }
+                if (report.isNotEmpty() && ready?.sure != true) Text(
+                    wbAnswers(report),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
                 loadError?.let {
                     Text(
                         "Ошибка загрузки WB: $it",

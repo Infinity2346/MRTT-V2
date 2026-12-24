@@ -23,10 +23,10 @@ import (
 )
 
 const (
-	workerSendBuf      = 1024
+	workerSendBuf      = 512
 	sessionReadTimeout = 30 * time.Minute // Increased from 60s to 30min
 	readBufSize        = 8192
-	socketBufSize      = 16 * 1024 * 1024
+	socketBufSize      = 4 * 1024 * 1024
 	keepaliveByte      = 0xFF // keepalive marker (DTLS-level или прямой obfs-кадр)
 	// keepaliveInterval и режим экрана — в liveness.go.
 	// keepaliveMinSize/keepaliveMaxSize: keepalive-пакет теперь не
@@ -234,7 +234,7 @@ func RunSession(
 	})
 	defer stopAllocation()
 
-	if err = tc.Listen(); err != nil {
+	if err = listenTURN(tc, turnConn); err != nil {
 		return false, fmt.Errorf("TURN Listen: %w", err)
 	}
 
@@ -1009,7 +1009,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 	})
 	defer stop()
 
-	if err = tc.Listen(); err != nil {
+	if err = listenTURN(tc, turnConn); err != nil {
 		return 0, err
 	}
 

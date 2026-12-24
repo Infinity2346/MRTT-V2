@@ -4,49 +4,82 @@ import java.io.File
 import java.net.URI
 
 /**
- * Набор правил DNS-фильтра: точные домены, суффиксы («+.example.com» — домен и все поддомены)
- * и исключения («@@example.com»). Формат совпадает с файлом, который читает Rust-движок.
+ * Набор доменов в виде отсортированных 64-битных хешей. В списках рекламы сотни тысяч
+ * строк: в HashSet они занимали десятки мегабайт, хеши — около трёх.
  */
-internal class DnsRules(
-    private val exact: Set<String>,
-    private val suffix: Set<String>,
-    private val allow: Set<String>,
+internal class DomainHashes private constructor(private val hashes: LongArray) {
+    val size: Int get() = hashes.size
+
+    /** Есть ли в наборе часть строки, начиная с [from]. */
+    fun has(domain: String, from: Int = 0): Boolean = hashes.isNotEmpty() && hashes.binarySearch(hash(domain, from)) >= 0
+
+    /** С какого места [domain] совпал сам или его родительский домен; -1 — не совпал. */
+    fun suffixStart(domain: String): Int {
+        if (hashes.isEmpty()) return -1
+        var from = 0
+        while (true) {
+            if (has(domain, from)) return from
+            val dot = domain.indexOf('.', from)
+            if (dot < 0) return -1
+            from = dot + 1
+        }
+    }
+
+    class Builder {
+        private var items = LongArray(256)
+        private var count = 0
+
+        fun add(domain: String) {
+            if (count == items.size) items = items.copyOf(count * 2)
+            items[count++] = hash(domain, 0)
+        }
+
+        fun build(): DomainHashes {
+            items.sort(0, count)
+            var unique = 0
+            for (i in 0 until count) if (unique == 0 || items[i] != items[unique - 1]) items[unique++] = items[i]
+            return DomainHashes(items.copyOf(unique))
+        }
+    }
+
+    companion object {
+        fun of(domains: Iterable<String>) = Builder().apply { domains.forEach(::add) }.build()
+
+        private fun hash(text: String, from: Int): Long {
+            var value = -0x340d631b7bdddcdbL // FNV-1a, 64 бита
+            for (i in from until text.length) value = (value xor text[i].code.toLong()) * 0x100000001b3L
+            value = (value xor (value ushr 32)) * -0x61c8864680b583ebL
+            return value xor (value ushr 29)
+        }
+    }
+}
+
+/**
+ * Набор правил DNS-фильтра: точные домены, суффиксы («+.example.com» — домен и все поддомены)
+ * и исключения («@@example.com»). Формат совпадает с файлом, который читает Go-клиент.
+ */
+internal class DnsRules private constructor(
+    private val exact: DomainHashes,
+    private val suffix: DomainHashes,
+    private val allow: DomainHashes,
 ) {
+    constructor(exact: Set<String>, suffix: Set<String>, allow: Set<String>) :
+        this(DomainHashes.of(exact), DomainHashes.of(suffix), DomainHashes.of(allow))
+
     val size: Int get() = exact.size + suffix.size
 
     /** true — домен нужно заблокировать. */
-    fun matches(rawDomain: String): Boolean {
-        val domain = rawDomain.trim().trimEnd('.').lowercase()
-        if (domain.isEmpty()) return false
-        if (allow.isNotEmpty() && inSuffixSet(allow, domain)) return false
-        return domain in exact || inSuffixSet(suffix, domain)
-    }
+    fun matches(rawDomain: String): Boolean = explain(rawDomain) != null
 
-    fun isAllowed(domain: String): Boolean = allow.isNotEmpty() && inSuffixSet(allow, domain)
+    fun isAllowed(domain: String): Boolean = allow.suffixStart(domain) >= 0
 
     /** Какое правило сработало — для проверки домена в интерфейсе. */
     fun explain(rawDomain: String): String? {
         val domain = rawDomain.trim().trimEnd('.').lowercase()
-        if (domain.isEmpty()) return null
-        if (allow.isNotEmpty() && inSuffixSet(allow, domain)) return null
-        if (domain in exact) return domain
-        var current = domain
-        while (true) {
-            if (current in suffix) return "+.$current"
-            val dot = current.indexOf('.')
-            if (dot < 0) return null
-            current = current.substring(dot + 1)
-        }
-    }
-
-    private fun inSuffixSet(set: Set<String>, domain: String): Boolean {
-        var current = domain
-        while (true) {
-            if (current in set) return true
-            val dot = current.indexOf('.')
-            if (dot < 0) return false
-            current = current.substring(dot + 1)
-        }
+        if (domain.isEmpty() || isAllowed(domain)) return null
+        if (exact.has(domain)) return domain
+        val from = suffix.suffixStart(domain)
+        return if (from < 0) null else "+." + domain.substring(from)
     }
 
     companion object {
@@ -54,9 +87,9 @@ internal class DnsRules(
 
         fun load(file: File): DnsRules {
             if (!file.isFile) return EMPTY
-            val exact = HashSet<String>()
-            val suffix = HashSet<String>()
-            val allow = HashSet<String>()
+            val exact = DomainHashes.Builder()
+            val suffix = DomainHashes.Builder()
+            val allow = DomainHashes.Builder()
             file.useLines { lines ->
                 lines.forEach { raw ->
                     val line = raw.trim()
@@ -68,7 +101,7 @@ internal class DnsRules(
                     }
                 }
             }
-            return DnsRules(exact, suffix, allow)
+            return DnsRules(exact.build(), suffix.build(), allow.build())
         }
     }
 }

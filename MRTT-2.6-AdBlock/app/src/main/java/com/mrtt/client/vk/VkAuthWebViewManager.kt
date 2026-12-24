@@ -1602,14 +1602,12 @@ class VkAuthActivity : ComponentActivity() {
             VkAuthWebViewManager.notifyCancelled()
         }
         val wv = webViewRef
-        if (isolatedLogin && wv != null) {
+        if (wv != null) {
             VkAuthBridge.detach(wv)
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.stopLoading()
             wv.destroy()
             webViewRef = null
-        } else {
-            wv?.let(VkAuthBridge::detach)
         }
         val profileToDelete = isolatedProfileName
         isolatedProfileName = null

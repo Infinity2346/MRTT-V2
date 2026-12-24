@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
@@ -104,7 +105,7 @@ internal fun rememberBlurred(source: Bitmap?, strength: Float): Bitmap? {
  */
 @Composable
 internal fun LookBackdrop(modifier: Modifier, look: LookSettings, holiday: Holiday?, picture: Bitmap?, showPlanet: Boolean,
-    profile: ConnectionProfile? = null) {
+    profile: ConnectionProfile? = null, drawHoliday: Boolean = true) {
     val background = MaterialTheme.colorScheme.background
     val day = background.luminance() > .5f
     val now = rememberLocalTime()
@@ -138,9 +139,22 @@ internal fun LookBackdrop(modifier: Modifier, look: LookSettings, holiday: Holid
             })
         }
         if (showPlanet && look.planet && profile != null) PlanetLayer(profile, day)
-        if (holiday != null && look.holidayBackground) HolidayLayer(holiday, day, now)
+        if (drawHoliday && holiday != null && look.holidayBackground) HolidayLayer(holiday, day, now)
     }
 }
+
+/**
+ * Праздник отдельно от остального фона. Он движется всё время, а стеклянное меню размывает
+ * всё, что под ним: пока снег входил в этот снимок, размытие пересчитывалось на каждый кадр.
+ */
+@Composable
+internal fun HolidayBackdrop(modifier: Modifier, look: LookSettings, holiday: Holiday?) {
+    if (holiday == null || !look.holidayBackground) return
+    val day = MaterialTheme.colorScheme.background.luminance() > .5f
+    Box(modifier.clipToBounds()) { HolidayLayer(holiday, day, rememberLocalTime()) }
+}
+
+private const val HOLIDAY_FRAME_PAUSE_MS = 42L
 
 @Composable
 private fun HolidayLayer(holiday: Holiday, day: Boolean, now: LocalDateTime) {
@@ -150,14 +164,19 @@ private fun HolidayLayer(holiday: Holiday, day: Boolean, now: LocalDateTime) {
     var frame by remember { mutableLongStateOf(7_300L) }
     LaunchedEffect(lifecycle, allowed) {
         if (allowed) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (isActive) withFrameMillis { if (it - frame !in 0L..32L) frame = it }
+            // 20 кадров в секунду: украшения движутся медленно. Между кадрами экран не будим.
+            while (isActive) {
+                withFrameMillis { frame = it }
+                delay(HOLIDAY_FRAME_PAUSE_MS)
+            }
         }
     }
     val glow = eveningGlow(now)
     val midnight = holiday == Holiday.NEW_YEAR && now.monthValue == 1 && now.dayOfMonth == 1 && now.hour == 0 && now.minute < 10
     val countdown = if (holiday == Holiday.NEW_YEAR) newYearCountdown(now) else null
     val ink = MaterialTheme.colorScheme.primary
-    Box(Modifier.fillMaxSize().drawWithCache {
+    // Свой слой: новый кадр не перерисовывает остальной экран.
+    Box(Modifier.fillMaxSize().graphicsLayer { }.drawWithCache {
         val scene = if (size.minDimension < 1f) null else HolidayScene(context, holiday, size.width, size.height, 1.dp.toPx(), day)
         val number = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER

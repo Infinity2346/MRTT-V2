@@ -285,6 +285,7 @@ private fun YandexOAuthWebViewDialog(
         return true
     }
 
+    val popups = remember { mutableListOf<WebView>() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -304,6 +305,12 @@ private fun YandexOAuthWebViewDialog(
             )
             AndroidView(
                 modifier = Modifier.fillMaxWidth().height(540.dp),
+                onRelease = { page ->
+                    popups.forEach(WebView::destroy)
+                    popups.clear()
+                    page.stopLoading()
+                    page.destroy()
+                },
                 factory = { ctx ->
                     WebView(ctx).apply {
                         CookieManager.getInstance().setAcceptCookie(true)
@@ -331,6 +338,7 @@ private fun YandexOAuthWebViewDialog(
                                         }
                                     }
                                 }
+                                popups += temp
                                 transport.webView = temp
                                 resultMsg.sendToTarget()
                                 return true

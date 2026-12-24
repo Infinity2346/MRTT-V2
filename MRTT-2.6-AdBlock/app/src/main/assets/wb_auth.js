@@ -4,7 +4,9 @@
 //
 // Сайт WB хранит вход по-разному, поэтому токен ищется во всех местах, где
 // страница им пользуется. Найденное ещё не вход: у WB бывают и анонимные токены.
-// Вход засчитывается, только когда сам WB принял токен.
+// Сам по себе вход засчитывается, только когда WB принял токен. Если WB этого не
+// подтвердил, а человек нажал «Проверить вход», токен отдаётся с пометкой: его
+// проверит сервер.
 (function () {
     'use strict';
     var home = 'https://chat.wb.ru';
@@ -73,7 +75,11 @@
 
     // Пока вход и номер второго аккаунта не найдены, стоит смотреть и дальше.
     function searching() {
-        return !session || (want && !callee);
+        return !sure() || (want && !callee);
+    }
+
+    function sure() {
+        return session && session.state === 'ok';
     }
 
     // ---- находки ---------------------------------------------------------
@@ -103,7 +109,7 @@
 
     function report() {
         if (!session || !bridge) return;
-        var message = JSON.stringify({ type: 'session', token: session.value, key: key, user: session.user });
+        var message = JSON.stringify({ type: 'session', token: session.value, key: key, user: session.user, sure: session.state === 'ok' });
         if (message === sent) return;
         sent = message;
         bridge.postMessage(message);
@@ -159,7 +165,7 @@
             }
             var id = number(first(node, idNames));
             if (want && !callee && isWanted(node)) useCallee(id || parentId, from);
-            if (!session) {
+            if (!sure()) {
                 useKey(first(node, keyNames));
                 var token = first(node, tokenNames);
                 if (token) {
@@ -179,7 +185,7 @@
 
     function useText(value, from, depth) {
         if (!searching() || value.length < 2 || value.length > scanLimit) return;
-        if (!session) (value.match(jwt) || []).slice(0, 6).forEach(function (token) { useToken(trim(token), from); });
+        if (!sure()) (value.match(jwt) || []).slice(0, 6).forEach(function (token) { useToken(trim(token), from); });
         var start = value.charAt(0);
         if ((depth || 0) < 4 && (start === '{' || start === '[')) {
             try { walk(JSON.parse(value), from); } catch (_) { /* не JSON */ }
@@ -237,7 +243,37 @@
         add(item.owner);
         claimNames.forEach(function (name) { add(item.claims[name]); });
         pageUsers.forEach(add);
+        // Номер бывает и под другим именем или глубже: {"user": {"id": 5}}.
+        (function deeper(node, about, depth) {
+            Object.keys(node).forEach(function (name) {
+                var value = node[name], fits = /user|account|profile|wbid|person/i.test(name);
+                if (value && typeof value === 'object') { if (depth < 3) deeper(value, about || fits, depth + 1); }
+                else if (typeof value !== 'boolean' && (fits || (about && /^(id|uid|uuid)$/i.test(name)))) add(value);
+            });
+        })(item.claims, false, 0);
         return found.slice(0, 10);
+    }
+
+    // Токен гостя или просроченный: с ним вход точно не выполнен.
+    function useless(item) {
+        var claims = item.claims, end = Number(claims.exp);
+        if (end && end * 1000 < Date.now()) return true;
+        return Object.keys(claims).some(function (name) {
+            return (/anon|guest/i.test(name) && claims[name] && claims[name] !== 'false') ||
+                (typeof claims[name] === 'string' && /^(anon|guest)/i.test(claims[name]));
+        });
+    }
+
+    // WB вход не подтвердил, но человек говорит, что вошёл. Берём токен, которым
+    // страница сама пользуется, а если такого нет — последний найденный.
+    function trust() {
+        if (session) return;
+        var fit = tokens.filter(function (item) { return !useless(item) && candidates(item).length; });
+        var best = fit.filter(function (item) { return item.used; }).pop() || fit.pop();
+        if (!best) return;
+        best.user = candidates(best)[0];
+        session = best;
+        report();
     }
 
     function check(item) {
@@ -254,10 +290,9 @@
             });
         }, Promise.resolve()).then(function () {
             if (item.state === 'ok') return;
-            // Адрес настроек WB мог убрать. Тогда токен проверяет сам сервис звонков:
-            // с токеном он ругается на пустого адресата, а без него — на вход.
-            var gone = ids.length && statuses.every(function (s) { return s === 404 || s === 405 || s === 410 || s === 501; });
-            if (!gone) return;
+            // Адрес настроек WB мог убрать или закрыть. Решает сам сервис звонков, он и нужен
+            // серверу: с токеном он ругается на пустого адресата, а без него — на вход.
+            if (!ids.length) return;
             return askCall(item.value).then(function (withToken) {
                 statuses.push('звонок ' + withToken);
                 if (withToken !== 400 && withToken !== 422) return;
@@ -273,7 +308,7 @@
     }
 
     function probe() {
-        if (probing || session) return;
+        if (probing || sure()) return;
         var item = tokens.slice().reverse().find(function (other) { return other.state === 'new'; });
         if (!item) return;
         probing = true;
@@ -286,7 +321,7 @@
     // Сайт мог восстановить вход сам и токен больше не просить. Вход по СМС
     // занимает минуты, поэтому спрашиваем не только в начале.
     function askToken() {
-        if (asking || session) return;
+        if (asking || sure()) return;
         asking = true;
         asked += 1;
         pageFetch.call(window, tokenPath, { credentials: 'include', cache: 'no-store' }).then(function (answer) {
@@ -306,8 +341,14 @@
         var user = own ? number(decodeURIComponent(own[1])) : '';
         if (user && pageUsers.indexOf(user) < 0 && pageUsers.length < 6) pageUsers.push(user);
         // Сайт перешёл на другой токен: обновил его или вошли в другой аккаунт.
-        if (session && item && item.state === 'new') check(item).catch(function () {});
-        return user && item ? { item: item, user: user } : null;
+        if (sure() && item && item.state === 'new') check(item).catch(function () {});
+        return item ? { item: item, user: user } : null;
+    }
+
+    function answered(seen, status) {
+        if (!seen || status < 200 || status > 299) return;
+        seen.item.used = true;
+        if (seen.user && status === 200) accept(seen.item, seen.user);
     }
 
     function calling(address) {
@@ -350,7 +391,7 @@
             var seen = bearer && sawToken(address, bearer, headers.get('x-wbid-sdk-validation-key'), 'запрос страницы');
             sawBody(address, options && options.body);
             answer.then(function (result) {
-                if (seen && result.status === 200) accept(seen.item, seen.user);
+                answered(seen, result.status);
                 if (!sawAnswer(method, address, result.status) || !searching() || !result.body) return;
                 var type = result.headers.get('content-type') || '';
                 var size = Number(result.headers.get('content-length'));
@@ -384,7 +425,7 @@
                 sawBody(request.address, body);
                 this.addEventListener('load', function () {
                     try {
-                        if (seen && self.status === 200) accept(seen.item, seen.user);
+                        answered(seen, self.status);
                         if (!sawAnswer(request.method, request.address, self.status) || !searching()) return;
                         use(self.responseType === '' || self.responseType === 'text' ? self.responseText : self.response, 'ответ сайта');
                     } catch (_) { /* ответ в другом виде */ }
@@ -542,7 +583,8 @@
     // ---- отчёт -----------------------------------------------------------
 
     function reason() {
-        if (session) return 'ok';
+        if (sure()) return 'ok';
+        if (session) return 'unsure';
         if (!tokens.length) return 'no-token';
         if (tokens.every(function (item) { return item.result === 'нет номера аккаунта'; })) return 'no-user';
         return 'refused';
@@ -552,7 +594,7 @@
         var lines = ['Страница: ' + mask(location.pathname) + ', вход: ' + reason(),
             'Запрос токена: ' + (notes.token || 'не было') + ', попыток ' + asked + ', ключ проверки ' + (key ? 'есть' : 'нет')];
         tokens.forEach(function (item) {
-            lines.push('Токен (' + item.from + '): ' + item.state + ', ответы WB: ' + (item.result || 'нет') +
+            lines.push('Токен (' + item.from + '): ' + item.state + (item.used ? ', страница им пользуется' : '') + (useless(item) ? ', гость или просрочен' : '') + ', ответы WB: ' + (item.result || 'нет') +
                 ', поля: ' + (Object.keys(item.claims).map(mask).join(' ') || 'не читаются'));
         });
         if (control) lines.push('Звонок без токена: ' + control);
@@ -602,6 +644,7 @@
                 scanScreen();
                 setTimeout(probe, 500);
                 setTimeout(function () {
+                    trust();
                     if (bridge) bridge.postMessage(JSON.stringify({ type: 'report', reason: reason(), lines: describe() }));
                 }, 6000);
             });
@@ -611,7 +654,7 @@
     setInterval(function () {
         ticks += 1;
         if (!searching()) return;
-        if (!session) {
+        if (!sure()) {
             if (ticks <= 5 || ticks % 5 === 0) askToken();
             if (ticks % 3 === 0) tokens.forEach(function (item) { if (item.state === 'retry') item.state = 'new'; });
             probe();
