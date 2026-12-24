@@ -1,12 +1,28 @@
 package main
 
 import (
+	"fmt"
 	"log"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 const workerLimitLogInterval = 20 * time.Second
+
+// statsQueueSnapshot — мгновенное состояние очередей и накопленные счётчики
+// потерь. RunLoop читает его раз в три секунды, поэтому блокировки dispatcher
+// не влияют на пакеты в горячем пути.
+type statsQueueSnapshot struct {
+	workerCount   int
+	workerQueued  int
+	returnQueued  int
+	tunRead       uint64
+	tunSent       uint64
+	tunDropped    uint64
+	returnDropped uint64
+	downErrors    uint64
+}
 
 type Stats struct {
 	TotalBytesUp      atomic.Int64
@@ -14,6 +30,9 @@ type Stats struct {
 	ActiveConnections atomic.Int32
 	turnLimitLog      atomic.Int64
 	profileLimitLog   atomic.Int64
+
+	dispatcherMu sync.RWMutex
+	dispatcher   *Dispatcher
 }
 
 func (s *Stats) logWorkerLimit(turnQuota bool) {
@@ -32,8 +51,37 @@ func NewStats() *Stats {
 	return &Stats{}
 }
 
+// attachDispatcher связывает статистику с текущим dispatcher. Stats живёт
+// дольше dispatcher, поэтому ссылка не удерживает активные goroutines после
+// shutdown: snapshot лишь читает счётчики и длины каналов.
+func (s *Stats) attachDispatcher(d *Dispatcher) {
+	s.dispatcherMu.Lock()
+	s.dispatcher = d
+	s.dispatcherMu.Unlock()
+}
+
+func (s *Stats) queueSnapshot() statsQueueSnapshot {
+	s.dispatcherMu.RLock()
+	d := s.dispatcher
+	s.dispatcherMu.RUnlock()
+	if d == nil {
+		return statsQueueSnapshot{}
+	}
+	return d.queueSnapshot()
+}
+
+func formatThroughputRate(bytesPerSecond int64) string {
+	if bytesPerSecond <= 0 {
+		return "0 КБ/с"
+	}
+	if bytesPerSecond >= 1024*1024 {
+		return fmt.Sprintf("%.2f МБ/с", float64(bytesPerSecond)/(1024.0*1024.0))
+	}
+	return fmt.Sprintf("%.1f КБ/с", float64(bytesPerSecond)/1024.0)
+}
+
 func (s *Stats) RunLoop(shutdown <-chan struct{}) {
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	lastSample := time.Now()
 	var lastUp, lastDown int64
@@ -51,11 +99,28 @@ func (s *Stats) RunLoop(shutdown <-chan struct{}) {
 			downMB := float64(down) / (1024.0 * 1024.0)
 
 			elapsed := now.Sub(lastSample).Seconds()
+			if elapsed <= 0 {
+				elapsed = 1
+			}
 			downRate := int64(float64(down-lastDown) / elapsed)
 			upRate := int64(float64(up-lastUp) / elapsed)
+			if downRate < 0 {
+				downRate = 0
+			}
+			if upRate < 0 {
+				upRate = 0
+			}
 			lastSample, lastUp, lastDown = now, up, down
-			log.Printf("[СТАТИСТИКА] Активных: %d | Трафик: %.2f МБ | ↓%.2f МБ / ↑%.2f МБ | rate=%d,%d",
-				active, totalMB, downMB, upMB, downRate, upRate)
+			q := s.queueSnapshot()
+
+			// rate остаётся машинным полем для trafficRates в Android.
+			// Остальные поля намеренно не обрезаются: скорость и причина
+			// низкой пропускной способности видны прямо в журнале.
+			log.Printf("[СТАТИСТИКА] Активных: %d | Трафик: %.2f МБ | ↓%.2f МБ / ↑%.2f МБ | скорость: ↓%s / ↑%s | очереди: воркеры=%d возврат=%d | дропы: TUN=%d возврат=%d | TUN: чтение=%d отправлено=%d ошибки=%d | rate=%d,%d",
+				active, totalMB, downMB, upMB,
+				formatThroughputRate(downRate), formatThroughputRate(upRate),
+				q.workerQueued, q.returnQueued, q.tunDropped, q.returnDropped,
+				q.tunRead, q.tunSent, q.downErrors, downRate, upRate)
 		}
 	}
 }

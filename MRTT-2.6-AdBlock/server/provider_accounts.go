@@ -60,6 +60,21 @@ func (a maxAccount) valid() bool {
 			a.GroupID == "" && len(a.UserAgent) == 0 &&
 			len(a.Cookies) <= 16384 && !strings.ContainsAny(a.Cookies, "\r\n")
 	}
+	if a.Transport == "ok" {
+		if len(a.VKCalls) >= vkCallSlots {
+			return false
+		}
+		for _, call := range a.VKCalls {
+			if call.ID != "" && !maxConversationID.MatchString(call.ID) {
+				return false
+			}
+		}
+		return len(a.Cookies) > 0 && len(a.Cookies) <= 16384 && !strings.ContainsAny(a.Cookies, "\r\n") &&
+			len(a.Token) <= 8192 &&
+			len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
+			(a.ConversationID == "" || maxConversationID.MatchString(a.ConversationID)) &&
+			len(a.GroupID) <= 128 && len(a.UserAgent) == 0
+	}
 	return a.Cookies == "" && len(a.VKCalls) == 0 && (a.Transport == "web" || a.Transport == "app") &&
 		len(a.Token) > 0 && len(a.Token) <= 8192 &&
 		len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
@@ -183,7 +198,7 @@ func (s *maxAccountStore) importAccount(id string, from io.Reader) error {
 	}
 	defer clear(data)
 	previous, err := s.load(id)
-	if err == nil && (previous.Transport == "vk") != (account.Transport == "vk") {
+	if err == nil && accountProviderFor(previous.Transport) != accountProviderFor(account.Transport) {
 		return errors.New("account ID already belongs to a different provider")
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -192,16 +207,35 @@ func (s *maxAccountStore) importAccount(id string, from io.Reader) error {
 	return s.save(id, account)
 }
 
+type cachedMaxToken struct {
+	token   string
+	expires time.Time
+}
+
+type cachedOKToken struct {
+	result  okCallTokenResult
+	expires time.Time
+}
+
 type accountBindingProvider struct {
 	store *maxAccountStore
 	auth  maxAuthTransport
 	calls string
 	http  *http.Client
 	vkAPI string
+	okAPI string
 	// Tokens taken here from VK sessions, per account.
 	vkTokens  vkSessionTokens
 	vkCallsMu sync.Mutex
 	vkCalls   map[string]*vkSessionCalls
+	// Per-account MAX callToken cache (45 s) so multiple users/groups sharing
+	// one server MAX account do not hammer MAX WebSocket LOGIN or block on flock,
+	// while each group still gets its own unique TURN username via callLease.
+	maxCacheMu sync.Mutex
+	maxTokens  map[string]cachedMaxToken
+	// Per-account OK callToken cache (45 s) for parallel OK (Beta) leases.
+	okCacheMu sync.Mutex
+	okTokens  map[string]cachedOKToken
 }
 
 type vkSessionCalls struct {
@@ -224,15 +258,69 @@ func newAccountBindingProvider(store *maxAccountStore) *accountBindingProvider {
 	}
 }
 
+func (p *accountBindingProvider) getCachedMaxToken(accountID string) (string, bool) {
+	p.maxCacheMu.Lock()
+	defer p.maxCacheMu.Unlock()
+	if p.maxTokens == nil {
+		return "", false
+	}
+	entry, ok := p.maxTokens[accountID]
+	if !ok || !time.Now().Before(entry.expires) {
+		delete(p.maxTokens, accountID)
+		return "", false
+	}
+	return entry.token, true
+}
+
+func (p *accountBindingProvider) putCachedMaxToken(accountID, token string) {
+	p.maxCacheMu.Lock()
+	defer p.maxCacheMu.Unlock()
+	if p.maxTokens == nil {
+		p.maxTokens = make(map[string]cachedMaxToken)
+	}
+	p.maxTokens[accountID] = cachedMaxToken{
+		token:   token,
+		expires: time.Now().Add(45 * time.Second),
+	}
+}
+
+func (p *accountBindingProvider) clearCachedMax(accountID string) {
+	p.maxCacheMu.Lock()
+	defer p.maxCacheMu.Unlock()
+	delete(p.maxTokens, accountID)
+}
+
 func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) (bindingLease, error) {
 	var lease bindingLease
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+	// Fast parallel path for MAX when callToken is already warm: load the
+	// account without holding flock across the HTTP callLease exchange so every
+	// user and group gets its own unique TURN credentials in parallel.
+	if grant.Provider == "max" {
+		if cachedTok, ok := p.getCachedMaxToken(grant.Account); ok {
+			if account, err := p.store.load(grant.Account); err == nil && account.Transport != "vk" && account.ConversationID != "" {
+				if l, err := p.callLease(ctx, grant, account, cachedTok); err == nil {
+					return l, nil
+				}
+				p.clearCachedMax(grant.Account)
+			}
+		}
+	}
 	lock, err := p.store.lock(grant.Account)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		retry := time.NewTicker(50 * time.Millisecond)
 		defer retry.Stop()
 		for errors.Is(err, unix.EWOULDBLOCK) {
+			if grant.Provider == "max" {
+				if cachedTok, ok := p.getCachedMaxToken(grant.Account); ok {
+					if account, loadErr := p.store.load(grant.Account); loadErr == nil && account.Transport != "vk" && account.ConversationID != "" {
+						if l, leaseErr := p.callLease(ctx, grant, account, cachedTok); leaseErr == nil {
+							return l, nil
+						}
+					}
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return lease, ctx.Err()
@@ -250,13 +338,13 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	if err != nil {
 		return lease, err
 	}
-	if (grant.Provider == "vk") != (account.Transport == "vk") {
+	if grant.Provider != accountProviderFor(account.Transport) {
 		return lease, errors.New("TURN binding: account belongs to another provider")
 	}
 	if grant.callSession != "" {
 		calls := p.sessionCalls(grant.callSession)
 		if calls == nil {
-			return lease, errors.New("VK: too many concurrent call sessions")
+			return lease, errors.New("TURN: too many concurrent call sessions")
 		}
 		// This branch keeps its call in memory and writes nothing to disk, so the
 		// account lock is released before the provider exchange (up to 25 s):
@@ -265,6 +353,14 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 		calls.slots[grant.callSlot].Lock()
 		defer calls.slots[grant.callSlot].Unlock()
 		call := &calls.calls[grant.callSlot]
+		if grant.Provider == "ok" {
+			lease, err := p.okLeaseForCall(ctx, grant, account, call)
+			if errors.Is(err, errCallsGone) && call.ID != "" && time.Since(time.Unix(call.LastRepair, 0)) >= 5*time.Minute {
+				call.ID, call.LastRepair = "", time.Now().Unix()
+				return p.okLeaseForCall(ctx, grant, account, call)
+			}
+			return lease, err
+		}
 		lease, err := p.vkLeaseForCall(ctx, grant, account, call)
 		if errors.Is(err, errCallsGone) && call.ID != "" && time.Since(time.Unix(call.LastRepair, 0)) >= 5*time.Minute {
 			call.ID, call.LastRepair = "", time.Now().Unix()
@@ -280,15 +376,25 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	var fetch func(maxAccount) (bindingLease, error)
 	if grant.Provider == "vk" {
 		fetch = func(a maxAccount) (bindingLease, error) { return p.vkLease(ctx, grant, a) }
+	} else if grant.Provider == "ok" {
+		fetch = func(a maxAccount) (bindingLease, error) { return p.okLease(ctx, grant, a) }
 	} else {
 		fetch = func(a maxAccount) (bindingLease, error) {
+			if cachedTok, ok := p.getCachedMaxToken(grant.Account); ok {
+				if l, err := p.callLease(ctx, grant, a, cachedTok); err == nil {
+					return l, nil
+				}
+				p.clearCachedMax(grant.Account)
+			}
 			token, err := p.auth.callToken(ctx, a, func(rotated string) error {
 				account.Token, persisted.Token = rotated, rotated
 				return p.store.save(grant.Account, persisted)
 			})
 			if err != nil {
+				p.clearCachedMax(grant.Account)
 				return lease, fmt.Errorf("%w: %w", errMAXAuthorize, err)
 			}
+			p.putCachedMaxToken(grant.Account, token)
 			a.Token = account.Token
 			return p.callLease(ctx, grant, a, token)
 		}

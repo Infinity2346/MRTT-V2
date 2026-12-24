@@ -278,6 +278,8 @@ class SettingsStore(context: Context) {
 
         /** Встроенные DNS-пресеты (синхронизированы с go_client/creds.go и go_client/doh.go). */
         val DNS_PRESETS: List<DnsPreset> = listOf(
+            // Умный Авто DNS (.ru/.su -> Яндекс, остальные -> Cloudflare, мгновенный fallback)
+            DnsPreset("auto", "Авто DNS (умный)", listOf("1.1.1.1", "77.88.8.8"), displayTitle = "Авто DNS (умный)"),
             // UDP DNS (РФ и глобальные)
             DnsPreset("yandex", "Яндекс", listOf("77.88.8.8", "77.88.8.1"), displayTitle = "Яндекс DNS"),
             DnsPreset("yandex-safe", "Яндекс (безопасный)", listOf("77.88.8.88", "77.88.8.2"), displayTitle = "Яндекс DNS (безопасный)"),
@@ -542,7 +544,7 @@ class SettingsStore(context: Context) {
     }
 
     internal suspend fun saveTransportProvider(profileId: String, provider: String) {
-        require(provider == "vk" || provider == "max")
+        require(provider == "vk" || provider == "max" || provider == "ok" || provider == "both")
         dataStore.edit { it[transportProviderKey(profileId)] = provider }
     }
 
@@ -550,7 +552,7 @@ class SettingsStore(context: Context) {
 
     /** Выбор сервера перекрывает ручной, только когда сам сервер его сменил. */
     internal suspend fun adoptServerProvider(profileId: String, provider: String) {
-        require(provider == "vk" || provider == "max")
+        require(provider == "vk" || provider == "max" || provider == "ok" || provider == "both")
         dataStore.edit {
             if (it[serverProviderKey(profileId)] != provider) {
                 it[serverProviderKey(profileId)] = provider
@@ -995,12 +997,28 @@ class SettingsStore(context: Context) {
 
     private fun transportWorkersKey(profileId: String, provider: String) = intPreferencesKey("transport_workers_${provider}_$profileId")
 
-    internal fun transportWorkers(profileId: String, provider: String): Flow<Int?> = dataStore.data.map {
-        it[transportWorkersKey(profileId, provider)]
+    val domainDnsRules: Flow<String> = dataStore.data.map { it[stringPreferencesKey("domain_dns_rules")] ?: "" }
+
+    suspend fun saveDomainDnsRules(raw: String) {
+        dataStore.edit { it[stringPreferencesKey("domain_dns_rules")] = raw.trim() }
+    }
+
+    internal fun transportWorkers(profileId: String, provider: String): Flow<Int?> = dataStore.data.map { prefs ->
+        val other = if (provider == "max") "vk" else "max"
+        prefs[transportWorkersKey(profileId, provider)]
+            ?: prefs[transportWorkersKey(profileId, other)]
     }
 
     internal suspend fun saveTransportWorkers(profileId: String, provider: String, workers: Int) {
-        dataStore.edit { it[transportWorkersKey(profileId, provider)] = workers.coerceIn(1, 100) }
+        val clamped = workers.coerceIn(1, 100)
+        dataStore.edit { prefs ->
+            prefs[transportWorkersKey(profileId, provider)] = clamped
+            // Preserve the user's chosen worker count across VK <-> MAX switches
+            // so switching providers never resets workers back to 9.
+            prefs[transportWorkersKey(profileId, "vk")] = clamped
+            prefs[transportWorkersKey(profileId, "max")] = clamped
+            prefs[WORKERS_PER_HASH] = clamped
+        }
     }
 
     suspend fun saveDirectMode(enabled: Boolean) {

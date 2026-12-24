@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -42,7 +44,7 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 	// on the operating system network, so a direct fetch can't reach it.
 	dispatcher := NewDispatcherPendingTUN(ctx, NewStats())
 	defer dispatcher.Shutdown()
-	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 32), PrioCh: make(chan []byte, 32)}
+	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 32), PrioCh: make(chan []byte, 32), OrderedCh: make(chan []byte, 32)}
 	dispatcher.Register(worker)
 	socket := filepath.Join(t.TempDir(), "http.sock")
 	if err := startTunnelFetch(ctx, dispatcher, "10.77.0.2", "", "1300", socket); err != nil {
@@ -54,6 +56,7 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 			select {
 			case packet = <-worker.SendCh:
 			case packet = <-worker.PrioCh:
+			case packet = <-worker.OrderedCh:
 			case <-ctx.Done():
 				return
 			}
@@ -106,6 +109,83 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 	if err != nil || !found || parseErr != nil || ms < 1 {
 		t.Fatalf("active HTTP ping command returned %q: %v", line, err)
 	}
+
+	proxyQuery, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyQuery.Close()
+	proxyQuery.SetDeadline(deadline)
+	if err := json.NewEncoder(proxyQuery).Encode(map[string]any{"Proxy": true}); err != nil {
+		t.Fatal(err)
+	}
+	var proxyReply tunnelFetchHeader
+	if err := json.NewDecoder(bufio.NewReader(proxyQuery)).Decode(&proxyReply); err != nil {
+		t.Fatal(err)
+	}
+	if proxyReply.Code != 200 || proxyReply.Port <= 0 || proxyReply.Token == "" {
+		t.Fatalf("unexpected proxy query reply: %+v", proxyReply)
+	}
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", proxyReply.Port)
+	unauthConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unauthConn.Close()
+	unauthConn.SetDeadline(deadline)
+	_, _ = io.WriteString(unauthConn, "CONNECT 10.77.0.1:8080 HTTP/1.1\r\nHost: 10.77.0.1:8080\r\n\r\n")
+	unauthStatus, err := bufio.NewReader(unauthConn).ReadString('\n')
+	if err != nil || !strings.Contains(unauthStatus, "407") {
+		t.Fatalf("expected 407 for unauthenticated CONNECT, got %q (%v)", unauthStatus, err)
+	}
+
+	authConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authConn.Close()
+	authConn.SetDeadline(deadline)
+	creds := base64.StdEncoding.EncodeToString([]byte("mrtt:" + proxyReply.Token))
+	_, _ = fmt.Fprintf(authConn, "CONNECT 10.77.0.1:8080 HTTP/1.1\r\nHost: 10.77.0.1:8080\r\nProxy-Authorization: Basic %s\r\n\r\n", creds)
+	br := bufio.NewReader(authConn)
+	connectStatus, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(connectStatus, "200") {
+		t.Fatalf("expected 200 for authenticated CONNECT, got %q (%v)", connectStatus, err)
+	}
+	for {
+		hdr, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr == "\r\n" {
+			break
+		}
+	}
+	_, _ = io.WriteString(authConn, "GET / HTTP/1.1\r\nHost: 10.77.0.1:8080\r\nConnection: close\r\n\r\n")
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != 200 || string(body) != "routed" {
+		t.Fatalf("unexpected tunneled CONNECT response: status=%d body=%q err=%v", resp.StatusCode, string(body), err)
+	}
+
+	// Verify JSch ProxyHTTP wire format (HTTP/1.0 CONNECT without Host header).
+	jschConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jschConn.Close()
+	jschConn.SetDeadline(deadline)
+	_, _ = fmt.Fprintf(jschConn, "CONNECT 10.77.0.1:8080 HTTP/1.0\r\nProxy-Authorization: Basic %s\r\n\r\n", creds)
+	jbr := bufio.NewReader(jschConn)
+	jStatus, err := jbr.ReadString('\n')
+	if err != nil || !strings.Contains(jStatus, "200") {
+		t.Fatalf("expected 200 for HTTP/1.0 JSch CONNECT, got %q (%v)", jStatus, err)
+	}
 }
 
 func TestDispatcherCountsPacketReadFromTUN(t *testing.T) {
@@ -115,7 +195,7 @@ func TestDispatcherCountsPacketReadFromTUN(t *testing.T) {
 	defer peer.Close()
 	dispatcher := NewDispatcherPendingTUN(ctx, NewStats())
 	defer dispatcher.Shutdown()
-	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 1), PrioCh: make(chan []byte, 1)}
+	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 1), PrioCh: make(chan []byte, 1), OrderedCh: make(chan []byte, 1)}
 	dispatcher.Register(worker)
 	dispatcher.AttachTUN(tun)
 
@@ -131,6 +211,8 @@ func TestDispatcherCountsPacketReadFromTUN(t *testing.T) {
 	case sent := <-worker.SendCh:
 		putPktBuf(sent)
 	case sent := <-worker.PrioCh:
+		putPktBuf(sent)
+	case sent := <-worker.OrderedCh:
 		putPktBuf(sent)
 	case <-ctx.Done():
 		t.Fatal("TUN packet was not dispatched")

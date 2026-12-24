@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,12 +23,24 @@ import (
 )
 
 type turnBinding struct {
-	provider    string
-	endpoint    string
-	grant       string
-	peer        string
-	callSession string
-	client      *http.Client
+	mu            sync.Mutex
+	provider      string
+	endpoint      string
+	relayEndpoint string
+	beaconURL     string
+	beaconKey     string
+	grant         string
+	altProvider   string
+	altGrant      string
+	bothMode      bool
+	peer          string
+	callSession   string
+	lastSyncKey   string
+	client        *http.Client
+	relayClient   *http.Client
+	tp                 *TurnParams
+	peerAddr           *net.UDPAddr
+	directBlockedUntil time.Time
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
@@ -35,6 +48,8 @@ type turnBinding struct {
 	requestSlot  chan struct{}
 	leases       [maxVKCallSlots]bindingLeaseCache
 	callSlots    atomic.Int32
+	vkCallSlots  atomic.Int32
+	maxCallSlots atomic.Int32
 	workers      bindingClientBudget
 	allocateOnce sync.Once
 	allocateTick <-chan time.Time
@@ -65,7 +80,7 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 	}
 	parsed, err := url.Parse(endpoint)
 	secret, decodeErr := base64.RawURLEncoding.Strict().DecodeString(grant)
-	if (provider != "vk" && provider != "max") || err != nil ||
+	if (provider != "vk" && provider != "max" && provider != "ok") || err != nil ||
 		parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
 		parsed.Path != "/api/turn-binding" || parsed.RawQuery != "" || parsed.Fragment != "" ||
 		decodeErr != nil || len(secret) != 32 || peer == "" {
@@ -115,16 +130,179 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		// A stall past it restarts MDTT (noteResult) within the start window.
 		client.Timeout = 45 * time.Second
 	}
+	altProvider := os.Getenv("MRTT_BINDING_ALT_PROVIDER")
+	altGrant := os.Getenv("MRTT_BINDING_ALT_GRANT")
+	os.Unsetenv("MRTT_BINDING_ALT_GRANT")
+	if altProvider != "" && altGrant != "" && (altProvider == "vk" || altProvider == "max" || altProvider == "ok") && altProvider != provider {
+		if altSecret, decErr := base64.RawURLEncoding.Strict().DecodeString(altGrant); decErr != nil || len(altSecret) != 32 {
+			altProvider, altGrant = "", ""
+		}
+	} else {
+		altProvider, altGrant = "", ""
+	}
+	bothMode := os.Getenv("MRTT_BINDING_BOTH") == "1" && altGrant != "" && isDualBindingProviderPair(provider, altProvider)
 	var callSession string
-	if provider == "vk" {
+	if provider == "vk" || altProvider == "vk" || provider == "ok" || altProvider == "ok" {
 		var id [16]byte
 		if _, err := rand.Read(id[:]); err != nil {
 			return nil, err
 		}
 		callSession = base64.RawURLEncoding.EncodeToString(id[:])
 	}
-	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, callSession: callSession, client: client, dns: dns,
-		requestSlot: make(chan struct{}, 1)}, nil
+	var relayEndpoint string
+	var relayClient *http.Client
+	if rawRelay := strings.TrimSpace(os.Getenv("MRTT_BINDING_RELAY_URL")); rawRelay != "" {
+		if rp, rErr := url.Parse(rawRelay); rErr == nil && rp.Scheme == "https" && rp.Hostname() != "" && rp.User == nil {
+			relayEndpoint = rawRelay
+			relayClient = &http.Client{
+				Timeout:       15 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}
+		}
+	}
+	beaconURL := strings.TrimSpace(os.Getenv("MRTT_BEACON_URL"))
+	beaconKey := strings.TrimSpace(os.Getenv("MRTT_BEACON_KEY"))
+	return &turnBinding{
+		provider: provider, endpoint: endpoint, relayEndpoint: relayEndpoint,
+		beaconURL: beaconURL, beaconKey: beaconKey, grant: grant,
+		altProvider: altProvider, altGrant: altGrant, bothMode: bothMode,
+		peer: peer, callSession: callSession, client: client, relayClient: relayClient, dns: dns,
+		requestSlot: make(chan struct{}, 4),
+	}, nil
+}
+
+func (b *turnBinding) currentProvider() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.provider
+}
+
+func isDualBindingProviderPair(provider, alternate string) bool {
+	return provider == "vk" && alternate == "max" || provider == "max" && alternate == "vk"
+}
+
+func (b *turnBinding) isBothMode() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.bothMode && b.altGrant != "" && isDualBindingProviderPair(b.provider, b.altProvider)
+}
+
+func (b *turnBinding) currentCallSession() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.callSession
+}
+
+func (b *turnBinding) slotTarget(slot int) (reqProvider string, callSlot int, callSession string) {
+	b.mu.Lock()
+	prov := b.provider
+	both := b.bothMode && b.altGrant != "" && isDualBindingProviderPair(prov, b.altProvider)
+	session := b.callSession
+	b.mu.Unlock()
+
+	if both {
+		if slot%2 == 0 {
+			reqProvider = "vk"
+			callSlot = slot / 2
+			if limit := int(b.vkCallSlots.Load()); limit > 0 && callSlot >= limit {
+				callSlot = callSlot % limit
+			}
+			callSession = session
+		} else {
+			reqProvider = "max"
+			callSlot = slot / 2
+			if limit := int(b.maxCallSlots.Load()); limit > 0 && callSlot >= limit {
+				callSlot = callSlot % limit
+			}
+			callSession = ""
+		}
+		return reqProvider, callSlot, callSession
+	}
+	reqProvider = prov
+	callSlot = slot
+	if limit := int(b.callSlots.Load()); limit > 0 && callSlot >= limit {
+		callSlot = 0
+	}
+	if reqProvider == "vk" || reqProvider == "ok" {
+		callSession = session
+	}
+	return reqProvider, callSlot, callSession
+}
+
+func (b *turnBinding) applyServerSync(actualProvider, defaultProvider string, boundProviders []string) {
+	target := defaultProvider
+	if target != "vk" && target != "max" && target != "ok" && target != "both" {
+		target = actualProvider
+	}
+	var switched bool
+	var emitLine string
+
+	b.mu.Lock()
+	if target == "both" && b.altGrant != "" && isDualBindingProviderPair(b.provider, b.altProvider) {
+		if !b.bothMode {
+			b.bothMode = true
+			switched = true
+		}
+		if b.callSession == "" {
+			var id [16]byte
+			if _, err := rand.Read(id[:]); err == nil {
+				b.callSession = base64.RawURLEncoding.EncodeToString(id[:])
+			}
+		}
+	} else if target == "both" {
+		if b.bothMode {
+			b.bothMode = false
+			switched = true
+		}
+	} else if target == "vk" || target == "max" || target == "ok" {
+		if b.bothMode {
+			b.bothMode = false
+			switched = true
+		}
+		if target == b.altProvider && b.altGrant != "" {
+			b.provider, b.altProvider = b.altProvider, b.provider
+			b.grant, b.altGrant = b.altGrant, b.grant
+			if (b.provider == "vk" || b.provider == "ok") && b.callSession == "" {
+				var id [16]byte
+				if _, err := rand.Read(id[:]); err == nil {
+					b.callSession = base64.RawURLEncoding.EncodeToString(id[:])
+				}
+			}
+			switched = true
+		}
+	}
+	if target == "vk" || target == "max" || target == "ok" || target == "both" {
+		var cleanBound []string
+		for _, p := range boundProviders {
+			if p == "vk" || p == "max" || p == "ok" {
+				cleanBound = append(cleanBound, p)
+			}
+		}
+		boundCSV := strings.Join(cleanBound, ",")
+		syncKey := target + "|" + boundCSV
+		if syncKey != b.lastSyncKey {
+			b.lastSyncKey = syncKey
+			emitLine = "MRTT_BINDING_SYNC|" + syncKey
+		}
+	}
+	b.mu.Unlock()
+
+	if switched {
+		for i := range b.leases {
+			b.leases[i].mu.Lock()
+			b.leases[i].reuseUntil = time.Time{}
+			b.leases[i].refreshUntil = time.Time{}
+			b.leases[i].mu.Unlock()
+		}
+		label := strings.ToUpper(target)
+		if target == "both" {
+			label = "VK + MAX"
+		}
+		fmt.Printf("[СИНК] Сервер переключил транспорт на %s (ссылка остаётся прежней)\n", label)
+	}
+	if emitLine != "" {
+		fmt.Println(emitLine)
+	}
 }
 
 // warmUp raises the DNS tunnel ahead of time, so its setup is not counted as
@@ -143,7 +321,7 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 
 func (b *turnBinding) allocateGate(ctx context.Context) <-chan time.Time {
 	b.allocateOnce.Do(func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
+		ticker := time.NewTicker(20 * time.Millisecond)
 		b.allocateTick = ticker.C
 		go func() {
 			<-ctx.Done()
@@ -169,7 +347,7 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 			return "", "", nil, ctx.Err()
 		}
 	}
-	if slot >= int(b.callSlots.Load()) {
+	if !b.isBothMode() && slot >= int(b.callSlots.Load()) {
 		slot = 0
 	}
 	cache := &b.leases[slot]
@@ -198,86 +376,142 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		if errors.Is(requestErr, errBindingBusy) {
 			cache.busyUntil = time.Now().Add(3 * time.Second)
 			cache.busyErr = requestErr
+			return
 		}
 		if fresh {
 			cache.refreshUntil = time.Now().Add(15 * time.Second)
 			cache.refreshErr = requestErr
 		}
 	}()
+	reqProvider, callSlot, callSession := b.slotTarget(slot)
 	report := b.workers.report(false)
-	report.CallSlot = slot
-	report.CallSession = b.callSession
-	resp, err := b.request(ctx, report)
-	if err != nil {
-		var startErr *mdttStartError
-		if errors.As(err, &startErr) {
-			// Причина (MDTT не поднялся: домен/NS, DNS-серверы) видна в логе,
-			// а не только общая фраза про TLS.
-			return "", "", nil, fmt.Errorf("сервер не выдал TURN: туннель MDTT не поднялся (%v)", startErr.err)
-		}
-		if b.dns != nil {
-			return "", "", nil, errors.New("сервер не выдал TURN через MDTT или не прошёл проверку TLS")
-		}
-		return "", "", nil, errors.New("сервер привязки TURN недоступен или не прошёл проверку TLS")
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return "", "", nil, errors.New("на сервере к этому конфигу не привязан аккаунт " + strings.ToUpper(b.provider) +
-			": выберите его в настройках конфига на экране сервера")
-	case http.StatusConflict:
-		if b.provider == "max" {
-			return "", "", nil, errors.New("MAX отклонил сессию привязки: владелец сервера должен заново привязать аккаунт")
-		}
-		return "", "", nil, errors.New("сессия серверной привязки недоступна")
-	case http.StatusBadGateway:
-		if b.provider == "vk" {
-			return "", "", nil, vkBindingRefusal(resp.Header.Get("MRTT-VK-Stage"))
-		}
-		if b.provider == "max" {
-			switch resp.Header.Get("MRTT-MAX-Stage") {
-			case "socket":
-				return "", "", nil, errors.New("MAX: выход с VPS к WebSocket MAX недоступен")
-			case "init":
-				return "", "", nil, errors.New("MAX: не ответил на инициализацию сессии (INIT)")
-			case "login":
-				return "", "", nil, errors.New("MAX: не удалось восстановить сессию (LOGIN)")
-			case "call-token":
-				return "", "", nil, errors.New("MAX: не выдал токен звонка (158)")
-			case "calls-login":
-				return "", "", nil, errors.New("MAX: токен звонка получен, но вход в Calls не удался")
-			case "authorization":
-				return "", "", nil, errors.New("MAX: сервер не смог авторизовать сессию звонков")
-			case "call":
-				return "", "", nil, errors.New("MAX: сервер не смог создать звонок в привязанной группе")
-			case "call-missing":
-				return "", "", nil, errors.New("MAX: звонок недоступен, сервер не смог восстановить его")
-			case "turn":
-				return "", "", nil, errors.New("MAX: сервер не получил пригодные параметры TURN")
+	report.Provider = reqProvider
+	report.CallSlot = callSlot
+	report.CallSession = callSession
+	var raw []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", "", nil, ctx.Err()
+			case <-time.After(400 * time.Millisecond):
 			}
 		}
-		return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ (HTTP 502)")
-	case http.StatusTooManyRequests:
-		return "", "", nil, fmt.Errorf("%w (HTTP 429)", errBindingBusy)
-	case http.StatusServiceUnavailable:
-		return "", "", nil, fmt.Errorf("%w (HTTP 503)", errBindingBusy)
-	default:
-		return "", "", nil, fmt.Errorf("сервер привязки не выдал TURN-доступ (HTTP %d)", resp.StatusCode)
+		resp, err := b.request(ctx, report)
+		if err != nil {
+			if attempt == 0 {
+				continue
+			}
+			var startErr *mdttStartError
+			if errors.As(err, &startErr) {
+				// Причина (MDTT не поднялся: домен/NS, DNS-серверы) видна в логе,
+				// а не только общая фраза про TLS.
+				return "", "", nil, fmt.Errorf("сервер не выдал TURN: туннель MDTT не поднялся (%v)", startErr.err)
+			}
+			if b.dns != nil {
+				return "", "", nil, errors.New("сервер не выдал TURN через MDTT или не прошёл проверку TLS")
+			}
+			return "", "", nil, errors.New("сервер привязки TURN недоступен или не прошёл проверку TLS")
+		}
+		statusCode := resp.StatusCode
+		vkStage := resp.Header.Get("MRTT-VK-Stage")
+		maxStage := resp.Header.Get("MRTT-MAX-Stage")
+		okStage := resp.Header.Get("MRTT-OK-Stage")
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
+		_ = resp.Body.Close()
+
+		if statusCode == http.StatusOK && readErr == nil && len(bodyBytes) > 0 {
+			raw = bodyBytes
+			break
+		}
+		transient := statusCode == http.StatusOK && (readErr != nil || len(bodyBytes) == 0)
+		if transient && attempt == 0 {
+			continue
+		}
+		switch statusCode {
+		case http.StatusOK:
+			// Пустой ответ при плановом обновлении не должен сбрасывать живой кэш.
+			if fresh {
+				cache.mu.Lock()
+				cached := cache.recent
+				cache.mu.Unlock()
+				if cached.User != "" && cached.Pass != "" && len(cached.TurnURLs) > 0 {
+					return cached.User, cached.Pass, cloneStringSlice(cached.TurnURLs), nil
+				}
+			}
+			return "", "", nil, fmt.Errorf("%w (пустой ответ сервера привязки)", errBindingBusy)
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return "", "", nil, errors.New("на сервере к этому конфигу не привязан аккаунт " + strings.ToUpper(reqProvider) +
+				": выберите его в настройках конфига на экране сервера")
+		case http.StatusConflict:
+			if reqProvider == "max" {
+				return "", "", nil, errors.New("MAX отклонил сессию привязки: владелец сервера должен заново привязать аккаунт")
+			}
+			return "", "", nil, errors.New("сессия серверной привязки недоступна")
+		case http.StatusBadGateway:
+			if reqProvider == "vk" {
+				return "", "", nil, vkBindingRefusal(vkStage)
+			}
+			if reqProvider == "max" {
+				switch maxStage {
+				case "socket":
+					return "", "", nil, errors.New("MAX: выход с VPS к WebSocket MAX недоступен")
+				case "init":
+					return "", "", nil, errors.New("MAX: не ответил на инициализацию сессии (INIT)")
+				case "login":
+					return "", "", nil, errors.New("MAX: не удалось восстановить сессию (LOGIN)")
+				case "call-token":
+					return "", "", nil, errors.New("MAX: не выдал токен звонка (158)")
+				case "calls-login":
+					return "", "", nil, errors.New("MAX: токен звонка получен, но вход в Calls не удался")
+				case "authorization":
+					return "", "", nil, errors.New("MAX: сервер не смог авторизовать сессию звонков")
+				case "call":
+					return "", "", nil, errors.New("MAX: сервер не смог создать звонок в привязанной группе")
+				case "call-missing":
+					return "", "", nil, errors.New("MAX: звонок недоступен, сервер не смог восстановить его")
+				case "turn":
+					return "", "", nil, errors.New("MAX: сервер не получил пригодные параметры TURN")
+				}
+			}
+			if reqProvider == "ok" {
+				switch okStage {
+				case "call-token":
+					return "", "", nil, errors.New("OK (Beta): не удалось получить call-токен (войдите в OK заново)")
+				case "calls-login":
+					return "", "", nil, errors.New("OK (Beta): не удалось авторизоваться в Calls API")
+				case "start-call":
+					return "", "", nil, errors.New("OK (Beta): не удалось создать звонок в Одноклассниках")
+				case "turn":
+					return "", "", nil, errors.New("OK (Beta): сервер не получил параметры TURN")
+				default:
+					return "", "", nil, errors.New("OK (Beta): сервер привязки не смог выдать TURN (HTTP 502)")
+				}
+			}
+			return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ (HTTP 502)")
+		case http.StatusTooManyRequests:
+			return "", "", nil, fmt.Errorf("%w (HTTP 429)", errBindingBusy)
+		case http.StatusServiceUnavailable:
+			return "", "", nil, fmt.Errorf("%w (HTTP 503)", errBindingBusy)
+		default:
+			return "", "", nil, fmt.Errorf("сервер привязки не выдал TURN-доступ (HTTP %d)", statusCode)
+		}
 	}
 	var result struct {
-		Username      string   `json:"username"`
-		Password      string   `json:"password"`
-		URLs          []string `json:"urls"`
-		ExpiresAt     int64    `json:"expires_at"`
-		FairWorkers   int      `json:"fair_workers"`
-		VKCallSlots   int32    `json:"vk_call_slots"`
-		MAXLeaseSlots int32    `json:"max_lease_slots"`
-		DNSDomain     string   `json:"dns_domain"`
+		Username        string   `json:"username"`
+		Password        string   `json:"password"`
+		URLs            []string `json:"urls"`
+		ExpiresAt       int64    `json:"expires_at"`
+		FairWorkers     int      `json:"fair_workers"`
+		VKCallSlots     int32    `json:"vk_call_slots"`
+		MAXLeaseSlots   int32    `json:"max_lease_slots"`
+		DNSDomain       string   `json:"dns_domain"`
+		Provider        string   `json:"provider"`
+		DefaultProvider string   `json:"default_provider"`
+		BoundProviders  []string `json:"bound_providers"`
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
-	if err != nil || len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
-		return "", "", nil, errors.New("неверный ответ сервера привязки TURN")
+	if len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
+		return "", "", nil, fmt.Errorf("%w (повреждённый ответ сервера привязки)", errBindingBusy)
 	}
 	now := time.Now().Unix()
 	urls := normalizeTurnURLs(result.URLs)
@@ -286,11 +520,24 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		result.ExpiresAt <= now+10 || result.ExpiresAt > now+600 {
 		return "", "", nil, errors.New("сервер выдал неполный или просроченный TURN-доступ")
 	}
-	if b.provider == "vk" {
-		b.callSlots.Store(max(1, result.VKCallSlots))
+	b.applyServerSync(result.Provider, result.DefaultProvider, result.BoundProviders)
+	usedProv := result.Provider
+	if usedProv != "vk" && usedProv != "max" && usedProv != "ok" {
+		usedProv = reqProvider
 	}
-	if b.provider == "max" {
-		b.callSlots.Store(max(1, result.MAXLeaseSlots))
+	if usedProv == "vk" || usedProv == "ok" {
+		slots := max(1, result.VKCallSlots)
+		b.vkCallSlots.Store(slots)
+		if !b.isBothMode() {
+			b.callSlots.Store(slots)
+		}
+	}
+	if usedProv == "max" {
+		slots := max(1, result.MAXLeaseSlots)
+		b.maxCallSlots.Store(slots)
+		if !b.isBothMode() {
+			b.callSlots.Store(slots)
+		}
 		b.workers.apply(result.FairWorkers)
 	}
 	if b.dns != nil {
@@ -313,6 +560,13 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	return result.Username, result.Password, urls, nil
 }
 
+func (b *turnBinding) setTunnelParams(tp *TurnParams, peer *net.UDPAddr) {
+	b.mu.Lock()
+	b.tp = tp
+	b.peerAddr = peer
+	b.mu.Unlock()
+}
+
 func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest) (*http.Response, error) {
 	endpoint := b.endpoint
 	if b.dns != nil && payload.Only {
@@ -332,15 +586,74 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 		}
 		endpoint = viaDNS
 	}
-	payload.Provider, payload.Peer = b.provider, b.peer
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
+	b.mu.Lock()
+	var grant string
+	if payload.Provider != "" && payload.Provider == b.altProvider && b.altGrant != "" {
+		grant = b.altGrant
+		payload.AltProvider, payload.AltGrant = b.provider, b.grant
+	} else {
+		payload.Provider = b.provider
+		grant = b.grant
+		payload.AltProvider, payload.AltGrant = b.altProvider, b.altGrant
 	}
-	req.Header.Set("Authorization", "Bearer "+b.grant)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	payload.Peer = b.peer
+	hasBootstrap := b.tp != nil && b.peerAddr != nil
+	skipDirect := b.dns == nil && (hasBootstrap || b.relayEndpoint != "") && time.Now().Before(b.directBlockedUntil)
+	b.mu.Unlock()
+	body, _ := json.Marshal(payload)
+
+	var resp *http.Response
+	var err error
+	if skipDirect {
+		err = errors.New("direct HTTPS skipped (recently blocked)")
+	} else {
+		reqCtx := ctx
+		var directCancel context.CancelFunc
+		if b.dns == nil && (hasBootstrap || b.relayEndpoint != "") {
+			// Short direct HTTPS probe so whitelist networks fail over quickly
+			// to Yandex Beacon / VK Teams TURN bootstrap (or relay) without MDTT.
+			reqCtx, directCancel = context.WithTimeout(ctx, 2500*time.Millisecond)
+		}
+		var req *http.Request
+		req, err = http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			if directCancel != nil {
+				directCancel()
+			}
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+grant)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = b.client.Do(req)
+		if directCancel != nil {
+			directCancel()
+		}
+	}
+	// Fallback 1: optional HTTPS relay URL if configured.
+	if err != nil && b.dns == nil && b.relayEndpoint != "" && b.relayClient != nil && ctx.Err() == nil {
+		if relayReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, b.relayEndpoint, bytes.NewReader(body)); rErr == nil {
+			relayReq.Header.Set("Authorization", "Bearer "+grant)
+			relayReq.Header.Set("Content-Type", "application/json")
+			if rResp, rDoErr := b.relayClient.Do(relayReq); rDoErr == nil {
+				b.mu.Lock()
+				b.directBlockedUntil = time.Now().Add(3 * time.Minute)
+				b.mu.Unlock()
+				return rResp, nil
+			}
+		}
+	}
+	// Fallback 2 (zero-config, free, no MDTT, no domains/registrations):
+	// race Yandex Beacon, Direct UDP RTP-obfs (:56000) and anonymous VK Teams TURN (:56000).
+	if err != nil && b.dns == nil && hasBootstrap && ctx.Err() == nil {
+		bResp, bErr := b.requestViaBootstrapCascade(ctx, grant, body)
+		if bErr == nil {
+			b.mu.Lock()
+			b.directBlockedUntil = time.Now().Add(3 * time.Minute)
+			b.mu.Unlock()
+			return bResp, nil
+		}
+		fmt.Printf("[TURN] Резервный bootstrap (без MDTT) не удался: %v\n", bErr)
+	}
 	if b.dns != nil && ctx.Err() == nil {
 		if err != nil {
 			b.dns.noteResult(endpoint, err) // сетевой отказ: туннель под подозрением

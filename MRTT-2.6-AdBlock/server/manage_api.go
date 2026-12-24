@@ -536,4 +536,12 @@ func registerManageAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/local-proxy", handleAdminLocalProxy)
 	mux.HandleFunc("/admin/local-proxy/delete", handleAdminLocalProxyDelete)
 	mux.HandleFunc("/admin/local-proxy/activate", handleAdminLocalProxyActivate)
+	mux.HandleFunc("/admin/yandex-beacon", handleAdminYandexBeacon)
+	mux.HandleFunc("/admin/yandex-beacon/connect", handleAdminYandexBeaconConnect)
+	mux.HandleFunc("/admin/yandex-beacon/rotate", handleAdminYandexBeaconRotate)
+	mux.HandleFunc("/admin/yandex-beacon/disconnect", handleAdminYandexBeaconDisconnect)
+	mux.HandleFunc("/admin/monitoring", handleAdminMonitoring)
+	mux.HandleFunc("/admin/logs", handleAdminLogs)
+	mux.HandleFunc("/admin/logs/toggle", handleAdminLogsToggle)
+	mux.HandleFunc("/admin/logs/clear", handleAdminLogsClear)
 }

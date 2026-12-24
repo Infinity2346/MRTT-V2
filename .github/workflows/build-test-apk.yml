@@ -135,6 +135,13 @@ jobs:
             "KEY_PASSWORD=$KEY_PASSWORD" \
             "EXPECTED_SIGNER_SHA256=$expected_signer_hex" > MRTT-2.6-AdBlock/local.properties
 
+      - name: Build native llama-server for local GGUF inference (Qwen3 0.6B)
+        working-directory: MRTT-2.6-AdBlock
+        shell: bash
+        run: |
+          chmod +x scripts/build-llama.sh
+          bash scripts/build-llama.sh
+
       - name: Run Android unit tests & assemble signed release APKs
         working-directory: MRTT-2.6-AdBlock
         shell: bash

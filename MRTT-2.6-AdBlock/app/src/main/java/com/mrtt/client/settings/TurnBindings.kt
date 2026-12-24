@@ -25,20 +25,49 @@ internal class TurnBindingConfig private constructor(
     /** DNS-туннель до сервера привязки, когда VPS напрямую недоступен (белые списки). */
     val dnsDomain: String = "",
     val dnsKey: String = "",
+    /** Опциональный HTTPS-релей в белом списке (например Yandex Cloud / RU-прокси) для работы без MDTT. */
+    val relayUrl: String = "",
+    /** Публичная ссылка зашифрованного Яндекс Маяка (белые списки без MDTT). */
+    val beaconUrl: String = "",
+    /** 32-байтный ключ AES-256-GCM расшифровки Яндекс Маяка. */
+    val beaconKey: String = "",
 ) {
     fun workerCount(requested: Int): Int = requested.coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
-    val label: String get() = if (provider == "max") "Серверная привязка MAX" else "Серверная привязка VK"
+    val label: String
+        get() = when (provider) {
+            "max" -> "Серверная привязка MAX"
+            "ok" -> "Серверная привязка OK (Beta)"
+            "both" -> "Серверная привязка VK + MAX"
+            else -> "Серверная привязка VK"
+        }
 
     val hasDnsTunnel: Boolean get() = dnsDomain.isNotEmpty() && dnsKey.isNotEmpty()
 
-    fun withDnsDomain(domain: String) = TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, domain, dnsKey)
+    fun withDnsDomain(domain: String) = TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, domain, dnsKey, relayUrl, beaconUrl, beaconKey)
 
     /** [nativeLibraryDir] — где лежит клиент DNS-туннеля (libmdtt.so). */
-    fun applyTo(environment: MutableMap<String, String>, nativeLibraryDir: String) {
+    fun applyTo(
+        environment: MutableMap<String, String>,
+        nativeLibraryDir: String,
+        alt: TurnBindingConfig? = null,
+        bothMode: Boolean = false,
+    ) {
         environment["MRTT_BINDING_PROVIDER"] = provider
         environment["MRTT_BINDING_URL"] = endpoint
         environment["MRTT_BINDING_GRANT"] = grant
+        if (alt != null && alt.provider != provider && alt.grant.isNotEmpty()) {
+            environment["MRTT_BINDING_ALT_PROVIDER"] = alt.provider
+            environment["MRTT_BINDING_ALT_GRANT"] = alt.grant
+            if (bothMode) {
+                environment["MRTT_BINDING_BOTH"] = "1"
+            }
+        }
         if (pin.isNotEmpty()) environment["MRTT_BINDING_PIN"] = pin
+        if (relayUrl.isNotEmpty()) environment["MRTT_BINDING_RELAY_URL"] = relayUrl
+        if (beaconUrl.isNotEmpty() && beaconKey.isNotEmpty()) {
+            environment["MRTT_BEACON_URL"] = beaconUrl
+            environment["MRTT_BEACON_KEY"] = beaconKey
+        }
         if (dnsDomain.isNotEmpty() && dnsKey.isNotEmpty()) {
             environment["MRTT_BINDING_DNS_DOMAIN"] = dnsDomain
             environment["MRTT_BINDING_DNS_KEY"] = dnsKey
@@ -47,7 +76,12 @@ internal class TurnBindingConfig private constructor(
     }
 
     fun encode(): String = JSONObject().put("provider", provider).put("peer", peer).put("url", endpoint)
-        .put("grant", grant).put("workers", workers).put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey).toString()
+        .put("grant", grant).put("workers", workers).put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey)
+        .apply {
+            if (relayUrl.isNotEmpty()) put("relay", relayUrl)
+            if (beaconUrl.isNotEmpty()) put("burl", beaconUrl)
+            if (beaconKey.isNotEmpty()) put("bk", beaconKey)
+        }.toString()
 
     companion object {
         val DNS_DOMAIN = Regex("""([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}""")
@@ -63,10 +97,13 @@ internal class TurnBindingConfig private constructor(
             val pin = json.optString("pin")
             val dnsDomain = json.optString("dns")
             val dnsKey = json.optString("dk")
+            val relayUrl = json.optString("relay").takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
+            val beaconUrl = json.optString("burl").takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
+            val beaconKey = json.optString("bk").takeIf { it.matches(Regex("[A-Za-z0-9_-]{43}")) }.orEmpty()
             val url = URI(endpoint)
             val target = URI("udp://$peer")
             require(
-                provider in listOf("vk", "max") && workers in 1..100 &&
+                provider in listOf("vk", "max", "ok") && workers in 1..100 &&
                     target.host != null && target.port in 1..65535 && target.rawUserInfo == null &&
                     target.rawPath.isNullOrEmpty() && target.rawQuery == null && target.rawFragment == null &&
                     url.scheme == "https" && url.host != null && url.rawUserInfo == null &&
@@ -76,10 +113,16 @@ internal class TurnBindingConfig private constructor(
                     (dnsDomain.isEmpty() || dnsDomain.length <= 120 && dnsDomain.matches(DNS_DOMAIN) &&
                         dnsKey.matches(Regex("[A-Za-z0-9+/=_-]{16,128}")))
             )
-            return TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, dnsDomain, dnsKey)
+            return TurnBindingConfig(provider, peer, endpoint, grant, workers, pin, dnsDomain, dnsKey, relayUrl, beaconUrl, beaconKey)
         }
     }
 }
+
+private fun hasVkAndMax(providers: Iterable<String>): Boolean =
+    providers.any { it == "vk" } && providers.any { it == "max" }
+
+private fun dualBindingProviders(providers: Iterable<String>): List<String> =
+    providers.filter { it == "vk" || it == "max" }.distinct().sortedBy { if (it == "vk") 0 else 1 }
 
 internal data class ProfileTurnBindings(
     val selected: String,
@@ -90,12 +133,24 @@ internal data class ProfileTurnBindings(
     val derivedProviders: Set<String>? = emptySet(),
 ) {
     init {
-        require(grants.size in 1..2 && grants.map { it.provider }.distinct().size == grants.size)
-        require(grants.any { it.provider == selected } && grants.map { it.peer }.distinct().size == 1)
+        require(grants.size in 1..3 && grants.map { it.provider }.distinct().size == grants.size)
+        require(
+            (selected == "both" && hasVkAndMax(grants.map { it.provider })) ||
+                (selected != "both" && grants.any { it.provider == selected })
+        )
+        require(grants.map { it.peer }.distinct().size == 1)
         require(derivedProviders.orEmpty().all { provider -> grants.any { it.provider == provider } })
     }
 
-    val active: TurnBindingConfig get() = grants.first { it.provider == selected }
+    val active: TurnBindingConfig
+        get() = if (selected == "both") {
+            grants.firstOrNull { it.provider == "vk" } ?: grants.first()
+        } else {
+            grants.first { it.provider == selected }
+        }
+
+    fun supportsProvider(provider: String): Boolean =
+        if (provider == "both") hasVkAndMax(grants.map { it.provider }) else grants.any { it.provider == provider }
 
     fun encode(): String = JSONObject().put("selected", selected)
         .put("bindings", JSONArray(grants.map { JSONObject(it.encode()) })).put("default_tunnel", defaultTunnel)
@@ -120,15 +175,35 @@ internal data class ProfileTurnBindings(
         val fresh = checkNotNull(deriveProfileBindings(updated, active.peer, selected))
         val prevBound = serverAccessBoundProviders(previous.serverAccess)
         val nextBound = serverAccessBoundProviders(updated.serverAccess)
-        val nextServerSelected = if (nextBound != null && nextBound.isEmpty() && prevBound != nextBound &&
-            grants.all { it.provider in managed }) {
-            false
-        } else {
-            serverSelected
+        val allManaged = grants.all { it.provider in managed }
+        val nextServerSelected = when {
+            nextBound != null && nextBound.isEmpty() && prevBound != nextBound && allManaged -> false
+            nextBound != null && nextBound.isNotEmpty() && (prevBound == null || prevBound.isEmpty()) && allManaged -> true
+            else -> serverSelected
         }
-        return copy(serverSelected = nextServerSelected, derivedProviders = managed, grants = grants.map { saved ->
+        val nextProv = runCatching { JSONObject(updated.serverAccess).optString("prov") }.getOrNull()
+            ?.takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }
+            ?.takeIf { candidate ->
+                nextBound == null ||
+                    (candidate == "both" && hasVkAndMax(nextBound.orEmpty())) ||
+                    (candidate != "both" && candidate in nextBound.orEmpty())
+            }
+            ?: nextBound?.sortedBy { if (it == "vk") 0 else 1 }?.firstOrNull()
+        val updatedGrants = grants.map { saved ->
             if (saved.provider in managed) fresh.grants.first { it.provider == saved.provider } else saved
-        })
+        }
+        val nextSelected = if (nextServerSelected && nextProv != null &&
+            (if (nextProv == "both") hasVkAndMax(updatedGrants.map { it.provider }) else updatedGrants.any { it.provider == nextProv })) {
+            nextProv
+        } else {
+            selected
+        }
+        return copy(
+            selected = nextSelected,
+            serverSelected = nextServerSelected,
+            derivedProviders = managed,
+            grants = updatedGrants,
+        )
     }
 
     companion object {
@@ -140,7 +215,7 @@ internal data class ProfileTurnBindings(
                 val single = TurnBindingConfig.parse(text)
                 return ProfileTurnBindings(single.provider, listOf(single))
             }
-            require(entries.length() in 1..2)
+            require(entries.length() in 1..3)
             val derived = json.optJSONArray("derived_providers")?.let { items ->
                 (0 until items.length()).mapTo(mutableSetOf()) { items.getString(it) }
             }
@@ -161,13 +236,21 @@ private fun deriveProfileBindings(profile: ConnectionProfile, peer: String, prov
         ?: error("Обновите ссылку профиля: для серверной привязки нужен отпечаток сертификата.")
     val dnsDomain = access.optString("dns")
     val dnsKey = access.optString("dk")
-    val grants = listOf("vk", "max").map { id ->
+    val relayUrl = access.optString("relay")
+    val beaconUrl = access.optString("burl")
+    val beaconKey = access.optString("bk")
+    val grants = listOf("vk", "max", "ok").map { id ->
         TurnBindingConfig.parse(JSONObject().put("provider", id).put("peer", peer)
             .put("url", "https://$address:$apiPort/api/turn-binding").put("grant", bindingKey(id, password))
             .put("workers", if (id == "max") PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
-            .put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey).toString())
+            .put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey)
+            .apply {
+                if (relayUrl.isNotBlank()) put("relay", relayUrl)
+                if (beaconUrl.isNotBlank()) put("burl", beaconUrl)
+                if (beaconKey.isNotBlank()) put("bk", beaconKey)
+            }.toString())
     }
-    return ProfileTurnBindings(provider, grants, serverSelected = false, derivedProviders = setOf("vk", "max"))
+    return ProfileTurnBindings(provider, grants, serverSelected = false, derivedProviders = setOf("vk", "max", "ok"))
 }
 
 /**
@@ -182,7 +265,7 @@ internal fun serverAccessBoundProviders(serverAccess: String): Set<String>? {
     return buildSet {
         for (i in 0 until array.length()) {
             when (val item = array.optString(i)) {
-                "vk", "max" -> add(item)
+                "vk", "max", "ok" -> add(item)
             }
         }
     }
@@ -192,11 +275,13 @@ internal fun serverAccessBoundProviders(serverAccess: String): Set<String>? {
 internal fun shouldAutoSelectServerBinding(serverAccess: String): Boolean {
     if (serverAccess.isBlank()) return false
     val access = runCatching { JSONObject(serverAccess) }.getOrNull() ?: return false
-    if (access.optString("dk").isBlank()) return false
+    // Серверная привязка работает и по прямому pinned HTTPS (без MDTT), и через MDTT.
+    if (!access.optString("pin").startsWith("sha256/")) return false
+    if (access.optInt("auto", 0) == 1) return true
     val bound = serverAccessBoundProviders(serverAccess)
     if (bound != null) return bound.isNotEmpty()
     // Старые ссылки без "bound": включаем привязку только если сервер явно указал сервис по умолчанию.
-    return access.optString("prov").let { it == "vk" || it == "max" }
+    return access.optString("prov").let { it == "vk" || it == "max" || it == "ok" || it == "both" }
 }
 
 /**
@@ -215,17 +300,23 @@ internal fun displayBoundProviders(serverAccess: String, stored: ProfileTurnBind
         explicitGrants.isNotEmpty() -> explicitGrants
         stored != null && stored.serverSelected -> {
             val prov = runCatching { JSONObject(serverAccess).optString("prov") }.getOrNull()
-                ?.takeIf { it == "vk" || it == "max" }
+                ?.takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }
             when {
+                prov == "both" -> dualBindingProviders(stored.grants.map { it.provider }).ifEmpty { listOf("vk", "max") }
                 prov != null -> listOf(prov)
                 stored.derivedProviders == null -> stored.grants.map { it.provider }
+                stored.selected == "both" -> dualBindingProviders(stored.grants.map { it.provider }).ifEmpty { listOf("vk", "max") }
                 else -> listOf(stored.selected)
             }
         }
         else -> emptyList()
     }
-    return providers.distinct().sortedBy { if (it == "vk") 0 else 1 }
+    return providers.distinct().sortedBy { when (it) { "vk" -> 0; "max" -> 1; "ok" -> 2; else -> 3 } }
 }
+
+/** An explicit own-account choice must survive server-access refreshes. */
+internal fun shouldAdoptServerProvider(options: ProfileTurnBindings?): Boolean =
+    options == null || options.serverSelected
 
 internal class TurnBindings(context: Context) {
     private val app = context.applicationContext
@@ -258,14 +349,41 @@ internal class TurnBindings(context: Context) {
         val saved = storedOptions(profileId, peer)
         val provider = settings.transportProvider(profileId).first() ?: saved?.selected ?: "vk"
         if (saved?.serverSelected == true) {
-            return checkNotNull(saved.grants.firstOrNull { it.provider == provider }) {
-                "В этом профиле нет серверного доступа ${provider.uppercase()}."
-            }.also {
+            val chosen = if (provider == "both") {
+                saved.grants.firstOrNull { it.provider == "vk" } ?: saved.active
+            } else {
+                saved.grants.firstOrNull { it.provider == provider } ?: saved.active
+            }
+            return chosen.also {
                 requirePeer(it, peer)
-                check(it.hasDnsTunnel) { "Серверная привязка работает через MDTT. Попросите у владельца сервера новую ссылку на конфиг." }
             }
         }
         return if (provider == "max" && PersonalMax(app).group() == null) ownMax(profileId, peer) else null
+    }
+
+    /** Второй грант того же профиля, чтобы go_client мог бесшовно переключаться за сервером. */
+    suspend fun alternateForProfile(
+        profileId: String,
+        peer: String,
+        active: TurnBindingConfig,
+        bothMode: Boolean = false,
+    ): TurnBindingConfig? {
+        val dualAlternate = if (bothMode) {
+            when (active.provider) {
+                "vk" -> "max"
+                "max" -> "vk"
+                else -> null
+            }
+        } else null
+        val matches = { candidate: TurnBindingConfig ->
+            candidate.provider != active.provider && candidate.peer == peer &&
+                (dualAlternate == null || candidate.provider == dualAlternate)
+        }
+        val saved = runCatching { storedOptions(profileId, peer) }.getOrNull()
+        val other = saved?.grants?.firstOrNull(matches)
+        if (other != null) return other
+        val derived = runCatching { derivedOptions(profileId, peer) }.getOrNull()
+        return derived?.grants?.firstOrNull(matches)
     }
 
     fun ownMax(profileId: String, peer: String): TurnBindingConfig? = values.getString("own-max:$profileId", null)?.let {
@@ -304,7 +422,7 @@ internal class TurnBindings(context: Context) {
 
     suspend fun select(profileId: String, peer: String, provider: String): Boolean {
         val options = options(profileId, peer) ?: return false
-        if (options.grants.none { it.provider == provider }) return false
+        if (!options.supportsProvider(provider)) return false
         profiles.updateBinding(profileId, secrets.encrypt(options.copy(selected = provider, serverSelected = true).encode()))
         return true
     }
@@ -327,14 +445,68 @@ internal class TurnBindings(context: Context) {
         val profile = profiles.getProfileOnce(profileId) ?: return
         val access = runCatching { JSONObject(profile.serverAccess) }.getOrNull() ?: return
         val bound = serverAccessBoundProviders(profile.serverAccess)
-        val provider = access.optString("prov").takeIf { it == "vk" || it == "max" }
-            ?.takeIf { bound == null || it in bound }
+        val provider = access.optString("prov").takeIf { it == "vk" || it == "max" || it == "ok" || it == "both" }
+            ?.takeIf { candidate ->
+                bound == null ||
+                    (candidate == "both" && hasVkAndMax(bound.orEmpty())) ||
+                    (candidate != "both" && candidate in bound.orEmpty())
+            }
             ?: bound?.sortedBy { if (it == "vk") 0 else 1 }?.firstOrNull()
-        provider?.let { settings.adoptServerProvider(profileId, it) }
-        if (profiles.encryptedBinding(profileId) != null) return
+        val encrypted = profiles.encryptedBinding(profileId)
+        val stored = encrypted?.let {
+            runCatching { secrets.decrypt(it)?.let(ProfileTurnBindings::parse) }.getOrNull()
+        }
+        // Если пользователь явно выбрал «Свой аккаунт», серверная ссылка не должна
+        // менять провайдера и переводить подключение в личный MAX/VK вход. Для
+        // серверной привязки обновление по-прежнему применяется.
+        if (shouldAdoptServerProvider(stored)) provider?.let { settings.adoptServerProvider(profileId, it) }
+        if (encrypted != null) {
+            if (stored != null && stored.serverSelected && provider != null &&
+                stored.selected != provider && stored.supportsProvider(provider)) {
+                profiles.updateBinding(profileId, secrets.encrypt(stored.copy(selected = provider).encode()))
+            }
+            return
+        }
         if (!shouldAutoSelectServerBinding(profile.serverAccess)) return
         val options = derivedOptions(profileId, profile.peer) ?: return
-        profiles.initDerivedBinding(profile, secrets.encrypt(options.copy(serverSelected = true).encode()))
+        val selectedProv = provider?.takeIf { options.supportsProvider(it) } ?: options.selected
+        profiles.initDerivedBinding(profile, secrets.encrypt(options.copy(selected = selectedProv, serverSelected = true).encode()))
+    }
+
+    /** Применяет смену провайдера VK/MAX/VK+MAX и списка привязок, пришедшую с сервера. Возвращает true, если провайдер изменился. */
+    suspend fun syncFromServer(profileId: String, defaultProvider: String, boundProviders: List<String>): Boolean {
+        if (profileId.isBlank()) return false
+        val profile = profiles.getProfileOnce(profileId) ?: return false
+        val validBound = boundProviders.filter { it == "vk" || it == "max" || it == "ok" }.distinct().sortedBy { when (it) { "vk" -> 0; "max" -> 1; else -> 2 } }
+        val validProv = defaultProvider.takeIf {
+            it == "vk" || it == "max" || it == "ok" || (it == "both" && hasVkAndMax(validBound))
+        } ?: validBound.firstOrNull() ?: return false
+        val previousProv = settings.transportProvider(profileId).first()
+            ?: runCatching { storedOptions(profileId, profile.peer)?.selected }.getOrNull()
+        val access = runCatching {
+            if (profile.serverAccess.isNotBlank()) JSONObject(profile.serverAccess) else JSONObject()
+        }.getOrDefault(JSONObject())
+        access.put("prov", validProv)
+        if (validBound.isNotEmpty()) {
+            access.put("bound", JSONArray(validBound))
+        }
+        val nextAccess = access.toString()
+        if (nextAccess != profile.serverAccess && profile.serverAccess.isNotBlank()) {
+            profiles.saveProfile(profile.copy(serverAccess = nextAccess), fromSubscriptionSync = true)
+        }
+        val stored = runCatching { storedOptions(profileId, profile.peer) }.getOrNull()
+        var changed = false
+        if (shouldAdoptServerProvider(stored)) {
+            if (previousProv != null && previousProv != validProv) {
+                changed = true
+            }
+            settings.adoptServerProvider(profileId, validProv)
+            if (stored != null && stored.supportsProvider(validProv) && stored.selected != validProv) {
+                profiles.updateBinding(profileId, secrets.encrypt(stored.copy(selected = validProv).encode()))
+                changed = true
+            }
+        }
+        return changed
     }
 
     /** Новый домен MDTT от сервера: в данных доступа конфига и в сохранённой привязке. */

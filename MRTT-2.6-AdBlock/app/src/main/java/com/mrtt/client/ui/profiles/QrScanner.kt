@@ -18,7 +18,9 @@ internal fun rememberQrScanner(onScanned: (String) -> Unit): () -> Unit {
         if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
             launcher.launch(
                 ScanOptions()
+                    .setCaptureActivity(QrCaptureActivity::class.java)
                     .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    .setOrientationLocked(true)
                     .setPrompt("Наведите камеру на QR-код подключения")
                     .setBeepEnabled(false),
             )

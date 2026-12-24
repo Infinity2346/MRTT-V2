@@ -23,10 +23,10 @@ import (
 )
 
 const (
-	workerSendBuf      = 512
+	workerSendBuf      = 1024
 	sessionReadTimeout = 30 * time.Minute // Increased from 60s to 30min
 	readBufSize        = 8192
-	socketBufSize      = 8 * 1024 * 1024
+	socketBufSize      = 16 * 1024 * 1024
 	keepaliveByte      = 0xFF // keepalive marker (DTLS-level или прямой obfs-кадр)
 	// keepaliveInterval и режим экрана — в liveness.go.
 	// keepaliveMinSize/keepaliveMaxSize: keepalive-пакет теперь не
@@ -285,9 +285,9 @@ func RunSession(
 			defer sessionWg.Done()
 			nextInterval := func() time.Duration {
 				if lowPowerMode.Load() {
-					return 25 * time.Second
+					return 20 * time.Second
 				}
-				return 10 * time.Second
+				return 15 * time.Second
 			}
 			t := time.NewTimer(nextInterval())
 			defer t.Stop()
@@ -547,9 +547,10 @@ func RunSession(
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{
-		ID:     sessionID,
-		SendCh: make(chan []byte, workerSendBuf),
-		PrioCh: make(chan []byte, prioBuf),
+		ID:        sessionID,
+		SendCh:    make(chan []byte, workerSendBuf),
+		PrioCh:    make(chan []byte, prioBuf),
+		OrderedCh: make(chan []byte, orderedQueueBuf),
 	}
 	d.Register(slot)
 	defer d.Unregister(slot)
@@ -564,8 +565,8 @@ func RunSession(
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,
 	// конкурирующая за conn с основным Writer'ом ниже) — кладётся в
-	// slot.PrioCh неблокирующе, тем же путём, что и мелкие ACK-пакеты, и
-	// уходит через единственную writer-горутину.
+	// slot.PrioCh неблокирующе и уходит через единственную writer-горутину.
+	// Ordered TCP/QUIC-пакеты идут отдельным FIFO OrderedCh.
 	liveness := newSessionLiveness(time.Now())
 	go func() {
 		defer proxyWg.Done()
@@ -611,8 +612,9 @@ func RunSession(
 	}()
 
 	// Writer: dispatcher → activeConn. PrioCh (мелкие пакеты/ACK) всегда
-	// проверяется первым, минуя SendCh с обычными данными — иначе ACK может
-	// простоять в очереди за большим chunk'ом данных.
+	// проверяется первым, минуя SendCh и OrderedCh с данными — иначе ACK может
+	// простоять в очереди за большим chunk'ом данных. OrderedCh сохраняет FIFO
+	// каждого закреплённого TCP/QUIC-потока.
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
@@ -620,6 +622,8 @@ func RunSession(
 			for {
 				select {
 				case p := <-slot.PrioCh:
+					putPktBuf(p)
+				case p := <-slot.OrderedCh:
 					putPktBuf(p)
 				default:
 					goto drainSend
@@ -629,6 +633,8 @@ func RunSession(
 			for {
 				select {
 				case p := <-slot.SendCh:
+					putPktBuf(p)
+				case p := <-slot.OrderedCh:
 					putPktBuf(p)
 				default:
 					return
@@ -646,6 +652,7 @@ func RunSession(
 				case <-sessCtx.Done():
 					return
 				case pkt, ok = <-slot.PrioCh:
+				case pkt, ok = <-slot.OrderedCh:
 				case pkt, ok = <-slot.SendCh:
 				}
 			}
@@ -686,7 +693,6 @@ func RunSession(
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
-		b := make([]byte, 2000)
 		var lastReadDeadline time.Time
 		for {
 			if sessCtx.Err() != nil {
@@ -699,8 +705,14 @@ func RunSession(
 					return
 				}
 			}
+
+			// Read уже записывает datagram в предоставленный буфер. Передаём
+			// этот буфер дальше без второй копии: ReturnCh ownership переносит
+			// его в writeLoop, а putPktBuf возвращает его в пул после записи TUN.
+			b := getPktBuf(2000)
 			n, readErr := activeConn.Read(b)
 			if readErr != nil {
+				putPktBuf(b)
 				if sessCtx.Err() != nil {
 					return
 				}
@@ -714,13 +726,20 @@ func RunSession(
 				}
 				return
 			}
+			if sessCtx.Err() != nil {
+				putPktBuf(b)
+				return
+			}
+			pkt := b[:n]
 
 			// Ответ сервера на keepalive — пульс для проверки живости.
-			if n == 1 && b[0] == keepaliveByte {
+			if n == 1 && pkt[0] == keepaliveByte {
+				putPktBuf(pkt)
 				liveness.notePong(time.Now())
 				continue
 			}
-			if tp.RawMode && (n < 20 || b[0]>>4 != 4) {
+			if tp.RawMode && (n < 20 || pkt[0]>>4 != 4) {
+				putPktBuf(pkt)
 				continue
 			}
 			liveness.noteRx(time.Now())
@@ -729,14 +748,13 @@ func RunSession(
 				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Получен ПЕРВЫЙ пакет из соединения (%d байт)", sessionID, n)
 			}
 
-			pkt := getPktBuf(n)
-			copy(pkt, b[:n])
 			select {
 			case d.ReturnCh <- pkt:
 			case <-sessCtx.Done():
 				putPktBuf(pkt)
 				return
 			default:
+				d.returnDroppedCount.Add(1)
 				// ReturnCh полон — пакет дропается, но эта горутина не
 				// блокируется. Раньше здесь не было default: если writeLoop
 				// не успевал разгружать ReturnCh (например TUN.Write тормозит

@@ -3,7 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -130,6 +134,7 @@ func startTunnelFetch(ctx context.Context, d *Dispatcher, address, dnsCSV, mtu, 
 		return err
 	}
 	context.AfterFunc(ctx, func() { listener.Close() })
+	connectInfo := startTunnelConnectProxy(ctx, network.DialContext)
 	client := &http.Client{
 		Timeout:       4 * time.Minute,
 		Transport:     transport,
@@ -146,7 +151,7 @@ func startTunnelFetch(ctx context.Context, d *Dispatcher, address, dnsCSV, mtu, 
 			case slots <- struct{}{}:
 				go func() {
 					defer func() { <-slots }()
-					serveTunnelFetch(ctx, client, conn)
+					serveTunnelFetch(ctx, client, connectInfo, conn)
 				}()
 			default:
 				conn.Close()
@@ -154,6 +159,117 @@ func startTunnelFetch(ctx context.Context, d *Dispatcher, address, dnsCSV, mtu, 
 		}
 	}()
 	return nil
+}
+
+type tunnelConnectInfo struct {
+	port  int
+	token string
+}
+
+func startTunnelConnectProxy(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error)) tunnelConnectInfo {
+	var rawToken [32]byte
+	if _, err := rand.Read(rawToken[:]); err != nil {
+		return tunnelConnectInfo{}
+	}
+	token := hex.EncodeToString(rawToken[:])
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return tunnelConnectInfo{}
+	}
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.Port <= 0 {
+		listener.Close()
+		return tunnelConnectInfo{}
+	}
+	context.AfterFunc(ctx, func() { listener.Close() })
+	slots := make(chan struct{}, 32)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case slots <- struct{}{}:
+				go func() {
+					defer func() { <-slots }()
+					serveTunnelConnect(ctx, dial, token, conn)
+				}()
+			default:
+				conn.Close()
+			}
+		}
+	}()
+	return tunnelConnectInfo{port: tcpAddr.Port, token: token}
+}
+
+func verifyConnectProxyAuth(header, expectedToken string) bool {
+	if expectedToken == "" {
+		return false
+	}
+	scheme, encoded, ok := strings.Cut(strings.TrimSpace(header), " ")
+	if !ok || !strings.EqualFold(scheme, "Basic") {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return false
+	}
+	_, pass, ok := strings.Cut(string(decoded), ":")
+	if !ok {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(pass), []byte(expectedToken)) == 1
+}
+
+func serveTunnelConnect(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), token string, conn net.Conn) {
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	br := bufio.NewReaderSize(conn, 4096)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return
+	}
+	if req.Method != http.MethodConnect {
+		_, _ = io.WriteString(conn, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return
+	}
+	if !verifyConnectProxyAuth(req.Header.Get("Proxy-Authorization"), token) {
+		_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"mrtt\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return
+	}
+	host, portStr, err := net.SplitHostPort(req.Host)
+	port, portErr := strconv.Atoi(portStr)
+	if err != nil || portErr != nil || host == "" || port < 1 || port > 65535 {
+		_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return
+	}
+	dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
+	remote, err := dial(dialCtx, "tcp", net.JoinHostPort(host, portStr))
+	dialCancel()
+	if err != nil {
+		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return
+	}
+	defer remote.Close()
+	_ = conn.SetReadDeadline(time.Time{})
+	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(remote, br)
+		if cw, ok := remote.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(conn, remote)
+	_ = conn.Close()
+	_ = remote.Close()
+	<-done
 }
 
 func serveHTTPPingCommands(ctx context.Context, d *Dispatcher, commands <-chan string, output io.Writer) {
@@ -200,9 +316,11 @@ type tunnelFetchHeader struct {
 	Headers http.Header `json:"headers,omitempty"`
 	Error   string      `json:"error,omitempty"`
 	Millis  int64       `json:"milliseconds,omitempty"`
+	Port    int         `json:"port,omitempty"`
+	Token   string      `json:"token,omitempty"`
 }
 
-func serveTunnelFetch(ctx context.Context, client *http.Client, conn net.Conn) {
+func serveTunnelFetch(ctx context.Context, client *http.Client, connectInfo tunnelConnectInfo, conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(4 * time.Minute))
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -212,6 +330,7 @@ func serveTunnelFetch(ctx context.Context, client *http.Client, conn net.Conn) {
 		Accept string
 		Agent  string
 		Probe  bool
+		Proxy  bool
 		Limit  int64
 	}
 	enc := json.NewEncoder(conn)
@@ -219,6 +338,14 @@ func serveTunnelFetch(ctx context.Context, client *http.Client, conn net.Conn) {
 	line, err := reader.ReadSlice('\n')
 	if err != nil || json.Unmarshal(line, &input) != nil {
 		_ = enc.Encode(tunnelFetchHeader{Error: "invalid request"})
+		return
+	}
+	if input.Proxy {
+		if connectInfo.port <= 0 || connectInfo.token == "" {
+			_ = enc.Encode(tunnelFetchHeader{Error: "tunnel proxy unavailable"})
+			return
+		}
+		_ = enc.Encode(tunnelFetchHeader{Code: 200, Port: connectInfo.port, Token: connectInfo.token})
 		return
 	}
 	endpoint, err := url.Parse(input.URL)

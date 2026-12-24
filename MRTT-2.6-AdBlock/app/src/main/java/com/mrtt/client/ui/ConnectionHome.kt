@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.font.FontWeight
+import com.mrtt.client.MRTTColors
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -270,13 +271,35 @@ internal fun BindingDialog(profileId: String, peer: String, initialProvider: Str
     )
 }
 
-/** Скорость без графика, как в MRTT 1.0. */
+private fun formatLiveSpeed(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return "0 КБ/с"
+    if (bytesPerSec < 1024L) return "< 1 КБ/с"
+    val kb = bytesPerSec / 1024.0
+    if (kb < 1024.0) return String.format(Locale.getDefault(), "%.0f КБ/с", kb)
+    val mb = kb / 1024.0
+    return String.format(Locale.getDefault(), "%.2f МБ/с", mb)
+}
+
+/** Живая скорость под кнопкой включения туннеля (обновление раз в секунду). */
 @Composable
 private fun TrafficRates() {
     val samples by TunnelManager.trafficRates.collectAsStateWithLifecycle()
     val (download, upload) = samples.lastOrNull() ?: (0L to 0L)
-    Text(
-        String.format(Locale.getDefault(), "↓ %.2f   ↑ %.2f Мбит/с", download * 0.000008, upload * 0.000008),
-        style = MaterialTheme.typography.bodyMedium,
-    )
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "↓ ${formatLiveSpeed(download)}",
+            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+            color = if (download > 0L) MRTTColors.connected else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = FontWeight.Medium,
+        )
+        Text(
+            "↑ ${formatLiveSpeed(upload)}",
+            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+            color = if (upload > 0L) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = FontWeight.Medium,
+        )
+    }
 }

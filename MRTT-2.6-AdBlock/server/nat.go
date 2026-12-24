@@ -3,11 +3,46 @@ package main
 import (
 	"fmt"
 	"log"
+	"net"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
 // ==================== NAT ====================
+
+// Публичные TCP-порты самого хоста (Admin API и SSH), доступ к которым
+// разрешается из RAW-туннеля (mrttraw0), чтобы администратор мог управлять
+// своим VPS через активный туннель при включённых белых списках.
+var rawHostAllowedTCPPorts []int
+
+func configureRawHostAllowedTCPPorts(adminListen string, noWeb bool) {
+	seen := make(map[int]struct{})
+	var ports []int
+	addPort := func(raw string) {
+		p, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || p < 1 || p > 65535 {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		ports = append(ports, p)
+	}
+	if !noWeb && strings.TrimSpace(adminListen) != "" {
+		if _, portStr, err := net.SplitHostPort(strings.TrimSpace(adminListen)); err == nil {
+			addPort(portStr)
+		}
+		if sshPort := strings.TrimSpace(os.Getenv("MRTT_SSH_PORT")); sshPort != "" {
+			addPort(sshPort)
+		} else {
+			addPort("22")
+		}
+	}
+	rawHostAllowedTCPPorts = ports
+}
 
 // Правила помечаются MRTT_*; старые сборки MRTT ставили те же правила с
 // пометкой WDTT_* — их снимаем точечно (по нашим подсети и интерфейсу), не
@@ -68,7 +103,7 @@ func setupRawMSSClamping() {
 			exec.Command("iptables", "-t", "mangle", "-I", "FORWARD", dir, rawServerCIDR,
 				"-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN",
 				"-m", "comment", "--comment", "MRTT_RAW_MANAGED",
-				"-j", "TCPMSS", "--clamp-mss-to-pmtu").Run()
+				"-j", "TCPMSS", "--set-mss", "1200").Run()
 		}
 		return
 	}
@@ -76,13 +111,31 @@ func setupRawMSSClamping() {
 
 func blockRawHostInput(iface string) error {
 	if commandExists("iptables") {
-		rule := []string{"INPUT", "-i", iface, "-m", "mark", "!", "--mark", localProxyMark + "/" + localProxyMark,
+		dropRule := []string{"INPUT", "-i", iface, "-m", "mark", "!", "--mark", localProxyMark + "/" + localProxyMark,
 			"-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "DROP"}
-		if _, err := runCmd("iptables", append([]string{"-w", "-C"}, rule...)...); err == nil {
-			return nil
+		for i := 0; i < 5; i++ {
+			if exec.Command("iptables", append([]string{"-w", "-D"}, dropRule...)...).Run() != nil {
+				break
+			}
 		}
-		if out, err := runCmd("iptables", append([]string{"-w", "-I"}, rule...)...); err != nil {
+		for _, port := range rawHostAllowedTCPPorts {
+			acceptRule := []string{"INPUT", "-i", iface, "-p", "tcp", "--dport", strconv.Itoa(port),
+				"-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "ACCEPT"}
+			for i := 0; i < 5; i++ {
+				if exec.Command("iptables", append([]string{"-w", "-D"}, acceptRule...)...).Run() != nil {
+					break
+				}
+			}
+		}
+		if out, err := runCmd("iptables", append([]string{"-w", "-I"}, dropRule...)...); err != nil {
 			return fmt.Errorf("iptables RAW INPUT: %w (%s)", err, out)
+		}
+		for _, port := range rawHostAllowedTCPPorts {
+			acceptRule := []string{"INPUT", "-i", iface, "-p", "tcp", "--dport", strconv.Itoa(port),
+				"-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "ACCEPT"}
+			if out, err := runCmd("iptables", append([]string{"-w", "-I"}, acceptRule...)...); err != nil {
+				return fmt.Errorf("iptables RAW INPUT allow %d: %w (%s)", port, err, out)
+			}
 		}
 		return nil
 	}
@@ -112,7 +165,12 @@ func setupForwardRules(iface string) error {
 func setupRawNFT(iface, wan string) error {
 	input := ""
 	if !allowPrivateRaw {
-		input = fmt.Sprintf("add rule inet mrtt input iifname %q meta mark & %s != %s drop\n", iface, localProxyMark, localProxyMark)
+		var sb strings.Builder
+		for _, port := range rawHostAllowedTCPPorts {
+			fmt.Fprintf(&sb, "add rule inet mrtt input iifname %q tcp dport %d accept\n", iface, port)
+		}
+		fmt.Fprintf(&sb, "add rule inet mrtt input iifname %q meta mark & %s != %s drop\n", iface, localProxyMark, localProxyMark)
+		input = sb.String()
 	}
 	rules := fmt.Sprintf(`add table ip mrttraw
 add chain ip mrttraw postrouting { type nat hook postrouting priority 100; }

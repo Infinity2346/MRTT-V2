@@ -68,7 +68,9 @@ func TestIssueProfileWithBothProviders(t *testing.T) {
 	}
 	registry, _ = readBindingRegistry(path)
 	listed, err := listConfigBindings(path, strings.NewReader(`{"passwords":["other","client-password"]}`))
-	if err != nil || len(listed) != 2 || len(listed[0]) != 0 || listed[1]["vk"] != "vk1" || listed[1]["max"] != "max1" {
+	if err != nil || len(listed) != 2 || len(listed[0]) != 0 ||
+		len(listed[1]["vk"]) != 1 || listed[1]["vk"][0] != "vk1" ||
+		len(listed[1]["max"]) != 1 || listed[1]["max"][0] != "max1" {
 		t.Fatalf("config bindings not reported: %v %v", listed, err)
 	}
 	previousDB := db
@@ -86,8 +88,8 @@ func TestIssueProfileWithBothProviders(t *testing.T) {
 		}
 	}
 	before, _ := os.ReadFile(path)
-	if _, err := store.issueBindings(path, strings.NewReader(`{"accounts":["vk1","vk1"],"peer":"example.test:56000","days":30,"password":"client-password"}`)); err == nil {
-		t.Fatal("accepted duplicate provider")
+	if _, err := store.issueBindings(path, strings.NewReader(`{"accounts":["missing-acc"],"peer":"example.test:56000","days":30,"password":"client-password"}`)); err == nil {
+		t.Fatal("accepted unknown account")
 	}
 	after, _ := os.ReadFile(path)
 	if string(before) != string(after) {
@@ -183,5 +185,52 @@ func TestLookupAndRevokeLegacyDigestBindings(t *testing.T) {
 	}
 	if _, exists := after.Grants["other"]; !exists {
 		t.Fatal("unrelated grant was revoked")
+	}
+}
+
+func TestLegacyOKDigestLookupRevokeAndProviderList(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "grants.json")
+	future := time.Now().Add(time.Hour).Unix()
+	okKey := configBindingDigest("ok", "ok-pass")
+	registry := bindingRegistry{Grants: map[string]bindingGrant{
+		okKey: {Provider: "ok", Account: "ok-owner", Peer: "example.test:56000", ExpiresAt: future},
+		"other": {Provider: "max", Account: "max-owner", Peer: "example.test:56000", ExpiresAt: future, PasswordID: wrapKeyID("keep-pass")},
+	}}
+	if err := writeBindingRegistry(path, registry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := lookupConfigBindingsMulti(path, []string{"ok-pass"})
+	if err != nil || len(listed) != 1 || len(listed[0]["ok"]) != 1 || listed[0]["ok"][0] != "ok-owner" {
+		t.Fatalf("legacy OK digest was not found: %+v, %v", listed, err)
+	}
+	if err := revokeConfigBindings(path, "ok-pass"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := readBindingRegistry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := after.Grants[okKey]; exists {
+		t.Fatal("legacy OK grant was not revoked")
+	}
+	if _, exists := after.Grants["other"]; !exists {
+		t.Fatal("unrelated grant was revoked")
+	}
+
+	now := time.Now().Unix()
+	bound := boundProvidersForPasswordID(bindingRegistry{Grants: map[string]bindingGrant{
+		"vk": {Provider: "vk", Account: "vk-owner", Peer: "example.test:56000", PasswordID: "cfg", ExpiresAt: now + 60},
+		"max": {Provider: "max", Account: "max-owner", Peer: "example.test:56000", PasswordID: "cfg", ExpiresAt: now + 60},
+		"ok": {Provider: "ok", Account: "ok-owner", Peer: "example.test:56000", PasswordID: "cfg", ExpiresAt: now + 60},
+	}}, "cfg", now)
+	if strings.Join(bound, ",") != "vk,max,ok" || !hasDualBindingProviders(bound) {
+		t.Fatalf("unexpected bound providers: %v", bound)
+	}
+	if hasDualBindingProviders([]string{"vk", "ok"}) {
+		t.Fatal("VK + OK must not be treated as the VK + MAX dual mode")
 	}
 }

@@ -1,34 +1,45 @@
 package main
 
-// Закрепление мелких UDP-потоков за одним воркером (только -mode rawtun:
-// только там диспетчер видит сырые IP-пакеты; в WG-режиме весь трафик —
-// один зашифрованный UDP-поток локального WireGuard, внутрь не заглянуть).
+// Закрепление TCP/QUIC и мелких UDP-потоков за одним worker (только -mode
+// rawtun: только там диспетчер видит сырые IP-пакеты; в VPN-режиме весь
+// трафик — один зашифрованный UDP-поток локального WireGuard).
 //
-// Игры, голос, звонки в мессенджерах, DNS шлют небольшие UDP-пакеты, которым
-// важны задержка и порядок. Chunk-раздача (см. readLoop) гоняет их между
-// разными TURN-relay с разным latency → пакеты одного потока приходят не по
-// порядку и с джиттером. Поэтому такой поток закрепляется за одним воркером
-// по 5-tuple и идёт через его приоритетный канал, минуя очередь объёмных
-// данных. Крупные UDP-пакеты (QUIC-загрузки и т.п.) и TCP по-прежнему
-// раскидываются chunk'ами для максимальной скорости.
+// TCP и QUIC не должны размазываться между независимыми TURN-relay: разные
+// relay имеют разную задержку, поэтому пакеты одного потока приходят не по
+// порядку. TCP интерпретирует reorder как потери и снижает congestion
+// window; QUIC также теряет пропускную способность при постоянных
+// перепосылках. Поэтому эти потоки закрепляются за worker по 5-tuple и все
+// их пакеты проходят через один OrderedCh — в том числе маленькие ACK и
+// крупные данные. Разные потоки по-прежнему распределяются по worker для
+// агрегатной скорости.
+//
+// Мелкие не-QUIC UDP-потоки (игры, голос, DNS) тоже держатся на одном worker,
+// но используют PrioCh, как и раньше. Крупный обычный UDP остаётся на
+// chunk-раздаче: для него нет единого ordered-потока, а TCP/QUIC уже
+// обработаны отдельно выше.
 
 const (
 	// pinnedUDPMax — UDP-пакеты до этого размера (байт, с IP-заголовком)
-	// закрепляются за воркером.
+	// закрепляются за worker.
 	pinnedUDPMax = 600
 	// pinnedFlowIdleMS — через сколько тишины поток забывается.
 	pinnedFlowIdleMS = 30_000
-	// pinnedFlowMax — потолок таблицы потоков.
+	// pinnedFlowMax — ограничение таблицы обычного UDP. Таблица ordered-потоков
+	// не очищается принудительно: сброс перенёс бы TCP/QUIC на другой relay.
 	pinnedFlowMax = 4096
 	// pinnedSweepEveryMS — как часто чистить устаревшие потоки.
 	pinnedSweepEveryMS = 5_000
-	pinnedBurstBytes   = 32 * 1024
-	pinnedRefillPerMS  = 128
+	pinnedBurstBytes         = 32 * 1024
+	pinnedRefillPerMS        = 128
+	orderedRotateTCPBytes    = 256 * 1024
+	orderedRotateQUICBytes   = 128 * 1024
+	orderedCongestQueue      = 16
 )
 
-type udpFlowKey struct {
+type flowKey struct {
 	src, dst     [16]byte
 	sport, dport uint16
+	proto        byte
 }
 
 type pinnedFlow struct {
@@ -44,18 +55,46 @@ const (
 	udpUndecided udpDispatch = iota
 	udpPinned
 	udpBulk
+	// udpOrdered означает, что worker выбран, но packet ещё не отправлен.
+	// Dispatcher кладёт его в OrderedCh выбранного worker.
+	udpOrdered
 )
 
 type flowPinner struct {
-	flows     map[udpFlowKey]*pinnedFlow
-	lastSweep int64
-	rr        int
+	flows        map[flowKey]*pinnedFlow
+	orderedFlows map[flowKey]*pinnedFlow
+	lastSweep    int64
+	rr           int
 }
 
-// parseUDPFlowKey достаёт 5-tuple из IPv4/IPv6 UDP-пакета. Фрагменты IPv4
-// без UDP-заголовка и IPv6 с extension headers не закрепляются.
-func parseUDPFlowKey(pkt []byte) (udpFlowKey, bool) {
-	var k udpFlowKey
+// flowKeyFromL4 заполняет protocol + 4-tuple для TCP или UDP. offset указывает
+// на начало L4-заголовка; для TCP проверяется полный минимальный заголовок,
+// для UDP — его минимальный размер.
+func flowKeyFromL4(k *flowKey, src, dst []byte, proto byte, pkt []byte, offset int) bool {
+	if proto != 6 && proto != 17 {
+		return false
+	}
+	headerLen := 8
+	if proto == 6 {
+		headerLen = 20
+	}
+	if offset < 0 || len(pkt) < offset+headerLen {
+		return false
+	}
+	copy(k.src[:], src)
+	copy(k.dst[:], dst)
+	k.proto = proto
+	k.sport = uint16(pkt[offset])<<8 | uint16(pkt[offset+1])
+	k.dport = uint16(pkt[offset+2])<<8 | uint16(pkt[offset+3])
+	return true
+}
+
+// parseFlowKey достаёт protocol + 4-tuple из IPv4/IPv6 TCP/UDP-пакета.
+// Фрагментированные пакеты не закрепляются: у последующих фрагментов нет
+// L4-заголовка, а смешивание их с обычным chunk-путём вызвало бы reorder.
+// Для IPv6 также пропускаются extension headers.
+func parseFlowKey(pkt []byte) (flowKey, bool) {
+	var k flowKey
 	if len(pkt) < 1 {
 		return k, false
 	}
@@ -65,89 +104,169 @@ func parseUDPFlowKey(pkt []byte) (udpFlowKey, bool) {
 			return k, false
 		}
 		ihl := int(pkt[0]&0x0f) * 4
-		if ihl < 20 || pkt[9] != 17 || len(pkt) < ihl+8 {
+		if ihl < 20 || len(pkt) < ihl {
 			return k, false
 		}
-		if fragOffset := (uint16(pkt[6])&0x1f)<<8 | uint16(pkt[7]); fragOffset != 0 {
+		// DF разрешён, а MF или nonzero offset означают фрагмент.
+		if pkt[6]&0x20 != 0 || (uint16(pkt[6])&0x1f)<<8|uint16(pkt[7]) != 0 {
 			return k, false
 		}
-		copy(k.src[:4], pkt[12:16])
-		copy(k.dst[:4], pkt[16:20])
-		k.sport = uint16(pkt[ihl])<<8 | uint16(pkt[ihl+1])
-		k.dport = uint16(pkt[ihl+2])<<8 | uint16(pkt[ihl+3])
+		if !flowKeyFromL4(&k, pkt[12:16], pkt[16:20], pkt[9], pkt, ihl) {
+			return flowKey{}, false
+		}
 		return k, true
 	case 6:
-		if len(pkt) < 48 || pkt[6] != 17 {
+		if len(pkt) < 40 {
 			return k, false
 		}
-		copy(k.src[:], pkt[8:24])
-		copy(k.dst[:], pkt[24:40])
-		k.sport = uint16(pkt[40])<<8 | uint16(pkt[41])
-		k.dport = uint16(pkt[42])<<8 | uint16(pkt[43])
-		return k, true
+		next := pkt[6]
+		offset := 40
+		for {
+			if next == 6 || next == 17 {
+				if !flowKeyFromL4(&k, pkt[8:24], pkt[24:40], next, pkt, offset) {
+					return flowKey{}, false
+				}
+				return k, true
+			}
+			var headerLen int
+			switch next {
+			case 0, 43, 60: // Hop-by-Hop, Routing, Destination Options.
+				if len(pkt) < offset+2 {
+					return flowKey{}, false
+				}
+				headerLen = (int(pkt[offset+1]) + 1) * 8
+			case 44: // Fragment header.
+				if len(pkt) < offset+8 {
+					return flowKey{}, false
+				}
+				fragment := uint16(pkt[offset+2])<<8 | uint16(pkt[offset+3])
+				if fragment&0xfff8 != 0 || fragment&1 != 0 {
+					return flowKey{}, false
+				}
+				headerLen = 8
+			case 51: // Authentication Header.
+				if len(pkt) < offset+2 {
+					return flowKey{}, false
+				}
+				headerLen = (int(pkt[offset+1]) + 2) * 4
+			default:
+				return flowKey{}, false
+			}
+			if headerLen < 8 || len(pkt) < offset+headerLen {
+				return flowKey{}, false
+			}
+			next = pkt[offset]
+			offset += headerLen
+		}
 	}
 	return k, false
 }
 
-// send пытается отправить мелкий UDP-пакет через закреплённый за его потоком
-// воркер. false — пакет не мелкий UDP или все подходящие очереди заняты;
-// тогда вызывающий отправляет его обычным путём. Вызывается под d.mu.
-func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispatch {
+// route выбирает судьбу пакета. Для TCP и QUIC возвращает udpOrdered и worker;
+// dispatcher отправляет пакет в его OrderedCh. Для остальных UDP-пакетов
+// sendUDP выполняет привычную неблокирующую отправку.
+func (p *flowPinner) route(workers []*WorkerSlot, pkt []byte, now int64) (udpDispatch, *WorkerSlot) {
 	if len(workers) == 0 {
-		return udpUndecided
+		return udpUndecided, nil
 	}
-	key, ok := parseUDPFlowKey(pkt)
+	key, ok := parseFlowKey(pkt)
 	if !ok {
-		return udpUndecided
+		return udpUndecided, nil
 	}
-	// HTTP/3 (Chrome downloads) uses QUIC over UDP/443. Spreading one QUIC
-	// flow across independent TURN workers reorders datagrams and triggers
-	// congestion-control backoff; keep each QUIC flow on one relay regardless
-	// of packet size. Other bulk UDP keeps the existing striped fast path.
-	quic := key.dport == 443
+	// На клиенте QUIC — это UDP с destination port 443. TCP закрепляем всегда,
+	// независимо от размера пакета: SYN/ACK и данные должны использовать один
+	// упорядоченный канал одного worker.
+	if key.proto == 6 || key.proto == 17 && key.dport == 443 {
+		return udpOrdered, p.orderedWorker(workers, key, now, len(pkt))
+	}
+	return p.sendUDP(workers, pkt, key, now), nil
+}
+
+// orderedWorker возвращает постоянный worker для TCP/QUIC-потока. Если worker
+// исчез, поток переезжает на самый свободный живой worker; переполнение очереди
+// не является причиной переезда, потому что это создало бы reorder. При длительном
+// потоке (>512 КБ) на границе пустой очереди поток может перейти на менее загруженный
+// worker, чтобы аплинк не упирался в лимит одного TURN-релея.
+func (p *flowPinner) orderedWorker(workers []*WorkerSlot, key flowKey, now int64, pktLen int) *WorkerSlot {
+	if p.orderedFlows == nil {
+		p.orderedFlows = make(map[flowKey]*pinnedFlow)
+	}
+	if now-p.lastSweep >= pinnedSweepEveryMS {
+		p.sweep(now)
+	}
+	f := p.orderedFlows[key]
+	if f == nil {
+		if len(p.orderedFlows) >= pinnedFlowMax {
+			p.sweep(now)
+			// Не очищаем таблицу целиком: это перенесло бы активные TCP/QUIC
+			// потоки на другие worker. Таблица останется soft-capped.
+		}
+		f = &pinnedFlow{}
+		p.orderedFlows[key] = f
+	}
+	needPick := !containsWorker(workers, f.worker)
+	if !needPick && len(workers) > 1 {
+		rotateBytes := int64(orderedRotateTCPBytes)
+		if key.proto == 17 {
+			rotateBytes = orderedRotateQUICBytes
+		}
+		f.backlog += int64(pktLen)
+		if f.backlog >= rotateBytes || len(f.worker.OrderedCh) >= orderedCongestQueue {
+			f.backlog = 0
+			needPick = true
+		}
+	}
+	if needPick {
+		f.worker = p.leastLoaded(workers)
+		f.backlog = 0
+	}
+	f.lastSeen = now
+	return f.worker
+}
+
+// sendUDP обрабатывает только обычный UDP, который не является QUIC. QUIC и
+// TCP перехватывает route выше.
+func (p *flowPinner) sendUDP(workers []*WorkerSlot, pkt []byte, key flowKey, now int64) udpDispatch {
 	large := len(pkt) > pinnedUDPMax
-	if large && p.flows[key] == nil && !quic {
+	if large && p.flows[key] == nil {
 		return udpBulk
 	}
 	if p.flows == nil {
-		p.flows = make(map[udpFlowKey]*pinnedFlow)
+		p.flows = make(map[flowKey]*pinnedFlow)
 	}
 	if now-p.lastSweep >= pinnedSweepEveryMS {
 		p.sweep(now)
 	}
 
 	f := p.flows[key]
-	if large && f == nil && !quic {
+	if large && f == nil {
 		return udpBulk
 	}
 	if f == nil {
 		if len(p.flows) >= pinnedFlowMax {
 			p.sweep(now)
 			if len(p.flows) >= pinnedFlowMax {
-				p.flows = make(map[udpFlowKey]*pinnedFlow)
+				p.flows = make(map[flowKey]*pinnedFlow)
 			}
 		}
 		f = &pinnedFlow{lastSeen: now}
 		p.flows[key] = f
 	}
-	if quic {
-		f.lastSeen = now
-		f.bulk = false
-	} else {
-		if elapsed := now - f.lastSeen; elapsed > 0 {
-			f.backlog = max(int64(0), f.backlog-elapsed*pinnedRefillPerMS)
-		}
-		f.backlog += int64(len(pkt))
-		f.lastSeen = now
-		// Leave bulk mode only after the budget has recovered enough for another burst.
-		if f.backlog >= pinnedBurstBytes {
-			f.backlog = pinnedBurstBytes
-			f.bulk = true
-		} else if f.backlog <= pinnedBurstBytes/2 {
-			f.bulk = false
-		}
+
+	// Token bucket не даёт одному потоку маленьких UDP-пакетов монопольно
+	// занимать priority-канал. После паузы бюджет восстанавливается.
+	if elapsed := now - f.lastSeen; elapsed > 0 {
+		f.backlog = max(int64(0), f.backlog-elapsed*pinnedRefillPerMS)
 	}
-	if (!quic && f.bulk) || (large && !quic) {
+	f.backlog += int64(len(pkt))
+	f.lastSeen = now
+	if f.backlog >= pinnedBurstBytes {
+		f.backlog = pinnedBurstBytes
+		f.bulk = true
+	} else if f.backlog <= pinnedBurstBytes/2 {
+		f.bulk = false
+	}
+	if f.bulk || large {
 		return udpBulk
 	}
 
@@ -157,8 +276,9 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 	if trySendWorker(f.worker, pkt) {
 		return udpPinned
 	}
-	// Закреплённый воркер захлебнулся — переезжаем на самый свободный.
-	// Один переезд даёт максимум один переупорядоченный пакет, а не потерю.
+	// Для обычного UDP допустим один переезд при переполнении: потеря или
+	// reorder пакета менее опасны, чем вечное блокирование readLoop. TCP/QUIC
+	// здесь не попадают, поэтому их порядок не страдает.
 	if alt := p.leastLoaded(workers); alt != f.worker {
 		f.worker = alt
 		if trySendWorker(alt, pkt) {
@@ -169,8 +289,8 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 }
 
 func trySendWorker(w *WorkerSlot, pkt []byte) bool {
-	// Keep large pinned packets (e.g. bulk QUIC datagrams) out of PrioCh so they
-	// cannot starve TCP ACKs, DNS queries, and worker keepalives.
+	// Keep large pinned packets out of PrioCh so they cannot starve TCP ACKs,
+	// DNS queries, and worker keepalives.
 	if len(pkt) <= pinnedUDPMax {
 		select {
 		case w.PrioCh <- pkt:
@@ -186,17 +306,17 @@ func trySendWorker(w *WorkerSlot, pkt []byte) bool {
 	}
 }
 
-// leastLoaded — воркер с самой короткой очередью; при равенстве новые потоки
+// leastLoaded — worker с самой короткой очередью; при равенстве новые потоки
 // раскладываются по кругу, а не все на первый.
 func (p *flowPinner) leastLoaded(workers []*WorkerSlot) *WorkerSlot {
 	n := len(workers)
 	start := p.rr % n
 	p.rr++
 	best := workers[start]
-	bestLoad := len(best.SendCh) + len(best.PrioCh)
+	bestLoad := len(best.SendCh) + len(best.PrioCh) + len(best.OrderedCh)
 	for i := 1; i < n && bestLoad > 0; i++ {
 		w := workers[(start+i)%n]
-		if load := len(w.SendCh) + len(w.PrioCh); load < bestLoad {
+		if load := len(w.SendCh) + len(w.PrioCh) + len(w.OrderedCh); load < bestLoad {
 			best, bestLoad = w, load
 		}
 	}
@@ -208,6 +328,14 @@ func (p *flowPinner) sweep(now int64) {
 	for k, f := range p.flows {
 		if now-f.lastSeen > pinnedFlowIdleMS {
 			delete(p.flows, k)
+		}
+	}
+	for k, f := range p.orderedFlows {
+		// An idle application flow may still have packets waiting in its old
+		// worker queue. Forgetting it now could move the next packet to another
+		// relay and let it overtake those queued packets.
+		if now-f.lastSeen > pinnedFlowIdleMS && (f.worker == nil || len(f.worker.OrderedCh) == 0) {
+			delete(p.orderedFlows, k)
 		}
 	}
 }

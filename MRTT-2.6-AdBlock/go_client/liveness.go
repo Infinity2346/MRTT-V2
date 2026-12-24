@@ -27,9 +27,12 @@ import (
 const (
 	livenessTick = time.Second
 
-	// Экран включён: keepalive раз в 5 с, смерть — 15 с тишины.
+	// Экран включён: keepalive раз в 5 с, смерть — 25 с тишины (4 полных попытки
+	// keepalive на 5/10/15/20 с + запас на ответ, чтобы кратковременные просадки
+	// мобильной сети или TURN-relay не убивали здоровые воркеры и не вызывали шторм
+	// переподключений).
 	keepaliveInterval = 5 * time.Second
-	livenessTimeout   = 15 * time.Second
+	livenessTimeout   = 25 * time.Second
 
 	// Экран выключен: keepalive раз в 20 с, смерть — 60 с тишины. NAT
 	// операторов и TURN-разрешения (300 с) это переживают; сервер
@@ -37,15 +40,14 @@ const (
 	keepaliveIntervalSleep = 20 * time.Second
 	livenessTimeoutSleep   = 60 * time.Second
 
-	// livenessWakeWindow — сколько ждать ответа после пробуждения. Было 5 с
-	// и один keepalive: после сна радио поднимается секунды, один потерянный
-	// UDP-пакет снимал живой поток, а массовое переподключение всех потоков
-	// упиралось в квоту TURN (486) — старые allocation ещё висят у VK.
+	// livenessWakeWindow — сколько ждать ответа после пробуждения: 10 с (с
+	// пробами раз в 1 с) переживает подъём мобильного радио без массового
+	// сброса потоков, но быстро снимает мёртвые после долгого фона воркеры.
 	livenessWakeWindow = 10 * time.Second
 
 	// livenessWakeProbe — keepalive в окне пробуждения: часто, чтобы один
 	// потерянный пакет не решал судьбу потока.
-	livenessWakeProbe = 2 * time.Second
+	livenessWakeProbe = time.Second
 
 	// livenessFreezeGap — если между двумя тиками прошло больше, процесс
 	// был заморожен (сон телефона, Doze, заморозка фоновых приложений).

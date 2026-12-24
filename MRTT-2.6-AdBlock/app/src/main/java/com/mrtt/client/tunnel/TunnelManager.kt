@@ -95,6 +95,25 @@ object TunnelManager {
     @Volatile
     internal var serviceHttpSocket: String? = null
         private set
+
+    internal data class ActiveSocksEndpoint(
+        val host: String,
+        val port: Int,
+        val username: String?,
+        val password: String?,
+    )
+
+    internal fun activeSocksEndpoint(): ActiveSocksEndpoint? {
+        if (!running.value) return null
+        val p = currentParams ?: return null
+        if (!p.isSocksMode || p.isRawTunMode) return null
+        return ActiveSocksEndpoint(
+            host = "127.0.0.1",
+            port = p.socksPort,
+            username = if (p.socksAuthEnabled) p.socksUsername else null,
+            password = if (p.socksAuthEnabled) p.socksPassword else null,
+        )
+    }
     @Volatile
     internal var activeProviderLabel: String? = null
         private set
@@ -255,6 +274,11 @@ object TunnelManager {
 
     fun addNetworkLog(message: String) {
         updateLog("network_event", message, 2, false)
+    }
+
+    /** Диагностика отдельного DNS из локального AdBlock и RawTUN. */
+    fun addDnsAppLog(message: String, isError: Boolean = false) {
+        updateLog("dns_app_android_${message.hashCode()}", "[DNS-APP] $message", 2, isError)
     }
 
     /**
@@ -423,6 +447,11 @@ object TunnelManager {
                         activeProfileId = ""
                     }
                 }
+                if (params.profileId.isNotBlank()) {
+                    // Быстрая синхронизация актуального провайдера VK/MAX с сервера перед стартом
+                    // (таймаут 1.8 с — не задерживает подключение при работе через MDTT).
+                    runCatching { ProfileServerSync.syncProfileById(appContext, params.profileId, timeoutMs = 1_800L) }
+                }
                 val binding = try {
                     withContext(Dispatchers.IO) { TurnBindings(appContext).forProfile(params.profileId, params.peer) }
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -448,14 +477,25 @@ object TunnelManager {
                     return@launch
                 }
 
-                val provider = binding?.provider ?: withContext(Dispatchers.IO) {
+                val selectedProvider = withContext(Dispatchers.IO) {
                     TurnBindings(appContext).providerForProfile(params.profileId, params.peer)
+                }
+                val provider = if (binding != null && selectedProvider == "both") {
+                    "both"
+                } else {
+                    binding?.provider ?: selectedProvider
                 }
                 val personalMax = binding == null && provider == "max"
                 // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
                 val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
-                val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
+                val providerLabel = when {
+                    teamsMode -> "VK Teams"
+                    provider == "both" -> "VK + MAX"
+                    provider == "ok" -> "OK (Beta)"
+                    else -> provider.uppercase()
+                }
                 activeProviderLabel = providerLabel
+                activeBindingLabel = if (binding != null) "Серверная привязка $providerLabel" else ""
                 connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
                 pipelineCredsTimeoutMs = when {
                     // VK Teams: звонок и креды создаёт само ядро после запуска.
@@ -768,6 +808,77 @@ object TunnelManager {
                 val dnsOverrides = runCatching { AppDns.parse(SettingsStore(context).appDns.first()) }
                     .getOrDefault(emptyMap())
                 appDnsOverrides = dnsOverrides
+                val domainDnsRaw = runCatching { SettingsStore(context).domainDnsRules.first() }
+                    .getOrDefault("")
+                val domainEntries = mutableListOf<String>()
+                // Auto-expand per-app DNS into domain rules for apps whose DNS
+                // queries go through Android's system netd (UID 0 / AID_DNS on SDK 35),
+                // where getConnectionOwnerUid cannot attribute UDP/53 back to the app.
+                val knownAppDomains = mapOf(
+                    "com.google.android.apps.bard" to listOf(
+                        "gemini.google.com", "generativelanguage.googleapis.com",
+                        "content-generativelanguage.googleapis.com",
+                        "alkalimakersuite-pa.clients6.google.com", "waa-pa.clients6.google.com",
+                        "aistudio.google.com", "bard.google.com",
+                        "proactivebackend-pa.googleapis.com", "assistant-s3-pa.googleapis.com",
+                        "play.googleapis.com",
+                    ),
+                    "com.openai.chatgpt" to listOf("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"),
+                    "com.anthropic.claude" to listOf("claude.ai", "anthropic.com"),
+                    "ai.perplexity.app.android" to listOf("perplexity.ai"),
+                    "com.google.android.youtube" to listOf("youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com", "youtubei.googleapis.com"),
+                    "com.google.android.apps.youtube.music" to listOf("music.youtube.com", "youtube.com", "googlevideo.com", "ytimg.com"),
+                    "org.telegram.messenger" to listOf("telegram.org", "t.me", "telesco.pe", "tdesktop.com"),
+                    "org.telegram.messenger.web" to listOf("telegram.org", "t.me", "telesco.pe"),
+                    "com.whatsapp" to listOf("whatsapp.com", "whatsapp.net"),
+                    "com.twitter.android" to listOf("x.com", "twitter.com", "twimg.com", "t.co"),
+                    "com.facebook.katana" to listOf("facebook.com", "fbcdn.net", "fb.com"),
+                    "com.instagram.android" to listOf("instagram.com", "cdninstagram.com", "fbcdn.net"),
+                    "com.instagram.barcelona" to listOf("threads.net", "instagram.com", "cdninstagram.com"),
+                    "com.zhiliaoapp.musically" to listOf("tiktok.com", "tiktokv.com", "tiktokcdn.com", "musical.ly"),
+                    "com.ss.android.ugc.trill" to listOf("tiktok.com", "tiktokv.com", "tiktokcdn.com"),
+                    "com.spotify.music" to listOf("spotify.com", "scdn.co", "spotifycdn.com"),
+                    "com.discord" to listOf("discord.com", "discord.gg", "discordapp.com", "discord.media"),
+                    "com.netflix.mediaclient" to listOf("netflix.com", "nflxvideo.net", "nflxso.net", "nflximg.net"),
+                    "tv.twitch.android.app" to listOf("twitch.tv", "jtvnw.net", "ttvnw.net"),
+                    "com.reddit.frontpage" to listOf("reddit.com", "redd.it", "redditmedia.com", "redditstatic.com"),
+                    "com.valvesoftware.android.steam.community" to listOf("steampowered.com", "steamcommunity.com", "steamstatic.com"),
+                    "com.roblox.client" to listOf("roblox.com", "rbxcdn.com"),
+                    "com.supercell.brawlstars" to listOf("supercell.com", "brawlstarsgame.com", "supercellid.com"),
+                    "com.supercell.clashroyale" to listOf("supercell.com", "clashroyaleapp.com"),
+                    "com.supercell.clashofclans" to listOf("supercell.com", "clashofclans.com"),
+                    "com.soundcloud.android" to listOf("soundcloud.com", "sndcdn.com"),
+                    "com.github.android" to listOf("github.com", "githubusercontent.com"),
+                    "notion.id" to listOf("notion.so", "notion.site"),
+                )
+                // Если все приложения в туннеле (например, выбранное 1 приложение в режиме
+                // «Только выбранные») имеют один и тот же отдельный DNS, используем его как
+                // fallback для системного netd (UID 0 / 1051 на Android 10–15).
+                val allowedApps = appPlan?.allowed.orEmpty()
+                val allowedDnsValues = if (allowedApps.isNotEmpty() && dnsOverrides.isNotEmpty()) {
+                    allowedApps.map { dnsOverrides[it].orEmpty() }.distinct()
+                } else emptyList()
+                appDnsFallbackArg = if (allowedDnsValues.size == 1 && allowedDnsValues[0].isNotEmpty()) {
+                    allowedDnsValues[0]
+                } else ""
+                dnsOverrides.forEach { (pkg, dnsArg) ->
+                    knownAppDomains[pkg]?.forEach { dom ->
+                        domainEntries.add("$dom=$dnsArg")
+                    }
+                }
+                domainDnsRaw.lines()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.startsWith("#") && '=' in it }
+                    .forEach { domainEntries.add(it) }
+                val domainDnsEnv = domainEntries.joinToString(";")
+                if (domainDnsEnv.isNotEmpty()) {
+                    env["MRTT_DOMAIN_DNS"] = domainDnsEnv
+                    env["MRTT_APP_DNS"] = "1"
+                }
+                if (params.goDnsArg.equals("auto", ignoreCase = true)) {
+                    env["MRTT_AUTO_DNS"] = "1"
+                    env["MRTT_APP_DNS"] = "1"
+                }
                 if (dnsOverrides.isNotEmpty()) env["MRTT_APP_DNS"] = "1"
                 when (appPlan?.dnsPolicy ?: DnsPolicyKind.ALL) {
                     DnsPolicyKind.NONE -> Unit
@@ -782,8 +893,27 @@ object TunnelManager {
                     }
                 }
                 env["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
+                SmartAiEngine.ensureInitialized(appContext)
+                env["MRTT_SMART_AI"] = if (SmartAiEngine.isEnabled()) "1" else "0"
                 if (binding != null) {
-                    binding.applyTo(env, context.applicationInfo.nativeLibraryDir)
+                    val tb = TurnBindings(appContext)
+                    val altBinding = runCatching {
+                        tb.alternateForProfile(
+                            params.profileId,
+                            params.peer,
+                            binding,
+                            bothMode = selectedProvider == "both",
+                        )
+                    }.getOrNull()
+                    val selectedProvider = runCatching {
+                        tb.providerForProfile(params.profileId, params.peer)
+                    }.getOrDefault(binding.provider)
+                    binding.applyTo(
+                        env,
+                        context.applicationInfo.nativeLibraryDir,
+                        altBinding,
+                        bothMode = selectedProvider == "both",
+                    )
                     if (binding.hasDnsTunnel) SettingsStore(context).mdttResolvers().takeIf(String::isNotBlank)
                         ?.let { env["MRTT_DNS_TUNNEL_RESOLVERS"] = it }
                 }
@@ -806,7 +936,7 @@ object TunnelManager {
                     isConnecting.value = false
                     markRunning(true)
                     stats.value = "Ожидание данных..."
-                    startLogReader(params.profileId, binding, providerLabel)
+                    startLogReader(params.profileId, binding, providerLabel, params.goDnsArg)
                     startWatchdog(appContext, params)
                     true
                 }
@@ -816,7 +946,8 @@ object TunnelManager {
                 }
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
                 writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
-                writeGoCommand(if (appDnsOverrides.isNotEmpty()) "APP_DNS_ON" else "APP_DNS_OFF")
+                val needAppDnsEngine = appDnsOverrides.isNotEmpty() || domainDnsEnv.isNotEmpty() || params.goDnsArg.equals("auto", ignoreCase = true)
+                writeGoCommand(if (needAppDnsEngine) "APP_DNS_ON" else "APP_DNS_OFF")
                 // Прямой выход: пока он выключен, Go не перехватывает ни один поток.
                 writeGoCommand(if (directExitPackages.isNotEmpty()) "DIRECT_EXIT_ON" else "DIRECT_EXIT_OFF")
                 if (appDnsOverrides.isNotEmpty()) {
@@ -942,7 +1073,7 @@ object TunnelManager {
     }
 
     @SuppressLint("StaticFieldLeak")
-    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String) {
+    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String, goDnsArg: String) {
         val observedProcess = process ?: return
         val observedRawSocket = rawTunSockName
         readerJob = scope.launch {
@@ -986,7 +1117,23 @@ object TunnelManager {
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("DNS_OWNER|")) {
-                        answerDnsOwner(lineTrim, observedProcess)
+                        // inet_diag может блокироваться на загруженной системе.
+                        // Не даём ему останавливать чтение статистики и остальных
+                        // команд Go; очередь ограничена, чтобы не накапливать
+                        // неограниченное число DNS-запросов.
+                        try {
+                            dnsOwnerExecutor.execute {
+                                if (process === observedProcess) {
+                                    runCatching { answerDnsOwner(lineTrim, observedProcess) }
+                                }
+                            }
+                        } catch (_: java.util.concurrent.RejectedExecutionException) {
+                            val id = lineTrim.split('|').getOrNull(1)
+                            if (id != null) {
+                                writeGoCommand("DNS_OWNER_ANSWER|$id|0", observedProcess)
+                            }
+                            noteDnsOwnerIssue("очередь определения UID переполнена — используется DNS туннеля")
+                        }
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("FLOW_OWNER|")) {
@@ -1072,7 +1219,7 @@ object TunnelManager {
                     // 0a. WRAP auth timeout — не фатально для отдельного воркера.
                     // Критичным считаем только ситуацию, когда за стартовое окно не поднялся ни один поток.
                     if (lineTrim.contains("WRAP_AUTH_TIMEOUT", true)) {
-                        if (activeWorkers.value > 0) {
+                        if (activeWorkers.value > 0 || sessionEverActive) {
                             wrapAuthTimeoutCount = 0
                             updateLog(
                                 "wrap_timeout_recovered",
@@ -1124,6 +1271,50 @@ object TunnelManager {
                             }
                             else -> {
                                 writeCaptchaResult("error:invalid CAPTCHA_SOLVE format")
+                            }
+                        }
+                        return@forEachLine
+                    }
+
+                    // Живые DNS-запросы из RAW-туннеля для MRTT Smart AI (только когда AI включён).
+                    if (lineTrim.startsWith("MRTT_AI_DNS|")) {
+                        val parts = lineTrim.substringAfter("MRTT_AI_DNS|").split('|', limit = 2)
+                        val domain = parts.getOrNull(0).orEmpty()
+                        val blocked = parts.getOrNull(1) == "1"
+                        val ctx = lastContext?.get()
+                        if (ctx != null && domain.isNotEmpty()) {
+                            SmartAiEngine.observeLiveDomain(ctx, domain, blocked)
+                        }
+                        return@forEachLine
+                    }
+
+                    // Сервер переключил транспорт VK/MAX или обновил список привязок: синхронизируем профиль.
+                    if (lineTrim.startsWith("MRTT_BINDING_SYNC|")) {
+                        val parts = lineTrim.substringAfter("MRTT_BINDING_SYNC|").split('|', limit = 2)
+                        val ctx = lastContext?.get()
+                        if (ctx != null && profileId.isNotBlank() && parts.isNotEmpty()) {
+                            val syncedProvider = parts[0].trim()
+                            val syncedBound = parts.getOrNull(1).orEmpty().split(',').map(String::trim).filter(String::isNotEmpty)
+                            val prior = bindingUpdateJob
+                            bindingUpdateJob = launch(Dispatchers.IO) {
+                                prior?.join()
+                                runCatching {
+                                    val changed = TurnBindings(ctx).syncFromServer(profileId, syncedProvider, syncedBound)
+                                    val active = currentParams
+                                    if (changed && running.value && active != null && active.profileId == profileId) {
+                                        val provLabel = if (syncedProvider == "both") "VK + MAX" else syncedProvider.uppercase()
+                                        updateLog(
+                                            "binding_sync_restart",
+                                            "[СИНК] Сервер переключил транспорт на $provLabel — переподключаюсь…",
+                                            2,
+                                            false,
+                                        )
+                                        start(ctx, active, isSwitching = true)
+                                    }
+                                }.onFailure { err ->
+                                    if (err is kotlinx.coroutines.CancellationException) throw err
+                                    updateLog("binding_sync_save", "Не удалось сохранить синхронизацию транспорта", 50, true)
+                                }
                             }
                         }
                         return@forEachLine
@@ -1200,9 +1391,12 @@ object TunnelManager {
                     // 1. Статистика (Обновляемая строка)
                     if (lineTrim.contains("[СТАТИСТИКА]")) {
                         val payload = lineTrim.substringAfter("[СТАТИСТИКА]").trim()
-                        val msg = payload.substringBefore(" | rate=")
+                        // В компактном статусе оставляем кумулятивный трафик
+                        // и скорость; полный payload с очередями идёт в журнал.
+                        val msg = payload.substringBefore(" | очереди:")
                         stats.value = msg
-                        val rate = payload.substringAfter(" | rate=", "").split(',', limit = 2)
+                        val ratePayload = payload.substringAfter(" | rate=", "").substringBefore(" |")
+                        val rate = ratePayload.split(',', limit = 2)
                         val down = rate.getOrNull(0)?.toLongOrNull()
                         val up = rate.getOrNull(1)?.toLongOrNull()
                         if (down != null && down >= 0L && up != null && up >= 0L) {
@@ -1256,7 +1450,7 @@ object TunnelManager {
                             lastUplinkMb = uplinkMb
                         }
 
-                        updateLog("stats", "[СТАТИСТИКА] $msg", 3, false)
+                        updateLog("stats", "[СТАТИСТИКА] $payload", 3, false)
                         return@forEachLine
                     }
 
@@ -1455,7 +1649,8 @@ object TunnelManager {
                                 k to v
                             }
                             val ip = fields["IP"].orEmpty()
-                            val dnsCsv = fields["DNS"].orEmpty()
+                            val serverDnsCsv = fields["DNS"].orEmpty()
+                            val dnsCsv = resolveClientTunnelDnsCsv(goDnsArg, serverDnsCsv)
                             val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
@@ -2219,6 +2414,17 @@ object TunnelManager {
         Thread(r, "mrtt-flow-owner").apply { isDaemon = true }
     }
 
+    /** Отдельный bounded pool для DNS: не смешивается с FLOW_OWNER и не блокирует log reader. */
+    private val dnsOwnerExecutor = java.util.concurrent.ThreadPoolExecutor(
+        4,
+        4,
+        0L,
+        TimeUnit.MILLISECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(256),
+    ) { r ->
+        Thread(r, "mrtt-dns-owner").apply { isDaemon = true }
+    }
+
     /** Момент последней диагностики неудачного поиска UID для DNS (не чаще раза в 30 с). */
     @Volatile
     private var dnsOwnerDiagAtMs = 0L
@@ -2230,15 +2436,36 @@ object TunnelManager {
     /** Индивидуальные переопределения DNS по имени пакета (пусто — у всех DNS по умолчанию). */
     @Volatile
     private var appDnsOverrides: Map<String, String> = emptyMap()
+    private var appDnsFallbackArg: String = ""
+    private var activeBindingLabel: String = ""
 
     /** Актуальное состояние главного выключателя AdBlock для текущей Go-сессии. */
     @Volatile
     private var adBlockEnabled: Boolean = false
 
+    /** Вызывается фоновой синхронизацией при смене VK/MAX на сервере. */
+    fun onProfileProviderSynced(context: Context, profileId: String, syncedProvider: String) {
+        val active = currentParams
+        if (running.value && active != null && active.profileId == profileId) {
+            updateLog(
+                "binding_sync_restart",
+                "[СИНК] Сервер переключил транспорт на ${syncedProvider.uppercase()} — переподключаюсь…",
+                2,
+                false,
+            )
+            start(context.applicationContext, active, isSwitching = true)
+        }
+    }
+
     /** Немедленно включает или выключает DNS-фильтр AdBlock в работающем Go-процессе. */
     fun setAdBlockEnabled(enabled: Boolean) {
         adBlockEnabled = enabled
         writeGoCommand(if (enabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
+    }
+
+    /** Немедленно включает или выключает отправку живых DNS-запросов в MRTT Smart AI. */
+    fun setSmartAiEnabled(enabled: Boolean) {
+        writeGoCommand(if (enabled) "SMART_AI_ON" else "SMART_AI_OFF")
     }
 
     /** Немедленно обновляет карту индивидуальных DNS приложений для работающего Go-процесса. */
@@ -2256,6 +2483,13 @@ object TunnelManager {
             2,
             false,
         )
+    }
+
+    private fun noteDnsOwnerIssue(message: String) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - dnsOwnerDiagAtMs < 30_000L) return
+        dnsOwnerDiagAtMs = now
+        addRawDiagLog("[DNS-APP] $message", isError = true)
     }
 
     /**
@@ -2279,30 +2513,28 @@ object TunnelManager {
             if (needUidForAd) {
                 wants = packages != null && packages.none { it in exempt }
             }
-            if (needUidForDns && packages != null) {
-                dnsArg = AppDns.pickForPackages(packages, overrides).orEmpty()
+            if (needUidForDns) {
+                dnsArg = if (packages != null) AppDns.pickForPackages(packages, overrides).orEmpty() else ""
+                if (dnsArg.isEmpty() && appDnsFallbackArg.isNotEmpty()) {
+                    dnsArg = appDnsFallbackArg
+                }
                 if (dnsArg.isNotEmpty()) {
                     // Раз в 30 с подтверждаем в логе, что переопределение сработало.
                     val nowOk = android.os.SystemClock.elapsedRealtime()
                     if (nowOk - dnsOwnerOkAtMs >= 30_000L) {
                         dnsOwnerOkAtMs = nowOk
-                        val pkg = packages.firstOrNull() ?: "?"
+                        val pkg = packages?.firstOrNull() ?: "netd"
                         updateLog("dns_app_applied", "[DNS-APP] Отдельный DNS применён: $pkg → $dnsArg", 2, false)
                     }
                 }
             }
-            if (needUidForDns && packages == null) {
-                // Раз в 30 с фиксируем в логе, что владельца DNS-запроса найти не удалось:
-                // без UID переопределение DNS приложения молча не применяется.
-                val now = android.os.SystemClock.elapsedRealtime()
-                if (now - dnsOwnerDiagAtMs >= 30_000L) {
-                    dnsOwnerDiagAtMs = now
-                    addRawDiagLog(
-                        "[DNS-APP] UID владельца DNS-запроса не найден — используется DNS туннеля (api=${android.os.Build.VERSION.SDK_INT})",
-                        isError = true,
-                    )
-                }
+            if (needUidForDns && packages == null && dnsArg.isEmpty()) {
+                noteDnsOwnerIssue(
+                    "UID владельца DNS-запроса не найден (системный netd) — для точного выбора добавьте домен в «DNS для доменов»",
+                )
             }
+        } else if (needUidForDns) {
+            noteDnsOwnerIssue("отдельный DNS требует Android 10 (API 29+) — используется DNS туннеля")
         }
         val flag = if (wants) 1 else 0
         val answer = if (dnsArg.isNotEmpty()) "DNS_OWNER_ANSWER|$id|$flag|$dnsArg" else "DNS_OWNER_ANSWER|$id|$flag"
@@ -2310,14 +2542,20 @@ object TunnelManager {
     }
 
     private fun resolveUdpOwnerPackages(fields: List<String>): Array<String>? =
-        resolveOwnerPackages(fields, android.system.OsConstants.IPPROTO_UDP)
+        resolveOwnerPackages(fields, android.system.OsConstants.IPPROTO_UDP) { error ->
+            noteDnsOwnerIssue("Android UID lookup error: ${error::class.simpleName}: ${error.message}")
+        }
 
     /**
      * Владелец сокета по UID (API 29+): fields = [заголовок, id, src, sport, dst, dport, …].
      * Точный поиск, затем повтор только по локальному порту — ядро Android
      * (баг aosp/755889) для sendto-сокетов держит локальный адрес 0.0.0.0.
      */
-    private fun resolveOwnerPackages(fields: List<String>, proto: Int): Array<String>? {
+    private fun resolveOwnerPackages(
+        fields: List<String>,
+        proto: Int,
+        onError: (Throwable) -> Unit = {},
+    ): Array<String>? {
         if (fields.size < 6 || android.os.Build.VERSION.SDK_INT < 29) return null
         return runCatching {
             val ctx = lastContext?.get() ?: return@runCatching null
@@ -2326,25 +2564,10 @@ object TunnelManager {
             val dport = fields[5].toIntOrNull() ?: return@runCatching null
             val src = java.net.InetAddress.getByName(fields[2])
             val dst = java.net.InetAddress.getByName(fields[4])
-            val remote = InetSocketAddress(dst, dport)
-            var uid = cm.getConnectionOwnerUid(
-                proto,
-                InetSocketAddress(src, sport),
-                remote,
-            )
-            if (uid < 0) {
-                // Сокет мог отправлять пакеты через sendto без connect(): ядро держит
-                // локальный адрес 0.0.0.0, и точное сравнение не находит владельца.
-                // Повторяем поиск только по локальному порту (wildcard 0.0.0.0).
-                uid = cm.getConnectionOwnerUid(
-                    proto,
-                    InetSocketAddress(java.net.InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), sport),
-                    remote,
-                )
-            }
+            val uid = ConnectionOwnerLookup.resolve(cm, proto, src, sport, dst, dport)
             if (uid < 0) return@runCatching null
             ctx.packageManager.getPackagesForUid(uid)
-        }.getOrNull()
+        }.onFailure(onError).getOrNull()
     }
 
     /**
@@ -2499,7 +2722,11 @@ object TunnelManager {
             appendLine("Протокол: ${p.protocol}")
             appendLine("Воркеров на хеш: ${p.workersPerHash}")
             appendLine("Маскировка: ${p.obfsMode}")
-            appendLine("VK auth: " + if (teamsActive) "VK Teams" else "${p.vkAuthMode} (${p.vkAnonPath})")
+            appendLine("Транспорт: " + when {
+                activeBindingLabel.isNotBlank() -> activeBindingLabel
+                teamsActive -> "VK Teams"
+                else -> "${activeProviderLabel.orEmpty().ifBlank { "VK" }} (${p.vkAuthMode})"
+            })
             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
             appendLine("DNS: ${p.goDnsArg}")
             appendLine("Без DTLS: ${p.noDtls}")
@@ -2639,6 +2866,37 @@ object TunnelManager {
             }
         }
         armPipelineStepTimeout(next)
+    }
+
+    /**
+     * Resolves the IPv4 DNS list to pass into RawTunVpnService.Builder.addDnsServer().
+     * Honors the user's selected DNS preset/custom IP in the app instead of always
+     * overriding it with the server's default Cloudflare (1.1.1.1,1.0.0.1) from RAWCONF.
+     */
+    private fun resolveClientTunnelDnsCsv(goDnsArg: String, serverFallbackCsv: String): String {
+        val trimmed = goDnsArg.trim()
+        if (trimmed.isEmpty() || trimmed.equals("operator", ignoreCase = true)) {
+            return serverFallbackCsv
+        }
+        val display = SettingsStore.goDnsDisplayFromArg(trimmed)
+        val ipv4FromDisplay = display.servers.mapNotNull { raw ->
+            val clean = raw.trim().removePrefix("udp://").removePrefix("tcp://")
+                .substringBefore(':').trim()
+            if (clean.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))) clean else null
+        }.distinct()
+        if (ipv4FromDisplay.isNotEmpty()) {
+            return ipv4FromDisplay.joinToString(",")
+        }
+        // Fallback IPv4 mapping when the user picked a DoH preset (Builder.addDnsServer takes IPv4).
+        val preset = display.preset.lowercase()
+        return when {
+            preset.contains("google") -> "8.8.8.8,8.8.4.4"
+            preset.contains("cloudflare") -> "1.1.1.1,1.0.0.1"
+            preset.contains("quad9") -> "9.9.9.9,149.112.112.112"
+            preset.contains("adguard") -> "94.140.14.14,94.140.15.15"
+            preset.contains("yandex") -> "77.88.8.8,77.88.8.1"
+            else -> serverFallbackCsv
+        }
     }
 
     private fun failConnectionPipeline(step: ConnectionStep) {

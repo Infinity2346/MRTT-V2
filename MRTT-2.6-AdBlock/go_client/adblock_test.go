@@ -206,3 +206,69 @@ func TestAdFilterDisabledSkipsOwnerLookup(t *testing.T) {
 		t.Fatal("expected disabled filter to return false without blocking")
 	}
 }
+
+func TestExtractTLSSNI(t *testing.T) {
+	host := "gemini.google.com"
+	// Build minimal TLS ClientHello with SNI extension
+	sniEntry := append([]byte{0x00, 0x00, byte(len(host))}, []byte(host)...)
+	sniList := append([]byte{0x00, byte(len(sniEntry))}, sniEntry...)
+	sniExt := append([]byte{0x00, 0x00, 0x00, byte(len(sniList))}, sniList...)
+	exts := append([]byte{0x00, byte(len(sniExt))}, sniExt...)
+
+	body := make([]byte, 0, 128)
+	body = append(body, 0x03, 0x03)       // TLS 1.2
+	body = append(body, make([]byte, 32)...) // random
+	body = append(body, 0x00)             // session id len = 0
+	body = append(body, 0x00, 0x02, 0x13, 0x01) // 1 cipher suite
+	body = append(body, 0x01, 0x00)       // compression null
+	body = append(body, exts...)
+
+	hs := append([]byte{0x01, 0x00, byte(len(body) >> 8), byte(len(body))}, body...)
+	rec := append([]byte{0x16, 0x03, 0x01, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+
+	ip := make([]byte, 20)
+	ip[0] = 0x45
+	ip[9] = 6 // TCP
+	tcp := make([]byte, 20)
+	tcp[12] = 0x50 // 20-byte TCP header
+	pkt := append(append(ip, tcp...), rec...)
+
+	if got := extractTLSSNI(pkt); got != host {
+		t.Fatalf("extractTLSSNI() = %q, want %q", got, host)
+	}
+}
+
+func TestExtractHTTPHostAndIdentifyServiceByIP(t *testing.T) {
+	// Plain HTTP Host extraction (no ClientHello)
+	ip := make([]byte, 20)
+	ip[0] = 0x45
+	ip[9] = 6
+	tcp := make([]byte, 20)
+	binary.BigEndian.PutUint16(tcp[2:4], 80)
+	tcp[12] = 0x50
+	httpPayload := []byte("GET / HTTP/1.1\r\nHost: disk.yandex.ru\r\n\r\n")
+	httpPkt := append(append(ip, tcp...), httpPayload...)
+	if got := extractHTTPHost(httpPkt); got != "disk.yandex.ru" {
+		t.Fatalf("extractHTTPHost() = %q, want disk.yandex.ru", got)
+	}
+
+	// Destination IP fallback (QUIC / MTProto without ClientHello)
+	for _, tc := range []struct {
+		dst  [4]byte
+		want string
+	}{
+		{[4]byte{149, 154, 167, 50}, "telegram.org"},
+		{[4]byte{142, 250, 74, 14}, "google.com"},
+		{[4]byte{77, 88, 55, 80}, "yandex.ru"},
+		{[4]byte{87, 240, 137, 164}, "vk.com"},
+		{[4]byte{128, 116, 12, 34}, "roblox.com"},
+	} {
+		p := make([]byte, 28)
+		p[0] = 0x45
+		p[9] = 17 // UDP (QUIC)
+		copy(p[16:20], tc.dst[:])
+		if got := identifyServiceByIP(p); got != tc.want {
+			t.Fatalf("identifyServiceByIP(%v) = %q, want %q", tc.dst, got, tc.want)
+		}
+	}
+}

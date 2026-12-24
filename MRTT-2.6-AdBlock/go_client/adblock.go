@@ -93,7 +93,19 @@ type AdFilter struct {
 // MRTT_ADBLOCK_UID turns on per-app decisions via DNS_OWNER commands.
 var adFilter *AdFilter
 
+var smartAIEnabled atomic.Bool
+
+var smartAIDedup = struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}{
+	seen: make(map[string]time.Time),
+}
+
 func init() {
+	if os.Getenv("MRTT_SMART_AI") == "1" {
+		smartAIEnabled.Store(true)
+	}
 	if path := os.Getenv("MRTT_ADBLOCK"); path != "" {
 		f := &AdFilter{path: path, perApp: os.Getenv("MRTT_ADBLOCK_UID") != ""}
 		if os.Getenv("MRTT_ADBLOCK_ENABLED") == "0" {
@@ -123,6 +135,314 @@ func adblockSetEnabled(enabled bool) {
 	if adFilter != nil {
 		adFilter.SetEnabled(enabled)
 	}
+}
+
+func smartAISetEnabled(enabled bool) {
+	smartAIEnabled.Store(enabled)
+}
+
+func extractDNSQueryDomain(p []byte) string {
+	if !IsDNS(p) {
+		return ""
+	}
+	offset := 40
+	var domain strings.Builder
+	for {
+		if offset >= len(p) {
+			return ""
+		}
+		size := int(p[offset])
+		offset++
+		if size == 0 {
+			break
+		}
+		if size > 63 || offset+size >= 295 || offset+size > len(p) {
+			return ""
+		}
+		label := p[offset : offset+size]
+		for _, b := range label {
+			if b < 0x20 || b > 0x7e || b == '.' {
+				return ""
+			}
+		}
+		if domain.Len() > 0 {
+			domain.WriteByte('.')
+		}
+		domain.Write(label)
+		offset += size
+	}
+	if domain.Len() == 0 {
+		return ""
+	}
+	return strings.ToLower(domain.String())
+}
+
+func observeSmartAIDNS(pkt []byte, blocked bool) {
+	if !smartAIEnabled.Load() {
+		return
+	}
+	domain := extractDNSQueryDomain(pkt)
+	if domain == "" {
+		return
+	}
+	now := time.Now()
+	smartAIDedup.mu.Lock()
+	if prev, ok := smartAIDedup.seen[domain]; ok && now.Sub(prev) < 30*time.Second {
+		smartAIDedup.mu.Unlock()
+		return
+	}
+	if len(smartAIDedup.seen) > 2048 {
+		clear(smartAIDedup.seen)
+	}
+	smartAIDedup.seen[domain] = now
+	smartAIDedup.mu.Unlock()
+
+	flag := "0"
+	if blocked {
+		flag = "1"
+	}
+	fmt.Printf("MRTT_AI_DNS|%s|%s\n", domain, flag)
+}
+
+func observeSmartAIDomain(domain string, blocked bool) {
+	if !smartAIEnabled.Load() || domain == "" {
+		return
+	}
+	now := time.Now()
+	smartAIDedup.mu.Lock()
+	if prev, ok := smartAIDedup.seen[domain]; ok && now.Sub(prev) < 30*time.Second {
+		smartAIDedup.mu.Unlock()
+		return
+	}
+	if len(smartAIDedup.seen) > 2048 {
+		clear(smartAIDedup.seen)
+	}
+	smartAIDedup.seen[domain] = now
+	smartAIDedup.mu.Unlock()
+
+	flag := "0"
+	if blocked {
+		flag = "1"
+	}
+	fmt.Printf("MRTT_AI_DNS|%s|%s\n", domain, flag)
+}
+
+// extractTLSSNI extracts the plaintext SNI hostname from an IPv4/TCP TLS ClientHello packet
+// so Smart AI observes visited HTTPS websites even when apps use DoH, DoT, or cached DNS.
+func extractTLSSNI(p []byte) string {
+	if len(p) < 60 || p[0]>>4 != 4 || p[9] != 6 {
+		return ""
+	}
+	ipLen := int(p[0]&0x0f) * 4
+	if ipLen < 20 || len(p) < ipLen+20 {
+		return ""
+	}
+	tcpLen := int(p[ipLen+12]>>4) * 4
+	if tcpLen < 20 || len(p) < ipLen+tcpLen+43 {
+		return ""
+	}
+	data := p[ipLen+tcpLen:]
+	// TLS record: Handshake (0x16), major version 0x03, Handshake type ClientHello (0x01).
+	if data[0] != 0x16 || data[1] != 0x03 || data[5] != 0x01 {
+		return ""
+	}
+	// Skip record header (5) + handshake header (4) + client version (2) + random (32) = 43.
+	pos := 43
+	if pos >= len(data) {
+		return ""
+	}
+	// Session ID
+	sidLen := int(data[pos])
+	pos += 1 + sidLen
+	if pos+2 > len(data) {
+		return ""
+	}
+	// Cipher Suites
+	csLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+	pos += 2 + csLen
+	if pos+1 > len(data) {
+		return ""
+	}
+	// Compression Methods
+	cmLen := int(data[pos])
+	pos += 1 + cmLen
+	if pos+2 > len(data) {
+		return ""
+	}
+	// Extensions
+	extTotal := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+	pos += 2
+	extEnd := pos + extTotal
+	if extEnd > len(data) {
+		extEnd = len(data)
+	}
+	for pos+4 <= extEnd {
+		extType := binary.BigEndian.Uint16(data[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > extEnd {
+			break
+		}
+		if extType == 0x0000 && extLen >= 5 { // server_name
+			listLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+			sPos := pos + 2
+			sEnd := min(pos+2+listLen, pos+extLen)
+			for sPos+3 <= sEnd {
+				nameType := data[sPos]
+				nameLen := int(binary.BigEndian.Uint16(data[sPos+1 : sPos+3]))
+				sPos += 3
+				if sPos+nameLen > sEnd {
+					break
+				}
+				if nameType == 0x00 && nameLen > 0 && nameLen <= 253 {
+					host := strings.ToLower(string(data[sPos : sPos+nameLen]))
+					if strings.Contains(host, ".") {
+						return host
+					}
+				}
+				sPos += nameLen
+			}
+		}
+		pos += extLen
+	}
+	return ""
+}
+
+var smartAIPktSample atomic.Uint64
+
+func observeSmartAITLSSNI(pkt []byte) {
+	if !smartAIEnabled.Load() {
+		return
+	}
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return
+	}
+	// Fast-path: check TLS ClientHello / HTTP Host only on TCP packets with matching first byte.
+	if pkt[9] == 6 && len(pkt) >= 56 {
+		ipLen := int(pkt[0]&0x0f) * 4
+		if ipLen >= 20 && len(pkt) >= ipLen+20 {
+			tcpLen := int(pkt[ipLen+12]>>4) * 4
+			off := ipLen + tcpLen
+			if tcpLen >= 20 && off+6 < len(pkt) {
+				b0 := pkt[off]
+				if b0 == 0x16 {
+					if sni := extractTLSSNI(pkt); sni != "" {
+						observeSmartAIDomain(sni, false)
+						return
+					}
+				} else if b0 == 'G' || b0 == 'P' || b0 == 'H' {
+					if host := extractHTTPHost(pkt); host != "" {
+						observeSmartAIDomain(host, false)
+						return
+					}
+				}
+			}
+		}
+	}
+	// Sample IP-prefix fallback 1-in-512 packets so video/download hot path has ~0 overhead.
+	if smartAIPktSample.Add(1)&511 == 0 {
+		if svc := identifyServiceByIP(pkt); svc != "" {
+			observeSmartAIDomain(svc, false)
+		}
+	}
+}
+
+// extractHTTPHost extracts the Host header from plaintext IPv4/TCP HTTP requests (port 80/8080).
+func extractHTTPHost(p []byte) string {
+	if len(p) < 56 || p[0]>>4 != 4 || p[9] != 6 {
+		return ""
+	}
+	ipLen := int(p[0]&0x0f) * 4
+	if ipLen < 20 || len(p) < ipLen+20 {
+		return ""
+	}
+	dstPort := binary.BigEndian.Uint16(p[ipLen+2 : ipLen+4])
+	if dstPort != 80 && dstPort != 8080 {
+		return ""
+	}
+	tcpLen := int(p[ipLen+12]>>4) * 4
+	if tcpLen < 20 || len(p) <= ipLen+tcpLen+16 {
+		return ""
+	}
+	payload := string(p[ipLen+tcpLen : min(len(p), ipLen+tcpLen+512)])
+	idx := strings.Index(strings.ToLower(payload), "\r\nhost:")
+	if idx < 0 {
+		return ""
+	}
+	rest := payload[idx+7:]
+	if end := strings.IndexAny(rest, "\r\n"); end >= 0 {
+		rest = rest[:end]
+	}
+	host := strings.ToLower(strings.TrimSpace(rest))
+	if colon := strings.IndexByte(host, ':'); colon > 0 {
+		host = host[:colon]
+	}
+	if len(host) >= 4 && len(host) <= 253 && strings.Contains(host, ".") {
+		return host
+	}
+	return ""
+}
+
+type ipServicePrefix struct {
+	net  uint32
+	mask uint32
+	host string
+}
+
+var knownIPServices = []ipServicePrefix{
+	// Telegram MTProto / DC ranges
+	{0x959aa000, 0xfffff000, "telegram.org"}, // 149.154.160.0/20
+	{0x5b6c0400, 0xfffffc00, "telegram.org"}, // 91.108.4.0/22
+	{0x5b6c0800, 0xfffffc00, "telegram.org"}, // 91.108.8.0/22
+	{0x5b6c0c00, 0xfffffc00, "telegram.org"}, // 91.108.12.0/22
+	{0x5b6c1000, 0xfffffc00, "telegram.org"}, // 91.108.16.0/22
+	{0x5b6c3800, 0xfffffc00, "telegram.org"}, // 91.108.56.0/22
+	// Yandex
+	{0x05ffff00, 0xffffff00, "yandex.ru"}, // 5.255.255.0/24
+	{0x4d580000, 0xffffc000, "yandex.ru"}, // 77.88.0.0/18
+	{0x57fafa00, 0xffffff00, "yandex.ru"}, // 87.250.250.0/24
+	{0x5d9e8600, 0xffffff00, "yandex.ru"}, // 93.158.134.0/24
+	{0xd5b4c100, 0xffffff00, "yandex.ru"}, // 213.180.193.0/24
+	{0xd5b4cc00, 0xffffff00, "yandex.ru"}, // 213.180.204.0/24
+	// VK / Mail.ru
+	{0x57f08000, 0xffffc000, "vk.com"}, // 87.240.128.0/18
+	{0x5f8ec000, 0xfffff000, "vk.com"}, // 95.142.192.0/20
+	{0xd9458000, 0xfffff000, "mail.ru"}, // 217.69.128.0/20
+	// Google / YouTube / QUIC
+	{0x8efa0000, 0xfffe0000, "google.com"}, // 142.250.0.0/15
+	{0xacd90000, 0xffff0000, "google.com"}, // 172.217.0.0/16
+	{0xd83ac000, 0xffffe000, "google.com"}, // 216.58.192.0/19
+	{0x4a7d0000, 0xffff0000, "google.com"}, // 74.125.0.0/16
+	// Meta / Instagram / WhatsApp
+	{0x1f0d4000, 0xffffc000, "instagram.com"}, // 31.13.64.0/18
+	{0x9df00000, 0xffff0000, "instagram.com"}, // 157.240.0.0/16
+	// Discord
+	{0xa29f8000, 0xfffff000, "discord.com"}, // 162.159.128.0/20
+	// Roblox
+	{0x80740000, 0xffff8000, "roblox.com"}, // 128.116.0.0/17
+	// Steam / Valve
+	{0x9b85e000, 0xffffe000, "steampowered.com"}, // 155.133.224.0/19
+	{0xa2fec000, 0xfffff800, "steampowered.com"}, // 162.254.192.0/21
+	// Ozon / Wildberries / Sber / Gosuslugi
+	{0xb949c000, 0xfffffc00, "ozon.ru"},       // 185.73.192.0/22
+	{0xb9935000, 0xfffffc00, "wildberries.ru"}, // 185.147.80.0/22
+	{0xb99d6000, 0xfffffc00, "sberbank.ru"},   // 185.157.96.0/22
+	{0x6dcf0000, 0xfffff000, "gosuslugi.ru"},  // 109.207.0.0/20
+}
+
+// identifyServiceByIP maps destination IPv4 packets (including QUIC UDP:443 & MTProto)
+// to known major services when neither DNS nor TLS ClientHello SNI was seen.
+func identifyServiceByIP(p []byte) string {
+	if len(p) < 20 || p[0]>>4 != 4 {
+		return ""
+	}
+	dst := binary.BigEndian.Uint32(p[16:20])
+	for _, entry := range knownIPServices {
+		if (dst & entry.mask) == entry.net {
+			return entry.host
+		}
+	}
+	return ""
 }
 
 func (f *AdFilter) refresh() bool {
@@ -300,6 +620,8 @@ type dnsOwnerInfo struct {
 	dnsArg      string
 }
 
+const dnsOwnerResponseTimeout = 1500 * time.Millisecond
+
 var (
 	ownerNextID  uint64 = 1
 	ownerMu      sync.Mutex
@@ -347,11 +669,10 @@ func queryDNSOwner(ctx context.Context, p []byte) (dnsOwnerInfo, bool) {
 		binary.BigEndian.Uint16(p[20:22]),
 		p[16], p[17], p[18], p[19],
 		binary.BigEndian.Uint16(p[22:24]))
-	// Старая Android-сторона присылает ответ с задержкой (поиск владельца UDP-сокета
-	// через inet_diag): 150 мс не хватало при загруженном потоке логов, и переопределение
-	// DNS приложения молча откатывалось в DNS туннеля. Запас до 400 мс покрывает и
-	// повторный запрос по wildcard-адресу, оставаясь ниже DNS-таймаута приложения.
-	timer := time.NewTimer(400 * time.Millisecond)
+	// Android может выполнять несколько netlink lookup для UDP-сокета.
+	// Ответ больше не блокирует log reader, но все равно нужен запас на
+	// загруженную систему; 1,5 с остаётся ниже типичного DNS-таймаута приложения.
+	timer := time.NewTimer(dnsOwnerResponseTimeout)
 	defer timer.Stop()
 	select {
 	case info := <-ch:

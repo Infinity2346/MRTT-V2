@@ -163,6 +163,10 @@ func main() {
 				adblockSetEnabled(true)
 			case line == "ADBLOCK_OFF":
 				adblockSetEnabled(false)
+			case line == "SMART_AI_ON":
+				smartAISetEnabled(true)
+			case line == "SMART_AI_OFF":
+				smartAISetEnabled(false)
 			case line == "APP_DNS_ON":
 				setAppDNSEnabled(true)
 				log.Printf("[DNS-APP] Команда APP_DNS_ON получена — отдельный DNS приложений включён")
@@ -281,6 +285,9 @@ func main() {
 		hashes = []string{teamsLinkPlaceholder}
 	}
 	if binding != nil {
+		if *teamsCache != "" {
+			setTeamsCacheFile(*teamsCache)
+		}
 		hashes = []string{"server-binding-" + binding.provider}
 	}
 	if *checkHashes {
@@ -300,7 +307,11 @@ func main() {
 		diagProvider = "MAX"
 	}
 	if binding != nil {
-		log.Printf("[КЛИЕНТ] Серверная привязка TURN: %s", binding.provider)
+		bindingLabel := strings.ToUpper(binding.provider)
+		if binding.isBothMode() {
+			bindingLabel = "VK + MAX"
+		}
+		log.Printf("[КЛИЕНТ] Серверная привязка TURN: %s", bindingLabel)
 	} else {
 		log.Printf("[КЛИЕНТ] VK auth mode: %s", activeVkAuthMode)
 	}
@@ -363,6 +374,9 @@ func main() {
 		RawMode:    activeConnMode == "rawtun",
 		NativeSRTP: *nativeSRTP,
 		Transport:  activeTurnTransport,
+	}
+	if binding != nil {
+		binding.setTunnelParams(tp, peer)
 	}
 
 	diagCfg := &diagConfig{

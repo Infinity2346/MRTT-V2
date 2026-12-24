@@ -33,10 +33,7 @@ func (s *maxAccountStore) listAccounts() (map[string]string, error) {
 		if err != nil {
 			continue
 		}
-		accounts[id] = "max"
-		if account.Transport == "vk" {
-			accounts[id] = "vk"
-		}
+		accounts[id] = accountProviderFor(account.Transport)
 	}
 	return accounts, nil
 }
@@ -48,8 +45,8 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 		Days     int      `json:"days"`
 		Password string   `json:"password"`
 	}
-	if json.NewDecoder(io.LimitReader(input, 4096)).Decode(&request) != nil ||
-		len(request.Accounts) > 2 || request.Days < 1 || request.Days > 365 ||
+	if json.NewDecoder(io.LimitReader(input, 16384)).Decode(&request) != nil ||
+		len(request.Accounts) > 64 || request.Days < 1 || request.Days > 365 ||
 		len(request.Password) == 0 || len(request.Password) > 256 {
 		return nil, errors.New("invalid binding request")
 	}
@@ -72,32 +69,39 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 	passwordID := wrapKeyID(request.Password)
 	vkDigest := configBindingDigest("vk", request.Password)
 	maxDigest := configBindingDigest("max", request.Password)
+	okDigest := configBindingDigest("ok", request.Password)
 	for key, grant := range registry.Grants {
 		// The config's accounts are replaced as a whole; an empty list unbinds it
 		// (including any legacy grant stored under the derived key without PasswordID).
-		if grant.ExpiresAt <= now.Unix() || grant.PasswordID == passwordID || key == vkDigest || key == maxDigest {
+		if grant.ExpiresAt <= now.Unix() || grant.PasswordID == passwordID || key == vkDigest || key == maxDigest || key == okDigest {
 			delete(registry.Grants, key)
 		}
 	}
+	byProvider := make(map[string][]string)
+	seenAccount := make(map[string]bool, len(request.Accounts))
 	for _, id := range request.Accounts {
 		if !maxAccountID.MatchString(id) {
 			return nil, errors.New("invalid account ID")
 		}
+		if seenAccount[id] {
+			continue
+		}
+		seenAccount[id] = true
 		account, err := s.load(id)
 		if err != nil {
 			return nil, err
 		}
-		provider := "max"
-		if account.Transport == "vk" {
-			provider = "vk"
+		provider := accountProviderFor(account.Transport)
+		if registry.Sockets[provider] != "" {
+			return nil, errors.New("external adapter configured for provider")
 		}
-		if result[provider] != "" || registry.Sockets[provider] != "" {
-			return nil, errors.New("expected one built-in account per provider")
-		}
+		byProvider[provider] = append(byProvider[provider], id)
+	}
+	for provider, ids := range byProvider {
 		secret := bindingSecret(provider, request.Password)
 		digest := sha256.Sum256(secret[:])
 		registry.Grants[hex.EncodeToString(digest[:])] = bindingGrant{
-			Provider: provider, Account: id, Peer: request.Peer,
+			Provider: provider, Account: ids[0], Accounts: ids, Peer: request.Peer,
 			ExpiresAt: now.Add(time.Duration(request.Days) * 24 * time.Hour).Unix(), PasswordID: passwordID,
 		}
 		result[provider] = base64.RawURLEncoding.EncodeToString(secret[:])
@@ -170,14 +174,15 @@ func revokeConfigBindings(path string, passwords ...string) error {
 		return nil
 	}
 	ids := make(map[string]bool, len(passwords))
-	digests := make(map[string]bool, len(passwords)*2)
+	digests := make(map[string]bool, len(passwords)*3)
 	for _, password := range passwords {
 		if password == "" {
 			continue
 		}
 		ids[wrapKeyID(password)] = true
-		digests[configBindingDigest("vk", password)] = true
-		digests[configBindingDigest("max", password)] = true
+		for _, provider := range []string{"vk", "max", "ok"} {
+			digests[configBindingDigest(provider, password)] = true
+		}
 	}
 	if len(ids) == 0 {
 		return nil
@@ -260,32 +265,49 @@ func migrateBindingKeys(path string) error {
 }
 
 // listConfigBindings answers, for each config password in the request (same order),
-// which VK/MAX account the server issues TURN from, so the app shows and keeps the choice.
-func listConfigBindings(path string, input io.Reader) ([]map[string]string, error) {
+// which VK/MAX accounts the server issues TURN from, so the app shows and keeps the choice.
+func listConfigBindings(path string, input io.Reader) ([]map[string][]string, error) {
 	var request struct {
 		Passwords []string `json:"passwords"`
 	}
 	if json.NewDecoder(io.LimitReader(input, 1<<20)).Decode(&request) != nil || len(request.Passwords) > 4096 {
 		return nil, errors.New("invalid binding list request")
 	}
-	return lookupConfigBindings(path, request.Passwords)
+	return lookupConfigBindingsMulti(path, request.Passwords)
 }
 
 func lookupConfigBindings(path string, passwords []string) ([]map[string]string, error) {
-	result := make([]map[string]string, len(passwords))
+	multi, err := lookupConfigBindingsMulti(path, passwords)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]map[string]string, len(multi))
+	for i, m := range multi {
+		result[i] = make(map[string]string, len(m))
+		for provider, ids := range m {
+			if len(ids) > 0 {
+				result[i][provider] = ids[0]
+			}
+		}
+	}
+	return result, nil
+}
+
+func lookupConfigBindingsMulti(path string, passwords []string) ([]map[string][]string, error) {
+	result := make([]map[string][]string, len(passwords))
 	byID := make(map[string][]int, len(passwords))
-	byDigest := make(map[string][]int, len(passwords)*2)
+	byDigest := make(map[string][]int, len(passwords)*3)
 	for i, password := range passwords {
-		result[i] = map[string]string{}
+		result[i] = map[string][]string{}
 		if password == "" {
 			continue
 		}
 		id := wrapKeyID(password)
 		byID[id] = append(byID[id], i)
-		vkDigest := configBindingDigest("vk", password)
-		maxDigest := configBindingDigest("max", password)
-		byDigest[vkDigest] = append(byDigest[vkDigest], i)
-		byDigest[maxDigest] = append(byDigest[maxDigest], i)
+		for _, provider := range []string{"vk", "max", "ok"} {
+			digest := configBindingDigest(provider, password)
+			byDigest[digest] = append(byDigest[digest], i)
+		}
 	}
 	if path == "" || len(passwords) == 0 {
 		return result, nil
@@ -299,7 +321,8 @@ func lookupConfigBindings(path string, passwords []string) ([]map[string]string,
 	}
 	now := time.Now().Unix()
 	for key, grant := range registry.Grants {
-		if grant.Account == "" || grant.ExpiresAt <= now {
+		accounts := grant.accountList()
+		if len(accounts) == 0 || grant.ExpiresAt <= now {
 			continue
 		}
 		var indices []int
@@ -309,7 +332,7 @@ func lookupConfigBindings(path string, passwords []string) ([]map[string]string,
 			indices = byDigest[key]
 		}
 		for _, i := range indices {
-			result[i][grant.Provider] = grant.Account
+			result[i][grant.Provider] = accounts
 		}
 	}
 	return result, nil
@@ -331,8 +354,28 @@ func (s *maxAccountStore) removeAccount(path, id string) error {
 		return err
 	}
 	for key, grant := range registry.Grants {
-		if grant.Account == id && registry.Sockets[grant.Provider] == "" {
+		if registry.Sockets[grant.Provider] != "" {
+			continue
+		}
+		list := grant.accountList()
+		filtered := make([]string, 0, len(list))
+		removed := false
+		for _, acc := range list {
+			if acc == id {
+				removed = true
+			} else {
+				filtered = append(filtered, acc)
+			}
+		}
+		if !removed {
+			continue
+		}
+		if len(filtered) == 0 {
 			delete(registry.Grants, key)
+		} else {
+			grant.Account = filtered[0]
+			grant.Accounts = filtered
+			registry.Grants[key] = grant
 		}
 	}
 	if err := writeBindingRegistry(path, registry); err != nil {

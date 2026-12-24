@@ -12,17 +12,18 @@ import (
 )
 
 type managedSubscription struct {
-	ID         string                 `json:"id"`
-	Name       string                 `json:"name"`
-	Enabled    bool                   `json:"enabled"`
-	Accounts   map[string]string      `json:"accounts,omitempty"`
-	Provider   string                 `json:"provider,omitempty"`
-	GroupID    string                 `json:"group_id,omitempty"`
-	MaxDevices int                    `json:"max_devices,omitempty"`
-	ExpiresAt  *int64                 `json:"expires_at,omitempty"`
-	Admission  *subscriptionAdmission `json:"admission,omitempty"`
-	Nodes      []string               `json:"nodes,omitempty"`
-	Admitted   []string               `json:"admitted_devices,omitempty"`
+	ID            string                 `json:"id"`
+	Name          string                 `json:"name"`
+	Enabled       bool                   `json:"enabled"`
+	Accounts      map[string]string      `json:"accounts,omitempty"`
+	AccountsMulti map[string][]string    `json:"accounts_multi,omitempty"`
+	Provider      string                 `json:"provider,omitempty"`
+	GroupID       string                 `json:"group_id,omitempty"`
+	MaxDevices    int                    `json:"max_devices,omitempty"`
+	ExpiresAt     *int64                 `json:"expires_at,omitempty"`
+	Admission     *subscriptionAdmission `json:"admission,omitempty"`
+	Nodes         []string               `json:"nodes,omitempty"`
+	Admitted      []string               `json:"admitted_devices,omitempty"`
 }
 
 func subscriptionDeviceID(subscriptionID, wireDeviceID string) string {
@@ -244,7 +245,7 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 			writeAdminError(w, http.StatusBadRequest, "invalid subscription name or members")
 			return
 		}
-		if in.Provider != "vk" && in.Provider != "max" {
+		if !isValidDefaultProvider(in.Provider) {
 			writeAdminError(w, http.StatusBadRequest, "invalid transport provider")
 			return
 		}
@@ -315,11 +316,11 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 			delete(existing, source)
 		}
 	case "defaults":
-		if in.Provider != "vk" && in.Provider != "max" {
+		if !isValidDefaultProvider(in.Provider) {
 			writeAdminError(w, http.StatusBadRequest, "invalid transport provider")
 			return
 		}
-		current.Accounts, current.Provider = in.Accounts, in.Provider
+		current.Accounts, current.AccountsMulti, current.Provider = in.Accounts, in.AccountsMulti, in.Provider
 		next.Subscriptions[in.ID] = current
 		clear(existing)
 	case "admission":

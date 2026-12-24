@@ -1059,7 +1059,7 @@ setup_mrtt_service() {
         docker_bin=$(command -v docker)
         unit_deps=$'\nRequires=docker.service\nAfter=docker.service'
         # Сеть хоста: порты, туннель и правила те же, что у обычной службы.
-        exec_start="${docker_bin} run --rm --name ${DOCKER_NAME} --network host --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun -v ${MRTT_CONFIG_DIR}:${MRTT_CONFIG_DIR} -v /etc/mdtt:/etc/mdtt:ro --log-driver journald ${DOCKER_IMAGE} ${server_args}"
+        exec_start="${docker_bin} run --rm --name ${DOCKER_NAME} --network host --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun -e MRTT_SSH_PORT=${SSH_PORT} -v ${MRTT_CONFIG_DIR}:${MRTT_CONFIG_DIR} -v /etc/mdtt:/etc/mdtt:ro --log-driver journald ${DOCKER_IMAGE} ${server_args}"
         docker_lines=$'\n'"ExecStartPre=-${docker_bin} rm -f ${DOCKER_NAME}"$'\n'"ExecStop=${docker_bin} stop -t 10 ${DOCKER_NAME}"
     fi
 
@@ -1076,6 +1076,7 @@ Wants=network-online.target${unit_deps}
 
 [Service]
 Type=simple${docker_lines}
+Environment=MRTT_SSH_PORT=${SSH_PORT}
 ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; ${raw_fw_rule}fi"
 ExecStart=${exec_start}
 Restart=always

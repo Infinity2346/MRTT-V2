@@ -177,7 +177,7 @@ const (
 
 func quotaRefreshMode() int {
 	switch {
-	case activeTurnBinding != nil && activeTurnBinding.provider == "max":
+	case activeTurnBinding != nil && !activeTurnBinding.isBothMode() && activeTurnBinding.currentProvider() == "max":
 		return quotaModeMAXBinding
 	case activeTurnBinding != nil:
 		return quotaModeVKBinding
@@ -235,9 +235,13 @@ func WorkerGroup(
 	// Каскадный запуск: ждем свою очередь
 	if waitReady != nil {
 		log.Printf("[ГРУППА #%d] Ожидание сигнала от предыдущей группы...", groupID)
+		waitTimeout := 1500 * time.Millisecond
+		if activeTurnBinding != nil {
+			waitTimeout = 300 * time.Millisecond
+		}
 		select {
 		case <-waitReady:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(waitTimeout):
 		case <-ctx.Done():
 			return
 		}
@@ -247,7 +251,7 @@ func WorkerGroup(
 	if !getConfig {
 		configSent = 1
 	}
-	if activeTurnBinding != nil && activeTurnBinding.provider == "max" && groupID == 1 && activeTurnBinding.workers.demand > 0 {
+	if activeTurnBinding != nil && groupID == 1 && activeTurnBinding.workers.demand > 0 {
 		go activeTurnBinding.watchWorkerBudget(ctx, stats)
 	}
 
@@ -423,6 +427,9 @@ func WorkerGroup(
 	if signalReady != nil {
 		go func() {
 			delayMs := 500 + rand.Intn(250)
+			if activeTurnBinding != nil {
+				delayMs = 60 + rand.Intn(40)
+			}
 			time.Sleep(time.Duration(delayMs) * time.Millisecond)
 			close(signalReady)
 			log.Printf("[ГРУППА #%d] Успешный старт! Передача эстафеты следующей группе...", groupID)
@@ -449,7 +456,11 @@ func WorkerGroup(
 	for i, wid := range workerIDs {
 		wg.Add(1)
 
-		workerDelay := time.Duration(i) * 75 * time.Millisecond
+		workerStep := 75 * time.Millisecond
+		if activeTurnBinding != nil {
+			workerStep = 25 * time.Millisecond
+		}
+		workerDelay := time.Duration(i) * workerStep
 
 		go func(wid int, delay time.Duration) {
 			defer wg.Done()
@@ -557,13 +568,15 @@ func WorkerGroup(
 						strings.Contains(errStrLower, "allocation mismatch") ||
 						strings.Contains(errStrLower, "error 508"))
 
-					if hint := workerErrorHint(sessErr); hint != "" {
-						errStr += " | " + hint
-					} else if strings.Contains(errStrLower, "rate limit") ||
-						strings.Contains(errStrLower, "flood control") ||
-						strings.Contains(errStrLower, "ip mismatch") ||
-						strings.Contains(errStrLower, "error 29") {
-						errStr += " (ошибка со стороны ВК)"
+					if stats == nil || stats.ActiveConnections.Load() == 0 {
+						if hint := workerErrorHint(sessErr); hint != "" {
+							errStr += " | " + hint
+						} else if strings.Contains(errStrLower, "rate limit") ||
+							strings.Contains(errStrLower, "flood control") ||
+							strings.Contains(errStrLower, "ip mismatch") ||
+							strings.Contains(errStrLower, "error 29") {
+							errStr += " (ошибка со стороны ВК)"
+						}
 					}
 
 					if strings.Contains(errStr, "хеш мёртв") ||

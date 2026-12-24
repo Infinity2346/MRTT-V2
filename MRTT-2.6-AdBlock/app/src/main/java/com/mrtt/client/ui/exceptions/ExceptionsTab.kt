@@ -1075,6 +1075,17 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                     val updated = settingsStore.saveAppDns(app.packageName, dnsArg)
                     TunnelManager.setAppDnsOverrides(updated)
                     AdBlockVpnService.setAppDnsOverrides(updated)
+                    val mode = AppModes.effective(app.packageName, selectedPackages, isWhitelist, appModes)
+                        ?: if (isWhitelist) AppModes.DIRECT else AppModes.TUNNEL_ADBLOCK
+                    if (dnsArg != null && mode == AppModes.DIRECT) {
+                        // Маршрут намеренно не меняем: отдельный DNS не попадёт
+                        // в перехват, пока приложение остаётся «Напрямую».
+                        Toast.makeText(
+                            context,
+                            "DNS сохранён, но приложение остаётся в режиме «Напрямую». Выберите VPN + AdBlock, Только VPN или Только AdBlock — иначе его DNS не будет перехвачен.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
                 }
             },
             onClose = { modeApp = null },

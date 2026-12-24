@@ -61,6 +61,27 @@ internal fun ConnectionProfile.subscriptionIdentity(): String {
     return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
 }
 
+/**
+ * Takes the first stored profile at the same endpoint/password that can be reused.
+ *
+ * A profile imported without a remote id has no stable identity when its binding,
+ * DNS or other connection fields change. It must still be matched by endpoint and
+ * password, otherwise a refresh deletes it and creates a new profile (losing its
+ * local id, traffic counter and settings). Profiles with saved identities use this
+ * fallback only for incoming entries without a remote id; older profiles without
+ * saved identities retain the legacy migration path for remote-id entries too.
+ */
+internal fun takeSubscriptionFallback(
+    candidates: MutableList<ConnectionProfile>,
+    savedIdentities: Map<String, String?>,
+    incoming: ConnectionProfile,
+): ConnectionProfile? {
+    val index = candidates.indexOfFirst { candidate ->
+        savedIdentities[candidate.id] == null || incoming.subscriptionItemId == null
+    }
+    return if (index < 0) null else candidates.removeAt(index)
+}
+
 data class ProfileGroup(
     val id: String,
     val name: String
@@ -361,12 +382,19 @@ class ProfilesStore(context: Context) {
             }
             val variants = incoming.map { it.subscriptionIdentity() to it }.distinctBy { it.first }
             val matched = variants.mapNotNullTo(mutableSetOf()) { previousByIdentity[it.first]?.id }
-            // Migrate old subscriptions after reserving exact matches, regardless of feed order.
-            val legacyByEndpoint = stored.filter { it.id !in matched && savedIdentities[it.id] == null }
-                .groupBy { it.peer to it.password }.mapValues { ArrayDeque(it.value) }
+            // Reserve exact identity matches first, regardless of feed order. For
+            // entries without a remote id, endpoint/password is the fallback even
+            // when a saved identity exists: binding/access refreshes must not turn
+            // an existing profile into a new one. Keep the old legacy fallback for
+            // entries that predate saved identities as well.
+            val unmatchedByEndpoint = stored.filter { it.id !in matched }
+                .groupBy { it.peer to it.password }
+                .mapValues { (_, profiles) -> profiles.toMutableList() }
             for ((identity, profile) in variants) {
-                val previous = previousByIdentity[identity]?.id
-                    ?: legacyByEndpoint[profile.peer to profile.password]?.removeFirstOrNull()?.id
+                val previous = previousByIdentity[identity]?.id ?: run {
+                    val candidates = unmatchedByEndpoint[profile.peer to profile.password] ?: return@run null
+                    takeSubscriptionFallback(candidates, savedIdentities, profile)?.id
+                }
                 if (previous != null) remaining.remove(previous)
                 val updated = profile.copy(
                     id = previous ?: UUID.randomUUID().toString(),

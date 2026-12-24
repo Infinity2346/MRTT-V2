@@ -118,7 +118,7 @@ func readClientConfig(conn net.Conn, buffer []byte, frame string, retry func() e
 
 // SendAuth отправляет команду авторизации, чтобы сервер мог связать соединение с устройством
 func SendAuth(conn net.Conn, deviceID, password string) error {
-	payload := fmt.Sprintf("AUTH:%s|%s", deviceID, password)
+	payload := fmt.Sprintf("AUTH:%s|%s|R1", deviceID, password)
 	if _, err := conn.Write([]byte(payload)); err != nil {
 		return fmt.Errorf("отправка AUTH: %w", err)
 	}
@@ -142,7 +142,7 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 	b := make([]byte, 4096)
 	defer conn.SetReadDeadline(time.Time{})
 	var n int
-	for _, wait := range []time.Duration{1500 * time.Millisecond, 3 * time.Second, 10 * time.Second} {
+	for _, wait := range []time.Duration{1200 * time.Millisecond, 1800 * time.Millisecond, 2500 * time.Millisecond, 3500 * time.Millisecond} {
 		if _, err = conn.Write([]byte(payload)); err != nil {
 			return "", "", 0, "", fmt.Errorf("отправка GETCONF_RAW: %w", err)
 		}

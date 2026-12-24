@@ -211,6 +211,7 @@ func main() {
 			*tunAddr = "10.66.67.1/24"
 		}
 	}
+	initServerLogCapture()
 	if err := configureRawNetwork(*iface, *tunAddr); err != nil {
 		log.Fatalf("[CONFIG] %v", err)
 	}
@@ -267,6 +268,7 @@ func main() {
 	}
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	tuneServerMemory()
 	log.Println("══════════════════════════════════════════")
 	log.Println("   MRTT Server")
 	log.Println("══════════════════════════════════════════")
@@ -412,11 +414,14 @@ func main() {
 				mux.HandleFunc("/api/profile/status", handleAPIProfileStatus)
 				mux.HandleFunc("/api/profile/unbind", handleAPIProfileUnbind)
 				if *bindings != "" {
-					mux.HandleFunc("/api/turn-binding", turnBindingHandler(*bindings, accountProvider))
+					bh := turnBindingHandler(*bindings, accountProvider)
+					setActiveTurnBindingHandler(bh)
+					mux.HandleFunc("/api/turn-binding", bh)
+					initYandexBeacon(*bindings, accountProvider)
 				}
 				server := &http.Server{
 					Addr:              *adminListen,
-					Handler:           http.MaxBytesHandler(mux, 64<<10),
+					Handler:           withGzipCompression(http.MaxBytesHandler(mux, 64<<10)),
 					ReadHeaderTimeout: 5 * time.Second,
 					ReadTimeout:       10 * time.Second,
 					WriteTimeout:      35 * time.Second,
@@ -457,6 +462,7 @@ func main() {
 	// существующие WG-пути (56000/-listen-direct).
 	var router *rawRouter
 	{
+		configureRawHostAllowedTCPPorts(*adminListen, *noWeb)
 		routeLock, err := lockServerFile(lockPrefix + "tun-routes")
 		if err != nil {
 			log.Fatalf("[RAW] блокировка настройки подсети: %v", err)
