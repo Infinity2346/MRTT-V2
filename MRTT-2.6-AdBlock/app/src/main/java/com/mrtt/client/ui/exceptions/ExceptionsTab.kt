@@ -71,6 +71,7 @@ import com.mrtt.client.AppRouting
 import com.mrtt.client.BypassRoutes
 import com.mrtt.client.GeoDatabases
 import com.mrtt.client.BypassShare
+import com.mrtt.client.RouteRules
 import com.mrtt.client.LocalAdBlock
 import com.mrtt.client.SettingsStore
 import com.mrtt.client.TunnelManager
