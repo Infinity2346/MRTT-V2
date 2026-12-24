@@ -920,7 +920,7 @@ object TunnelManager {
                 writeGoCommand(if (adBlockEnabled) "ADBLOCK_ON" else "ADBLOCK_OFF")
                 // Прямой выход: пока он выключен, Go не перехватывает ни один поток.
                 writeGoCommand(if (directExitPackages.isNotEmpty()) "DIRECT_EXIT_ON" else "DIRECT_EXIT_OFF")
-                sendSavedSiteRoutes(appContext)
+                sendRouteRules(appContext)
                 videoAdsCommand(appContext)?.let(::writeGoCommand)
                 PhishGuard.commands(appContext, SettingsStore(appContext).phishingWarnings.first()).forEach(::writeGoCommand)
 
@@ -2471,28 +2471,21 @@ object TunnelManager {
         writeGoCommand("SITE_ROUTE|$domain|${if (direct) "direct" else "tunnel"}")
     }
 
-    /**
-     * Сайты из списка «мимо туннеля». Android исключает их по адресам, найденным
-     * до подключения, а DNS сайта мог выдать другой адрес. Поэтому то же правило
-     * получает и Go: он знает, какой адрес реально ушёл приложению.
-     */
     internal fun sendPhishCommand(command: String) {
         scope.launch(Dispatchers.IO) { runCatching { writeGoCommand(command) } }
     }
 
-    private suspend fun sendSavedSiteRoutes(context: Context) {
-        val domains = runCatching {
-            val store = SettingsStore(context)
-            if (store.routeWhitelist.first()) return
-            (BypassRoutes.parseRules(store.domainBypassBlacklist.first()) + BypassRoutes.parseRules(store.bypassRoutes.first()))
-                .filter { !BypassRoutes.isAddressRule(it) && GeoDatabases.kindOf(it) == null }
-                .map { it.trim().lowercase().removePrefix("*.") }
-                .distinct()
-                .take(10_000)
-        }.getOrDefault(emptyList())
-        if (domains.isEmpty()) return
-        domains.forEach { writeGoCommand("SITE_ROUTE|$it|direct|saved") }
-        updateLog("site_routes", "[МАРШРУТ] Мимо туннеля по вашему списку: сайтов ${domains.size}", 4, false)
+    /** Списки «мимо туннеля»: Go решает по ним о каждом соединении. */
+    private suspend fun sendRouteRules(context: Context) {
+        try {
+            RouteRules.prepare(context) { prepared ->
+                prepared.file?.let { writeGoCommand("SITE_ROUTES|${it.absolutePath}") }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            addRawDiagLog("[МАРШРУТ] Списки не применились: ${e.message}", isError = true)
+        }
     }
 
     /** Немедленно включает или выключает отправку живых DNS-запросов в MRTT Smart AI. */

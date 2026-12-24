@@ -9,5 +9,7 @@ class MrttApplication : Application() {
         DeployManager.init(this)
         AppShortcuts.refreshAsync(this)
         LookReceiver.schedule(this)
+        // Процесс могли закрыть прямо во время передачи.
+        NfcShare.enableTag(this, false)
     }
 }

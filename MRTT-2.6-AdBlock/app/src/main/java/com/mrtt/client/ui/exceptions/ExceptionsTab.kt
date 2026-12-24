@@ -1337,17 +1337,7 @@ fun ExceptionsTab(openAppsRequest: Long = 0L) {
                                     chosen == BypassShare.Scope.All ||
                                     chosen == BypassShare.Scope.Routes
                                 ) {
-                                    withContext(Dispatchers.IO) {
-                                        val raw = settingsStore.bypassRoutes.first()
-                                        BypassRoutes.buildAllowedIpsSuspend(
-                                            rawRules = raw,
-                                            context = context,
-                                            domainWhitelist = settingsStore.routeWhitelist.first(),
-                                            addressWhitelist = settingsStore.addressWhitelist.first(),
-                                            preferExcludeRoutes = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU,
-                                            deadlineMs = 3_000L,
-                                        )
-                                    }
+                                    RouteRules.systemRoutes(context, RouteRules.lists(context), emptyList(), deadlineMs = 3_000L)
                                 } else null
                                 // Иначе остаётся старая подсказка «Обход сайтов выключен»
                                 // до пересоздания вкладки.

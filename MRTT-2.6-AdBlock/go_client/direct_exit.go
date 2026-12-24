@@ -57,13 +57,14 @@ const (
 	directExitMaxHeld = 96
 	// directExitFlowIdle — простой потока, после которого запись удаляется.
 	directExitFlowIdle = 2 * time.Minute
+	// directExitTCPIdle — то же для открытого прямого TCP: чат или уведомления
+	// могут молчать часами, а забытое соединение приложению пришлось бы открывать
+	// заново.
+	directExitTCPIdle = 150 * time.Minute
 	// directExitMaxFlows — потолок таблицы потоков (защита памяти).
 	directExitMaxFlows = 8192
 	// directExitSweepEvery — как часто вычищать простаивающие потоки.
 	directExitSweepEvery = 15 * time.Second
-	// directExitInjQueue — глубина очереди пакетов одного прямого потока
-	// в его injector-горутину.
-	directExitInjQueue = 256
 )
 
 // directExitEnabled включается командой DIRECT_EXIT_ON из Kotlin, когда в плане
@@ -79,30 +80,36 @@ const (
 	flowDirect                         // уходит напрямую, через gvisor-стек
 )
 
+// directKey — поток приложения. Порты нулевые — пара адресов для IP-фрагментов.
+type directKey struct {
+	proto        byte
+	src, dst     [4]byte
+	sport, dport uint16
+}
+
+func (k directKey) pair() directKey {
+	k.sport, k.dport = 0, 0
+	return k
+}
+
 type directFlow struct {
 	state    directFlowState
 	held     [][]byte // пакеты, держащиеся до решения
 	ownerID  string
 	timer    *time.Timer
 	lastSeen time.Time
-	tupleKey string // proto|src|dst — для IP-фрагментов, где нет портов
+	pair     directKey // без портов — для IP-фрагментов, где их нет
 
-	// inj — очередь пакетов прямого потока в свой injector-горутине.
-	// Нужна потому, что gvisor-форвардер TCP блокирует CreateEndpoint до
-	// финального ACK приложения: если бы пакеты инжектировались из
-	// readLoop напрямую, ACK пришёл бы в тот же поток, что ждёт SYN, —
-	// взаимоблокировка. Очередь снимает её и сохраняет порядок пакетов.
-	inj  chan []byte
-	dead bool
+	open bool // прямой TCP, который приложение ещё не закрыло
 }
 
 // directExitRouter — таблица потоков + лениво создаваемый gvisor-стек.
 // Один экземпляр на процесс (их один диспетчер).
 type directExitRouter struct {
 	mu        sync.Mutex
-	flows     map[string]*directFlow
-	byOwner   map[string]string // ownerID → ключ потока
-	fragFlows map[string]string // tuple → ключ прямого потока (для фрагментов)
+	flows     map[directKey]*directFlow
+	byOwner   map[string]directKey    // ownerID → ключ потока
+	fragFlows map[directKey]directKey // tuple → ключ прямого потока (для фрагментов)
 	nextID    uint64
 	lastSweep time.Time
 	d         *Dispatcher
@@ -116,9 +123,9 @@ type directExitRouter struct {
 }
 
 var directExit = &directExitRouter{
-	flows:     map[string]*directFlow{},
-	byOwner:   map[string]string{},
-	fragFlows: map[string]string{},
+	flows:     map[directKey]*directFlow{},
+	byOwner:   map[string]directKey{},
+	fragFlows: map[directKey]directKey{},
 }
 
 // route решает судьбу пакета, прочитанного из TUN. true — пакет обработан
@@ -141,12 +148,8 @@ func (r *directExitRouter) route(d *Dispatcher, pkt []byte) bool {
 	if pkt[6]&0x1f != 0 || pkt[7] != 0 {
 		return r.routeFragment(d, pkt)
 	}
-	src := netip.AddrFrom4([4]byte{pkt[12], pkt[13], pkt[14], pkt[15]})
-	dst := netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]})
-	sport := binary.BigEndian.Uint16(pkt[ihl : ihl+2])
-	dport := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
-	key := fmt.Sprintf("%d|%s|%d|%s|%d", proto, src, sport, dst, dport)
-	tuple := fmt.Sprintf("%d|%s|%s", proto, src, dst)
+	key := directKey{proto: proto, src: [4]byte(pkt[12:16]), dst: [4]byte(pkt[16:20]),
+		sport: binary.BigEndian.Uint16(pkt[ihl : ihl+2]), dport: binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])}
 
 	now := time.Now()
 	r.mu.Lock()
@@ -160,6 +163,7 @@ func (r *directExitRouter) route(d *Dispatcher, pkt []byte) bool {
 	f := r.flows[key]
 	if f == nil && !byApp && !bySite {
 		r.mu.Unlock()
+		siteRoutes.noteTLS(pkt)
 		return false
 	}
 	if f == nil {
@@ -181,7 +185,7 @@ func (r *directExitRouter) route(d *Dispatcher, pkt []byte) bool {
 			state:    flowPending,
 			ownerID:  ownerID,
 			lastSeen: now,
-			tupleKey: tuple,
+			pair:     key.pair(),
 		}
 		f.held = append(f.held, append([]byte(nil), pkt...))
 		f.timer = time.AfterFunc(directExitOwnerTimeout, func() {
@@ -204,8 +208,14 @@ func (r *directExitRouter) route(d *Dispatcher, pkt []byte) bool {
 		r.mu.Unlock()
 		return false
 	case flowDirect:
-		r.enqueueDirectLocked(f, pkt)
+		if proto == 6 && len(pkt) >= ihl+20 {
+			f.open = pkt[ihl+13]&0x05 == 0 // FIN или RST
+		}
 		r.mu.Unlock()
+		if bySite {
+			siteRoutes.noteTLS(pkt)
+		}
+		r.injectDirect(d, pkt)
 		return true
 	}
 	// Поток ещё в ожидании ответа владельца.
@@ -228,12 +238,8 @@ func (r *directExitRouter) routeFragment(d *Dispatcher, pkt []byte) bool {
 	if len(pkt) < 20 {
 		return false
 	}
-	proto := pkt[9]
-	tuple := fmt.Sprintf("%d|%s|%s", proto,
-		netip.AddrFrom4([4]byte{pkt[12], pkt[13], pkt[14], pkt[15]}),
-		netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]}))
 	r.mu.Lock()
-	key, ok := r.fragFlows[tuple]
+	key, ok := r.fragFlows[directKey{proto: pkt[9], src: [4]byte(pkt[12:16]), dst: [4]byte(pkt[16:20])}]
 	if !ok {
 		r.mu.Unlock()
 		return false
@@ -244,8 +250,8 @@ func (r *directExitRouter) routeFragment(d *Dispatcher, pkt []byte) bool {
 		return false
 	}
 	f.lastSeen = time.Now()
-	r.enqueueDirectLocked(f, pkt)
 	r.mu.Unlock()
+	r.injectDirect(d, pkt)
 	return true
 }
 
@@ -292,7 +298,7 @@ func (r *directExitRouter) decideOwner(ownerID string, state directFlowState) {
 // decideLocked меняет решение потока и сразу выгружает отложенные пакеты,
 // оставаясь под мьютексом: иначе следующий пакет потока мог бы обогнать
 // отложенные и нарушить порядок TCP.
-func (r *directExitRouter) decideLocked(d *Dispatcher, key string, f *directFlow, state directFlowState) {
+func (r *directExitRouter) decideLocked(d *Dispatcher, key directKey, f *directFlow, state directFlowState) {
 	if f.state != flowPending {
 		return
 	}
@@ -308,21 +314,10 @@ func (r *directExitRouter) decideLocked(d *Dispatcher, key string, f *directFlow
 	held := f.held
 	f.held = nil
 	if state == flowDirect {
-		r.fragFlows[f.tupleKey] = key
-		// Очередь + отдельная горутина: инжект SYN в gvisor блокируется
-		// до ACK приложения, а ACK придётся читать из TUN параллельно.
-		f.inj = make(chan []byte, directExitInjQueue)
-		inj := f.inj
-		go func() {
-			for p := range inj {
-				r.injectDirect(d, p)
-			}
-		}()
+		r.fragFlows[f.pair] = key
+		// Рукопожатие gvisor ведёт в своей горутине, поэтому здесь ничего не ждёт.
 		for _, h := range held {
-			select {
-			case inj <- h:
-			default:
-			}
+			r.injectDirect(d, h)
 		}
 		return
 	}
@@ -333,22 +328,13 @@ func (r *directExitRouter) decideLocked(d *Dispatcher, key string, f *directFlow
 	}
 }
 
-// enqueueDirectLocked кладёт пакет в очередь прямого потока (под r.mu;
-// отправка неблокирующая — при переполнении пакет просто отбрасывается,
-// TCP сам его переотправит).
-func (r *directExitRouter) enqueueDirectLocked(f *directFlow, pkt []byte) {
-	if f.dead || f.inj == nil {
-		return
-	}
-	select {
-	case f.inj <- append([]byte(nil), pkt...):
-	default:
-	}
-}
-
 func (r *directExitRouter) sweepLocked(now time.Time) {
 	for key, f := range r.flows {
-		if now.Sub(f.lastSeen) < directExitFlowIdle {
+		idle := directExitFlowIdle
+		if f.open {
+			idle = directExitTCPIdle
+		}
+		if now.Sub(f.lastSeen) < idle {
 			continue
 		}
 		if f.timer != nil {
@@ -357,22 +343,14 @@ func (r *directExitRouter) sweepLocked(now time.Time) {
 		if f.ownerID != "" {
 			delete(r.byOwner, f.ownerID)
 		}
-		if k, ok := r.fragFlows[f.tupleKey]; ok && k == key {
-			delete(r.fragFlows, f.tupleKey)
-		}
-		f.dead = true
-		if f.inj != nil {
-			// Все отправки в inj идут под r.mu, поэтому закрытие здесь
-			// безопасно: новых senders не будет (они видят dead).
-			close(f.inj)
-			f.inj = nil
+		if k, ok := r.fragFlows[f.pair]; ok && k == key {
+			delete(r.fragFlows, f.pair)
 		}
 		delete(r.flows, key)
 	}
 }
 
-// injectDirect передаёт пакет в gvisor-стек (лениво поднимая его). Вызывается
-// только из injector-горутины потока.
+// injectDirect передаёт пакет в gvisor-стек (лениво поднимая его).
 func (r *directExitRouter) injectDirect(d *Dispatcher, pkt []byte) {
 	r.injectCount.Add(1)
 	r.stackMu.Lock()
@@ -462,6 +440,16 @@ func newGvisorStack(local netip.Addr, mtu int, egress func([]byte),
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); err != nil {
 		return nil, fmt.Errorf("direct stack: SACK: %v", err)
 	}
+	// Приложение и стек — в одном телефоне, задержки между ними нет, и мегабайтные
+	// буферы на каждое соединение только занимали бы память.
+	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 128 << 10, Max: 256 << 10}
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &receive); err != nil {
+		return nil, fmt.Errorf("direct stack: буфер приёма: %v", err)
+	}
+	send := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 128 << 10, Max: 256 << 10}
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &send); err != nil {
+		return nil, fmt.Errorf("direct stack: буфер отправки: %v", err)
+	}
 	ds.s, ds.ep = s, ep
 	ds.notifyHandle = ep.AddNotify(ds)
 	if err := s.CreateNIC(1, ep); err != nil {
@@ -528,10 +516,10 @@ func (ds *gvisorDirectStack) WriteNotify() {
 		}
 		view := pkt.ToView()
 		pkt.DecRef()
-		out := append([]byte(nil), view.AsSlice()...)
-		if ds.egress != nil && len(out) > 0 {
+		if out := view.AsSlice(); ds.egress != nil && len(out) > 0 {
 			ds.egress(out)
 		}
+		view.Release()
 	}
 }
 
@@ -550,7 +538,10 @@ func (ds *gvisorDirectStack) Inject(pkt []byte) {
 func pipeDirectTCP(id stack.TransportEndpointID, conn net.Conn) {
 	defer conn.Close()
 	remote := net.JoinHostPort(id.LocalAddress.String(), strconv.Itoa(int(id.LocalPort)))
-	upstream, err := (&net.Dialer{KeepAlive: 30 * time.Second}).Dial("tcp", remote)
+	// Приложения сами проверяют связь; частые проверки отсюда только будили бы
+	// радио. Редкая нужна, чтобы оборванное соединение не осталось навсегда.
+	dialer := net.Dialer{KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 10 * time.Minute, Interval: 75 * time.Second, Count: 5}}
+	upstream, err := dialer.Dial("tcp", remote)
 	if err != nil {
 		return // conn закроется — приложение получит сброс
 	}
@@ -559,18 +550,76 @@ func pipeDirectTCP(id stack.TransportEndpointID, conn net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, conn)
-		// Приложение закрыло запись: половинное закрытие, чтобы ответ успел
-		// дойти (HTTP-клиенты ждут тело после FIN).
-		if tc, ok := upstream.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
+		pipeHalf(upstream, conn)
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(conn, upstream)
+		pipeHalf(conn, upstream)
 	}()
 	wg.Wait()
+}
+
+// pipeHalf перекладывает одно направление. Кончились данные — закрывает только
+// его: HTTP-клиент ждёт ответ после своего FIN, а о закрытии сервером приложение
+// должно узнать сразу. Обрыв закрывает обе стороны.
+func pipeHalf(dst, src net.Conn) {
+	if err := copyStream(dst, src); err == nil {
+		if half, ok := dst.(interface{ CloseWrite() error }); ok && half.CloseWrite() == nil {
+			return
+		}
+	}
+	_ = dst.Close()
+	_ = src.Close()
+}
+
+var directBuffers = sync.Pool{New: func() any { return new([64 << 10]byte) }}
+
+// copyStream перекладывает поток. Большинство соединений телефона почти всё время
+// молчит, поэтому ждут они с маленьким буфером, а большой берут из общего запаса,
+// только пока данные идут подряд.
+func copyStream(dst io.Writer, src io.Reader) error {
+	small := make([]byte, 2<<10)
+	var big *[64 << 10]byte
+	defer func() {
+		if big != nil {
+			directBuffers.Put(big)
+		}
+	}()
+	for {
+		buf := small
+		if big != nil {
+			buf = big[:]
+		}
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if big == nil && n == len(buf) {
+			big = directBuffers.Get().(*[64 << 10]byte)
+		} else if big != nil && n <= len(small) {
+			directBuffers.Put(big)
+			big = nil
+		}
+	}
+}
+
+// Обычная датаграмма не больше MTU. Буфер на 64 КБ заводим, только если пришла
+// крупнее: разговоров по UDP сотни, и полный буфер каждому занимал бы десятки МБ.
+const directUDPBuffer = 2 << 10
+
+func growUDP(buf []byte, n int) ([]byte, bool) {
+	if n < len(buf) || len(buf) > directUDPBuffer {
+		return buf, false
+	}
+	return make([]byte, 65535), true // эта пришла обрезанной, приложение повторит
 }
 
 // pipeDirectUDP прокидывает UDP-поток приложения напрямую. Скользящий
@@ -587,12 +636,16 @@ func pipeDirectUDP(id stack.TransportEndpointID, conn *gonet.UDPConn) {
 	const idle = 2 * time.Minute
 	done := make(chan struct{}, 1)
 	go func() {
-		b := make([]byte, 65535)
+		b := make([]byte, directUDPBuffer)
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(idle))
 			n, err := conn.Read(b)
 			if err != nil {
 				break
+			}
+			var cut bool
+			if b, cut = growUDP(b, n); cut {
+				continue
 			}
 			_ = upstream.SetWriteDeadline(time.Now().Add(idle))
 			if _, err := upstream.Write(b[:n]); err != nil {
@@ -601,12 +654,16 @@ func pipeDirectUDP(id stack.TransportEndpointID, conn *gonet.UDPConn) {
 		}
 		done <- struct{}{}
 	}()
-	buf := make([]byte, 65535)
+	buf := make([]byte, directUDPBuffer)
 	for {
 		_ = upstream.SetReadDeadline(time.Now().Add(idle))
 		n, err := upstream.Read(buf)
 		if err != nil {
 			break
+		}
+		var cut bool
+		if buf, cut = growUDP(buf, n); cut {
+			continue
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(idle))
 		if _, err := conn.Write(buf[:n]); err != nil {

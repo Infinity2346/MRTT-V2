@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -429,47 +431,216 @@ func wbTokenExpiry(token string) time.Time {
 	return time.Unix(int64(claims.Exp), 0)
 }
 
+var wbJWT = regexp.MustCompile(`eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}`)
+
+// wbClaims — открытая часть токена; nil, если это не JWT.
+func wbClaims(token string) map[string]any {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return nil
+	}
+	var claims map[string]any
+	if json.Unmarshal(raw, &claims) != nil {
+		return nil
+	}
+	return claims
+}
+
+// wbAuth — одна пара «токен и ключ», с которой можно прийти в WB.
+type wbAuth struct {
+	token, key string
+	from       string
+	score      int
+}
+
+const wbMaxAuths = 6
+
+// wbAuths перечисляет, с чем идти в WB. В куках сайта лежит сразу несколько
+// токенов: рабочий, для обновления входа и от других сайтов WB. Рабочий узнаётся
+// по полю validation_key: токен привязан к ключу, сам ключ лежит в соседней куке.
+func wbAuths(account maxAccount) []wbAuth {
+	type cookie struct{ name, value string }
+	var jar []cookie
+	for _, part := range strings.Split(account.Cookies, ";") {
+		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || name == "" {
+			continue
+		}
+		if plain, err := url.QueryUnescape(value); err == nil && strings.Contains(value, "%") {
+			value = plain
+		}
+		jar = append(jar, cookie{name, strings.Trim(value, "\"")})
+	}
+	keys := []string{account.ValidationKey}
+	for _, c := range jar {
+		if low := strings.ToLower(c.name); strings.Contains(low, "valid") && strings.Contains(low, "key") {
+			keys = append(keys, c.value)
+		}
+	}
+	keyFor := func(claim string) string {
+		if claim == "" {
+			return ""
+		}
+		check := func(value string) bool {
+			sum := sha256.Sum256([]byte(value))
+			return value == claim || strings.EqualFold(hex.EncodeToString(sum[:]), claim) ||
+				base64.RawURLEncoding.EncodeToString(sum[:]) == strings.TrimRight(claim, "=") ||
+				base64.StdEncoding.EncodeToString(sum[:]) == claim
+		}
+		for _, key := range keys {
+			if key != "" && check(key) {
+				return key
+			}
+		}
+		for _, c := range jar {
+			if len(c.value) >= 8 && len(c.value) <= 1024 && check(c.value) {
+				return c.value
+			}
+		}
+		return ""
+	}
+	var out []wbAuth
+	add := func(token, from string, bonus int) {
+		if token == "" || len(token) > 8192 || slices.ContainsFunc(out, func(a wbAuth) bool { return a.token == token }) {
+			return
+		}
+		claims := wbClaims(token)
+		if end := wbTokenExpiry(token); !end.IsZero() && time.Now().After(end) && bonus == 0 {
+			return
+		}
+		a := wbAuth{token: token, from: from, score: bonus}
+		if claim, _ := claims["validation_key"].(string); claim != "" {
+			a.score += 8
+			if a.key = keyFor(claim); a.key != "" {
+				a.score += 4
+				a.from += ", ключ от него"
+			}
+		}
+		if a.key == "" {
+			a.key = account.ValidationKey
+		}
+		if kind, _ := claims["type"].(string); strings.Contains(strings.ToLower(kind), "refresh") || claims["phone"] != nil {
+			a.score -= 6
+		}
+		out = append(out, a)
+	}
+	add(account.Token, "сохранённый", 1)
+	for _, c := range jar {
+		for _, token := range wbJWT.FindAllString(c.value, 3) {
+			add(token, "кука "+wbCookieName(c.name), 0)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b wbAuth) int { return b.score - a.score })
+	for _, key := range keys {
+		// Ключей бывает несколько: лучший токен пробуем и с остальными.
+		if key != "" && len(out) > 0 && !slices.ContainsFunc(out, func(a wbAuth) bool { return a.token == out[0].token && a.key == key }) {
+			best := out[0]
+			best.key, best.from = key, best.from+", другой ключ"
+			out = append(out, best)
+		}
+	}
+	return out[:min(len(out), wbMaxAuths)]
+}
+
+func wbCookieName(name string) string {
+	if len(name) > 40 {
+		return name[:40]
+	}
+	return name
+}
+
+// describe — что за токен, без самого токена и номеров человека.
+func (a wbAuth) describe() string {
+	claims := wbClaims(a.token)
+	var parts []string
+	for _, name := range []string{"type", "client_id", "aud", "scope", "application", "version"} {
+		if value, ok := claims[name]; ok {
+			text := fmt.Sprint(value)
+			if len(text) > 60 {
+				text = strings.ToValidUTF8(text[:60], "")
+			}
+			parts = append(parts, name+"="+strconv.Quote(text))
+		}
+	}
+	if end := wbTokenExpiry(a.token); !end.IsZero() {
+		parts = append(parts, "до "+end.UTC().Format("02.01 15:04"))
+	}
+	if len(parts) == 0 {
+		return a.from
+	}
+	return a.from + "; " + strings.Join(parts, " ")
+}
+
 // refreshWBSession берёт у WB новый токен по сохранённым кукам и записывает его
 // в аккаунт, чтобы вход не пришлось повторять каждый месяц.
 func (p *accountBindingProvider) refreshWBSession(ctx context.Context, id string, account maxAccount) (maxAccount, error) {
 	if account.Cookies == "" {
 		return account, errors.New("нет сохранённых кук")
 	}
+	const path = "/oauth-bff/api/v1/token"
 	var answer map[string]any
-	resp, err := p.wbRequest(ctx, account, http.MethodGet, "/oauth-bff/api/v1/token", nil, &answer)
+	resp, err := p.wbRequest(ctx, account, http.MethodPost, path, map[string]any{}, &answer)
+	if isWBStatus(err, http.StatusMethodNotAllowed) || isWBStatus(err, http.StatusNotFound) {
+		resp, err = p.wbRequest(ctx, account, http.MethodGet, path, nil, &answer)
+	}
 	if err != nil {
 		return account, err
 	}
 	pick := func(names ...string) string {
-		for _, name := range names {
-			if text, ok := answer[name].(string); ok && text != "" {
-				return text
+		places := []map[string]any{answer}
+		for _, name := range []string{"data", "result", "payload"} {
+			if inner, ok := answer[name].(map[string]any); ok {
+				places = append(places, inner)
+			}
+		}
+		for _, place := range places {
+			for _, name := range names {
+				if text, ok := place[name].(string); ok && text != "" {
+					return text
+				}
 			}
 		}
 		return ""
 	}
 	fresh := account
-	fresh.Token = pick("accessToken", "access_token", "token")
-	if fresh.Token == "" {
-		return account, errors.New("WB не прислал новый токен")
-	}
+	fresh.Cookies = mergeOKCookies(account.Cookies, resp.Cookies())
 	if key := pick("validationKey", "validation_key"); key != "" {
 		fresh.ValidationKey = key
 	}
-	fresh.Cookies = mergeOKCookies(account.Cookies, resp.Cookies())
+	if token := pick("accessToken", "access_token", "token"); token != "" {
+		fresh.Token = token
+	} else if fresh.Cookies == account.Cookies {
+		return account, errors.New("WB не прислал новый токен")
+	} else if auths := wbAuths(fresh); len(auths) > 0 {
+		// Новый токен пришёл кукой.
+		fresh.Token, fresh.ValidationKey = auths[0].token, auths[0].key
+	}
+	if !fresh.validWB() {
+		return account, errors.New("WB прислал непонятный токен")
+	}
+	p.saveWBSession(id, account.Token, fresh)
+	return fresh, nil
+}
+
+// saveWBSession записывает вход, если за это время не вошли заново.
+func (p *accountBindingProvider) saveWBSession(id, before string, fresh maxAccount) {
 	lock, err := p.store.lock(id)
 	if err != nil {
-		return fresh, nil // запишем в следующий раз, токен уже годен
+		return // запишем в следующий раз, токен уже годен
 	}
 	defer lock.Close()
 	stored, err := p.store.load(id)
-	if err != nil || stored.Token != account.Token {
-		return fresh, nil // вошли заново, пока мы обновляли
+	if err != nil || stored.Token != before {
+		return
 	}
+	fresh.CalleeID = stored.CalleeID
 	if err := p.store.save(id, fresh); err != nil {
-		log.Printf("[WB] Аккаунт %s: новый токен не записан: %v", id, err)
+		log.Printf("[WB] Аккаунт %s: новый вход не записан: %v", id, err)
 	}
-	return fresh, nil
 }
 
 type wbCall struct {
@@ -579,9 +750,31 @@ func (p *accountBindingProvider) fetchWB(ctx context.Context, grant bindingGrant
 		}, &call)
 		return err
 	}
-	err := initiate()
+	// Отказ 401 никому не звонит, поэтому подходящий токен можно искать перебором.
+	enter := func() (err error) {
+		before := account
+		for i, auth := range wbAuths(before) {
+			account.Token, account.ValidationKey = auth.token, auth.key
+			if err = initiate(); !isWBStatus(err, http.StatusUnauthorized) {
+				if account.Token != before.Token || account.ValidationKey != before.ValidationKey {
+					log.Printf("[WB] Аккаунт %s: подошёл токен %d (%s)", id, i+1, auth.describe())
+					if err == nil {
+						p.saveWBSession(id, before.Token, account)
+					}
+				}
+				return err
+			}
+			log.Printf("[WB] Аккаунт %s: токен %d не принят (%s): %v", id, i+1, auth.describe(), err)
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		account = before
+		return err
+	}
+	err := enter()
 	if isWBStatus(err, http.StatusUnauthorized) && !refreshed && refresh("WB ответил 401") == nil {
-		err = initiate()
+		err = enter()
 	}
 	if isWBStatus(err, http.StatusForbidden) {
 		// Звонки от незнакомых WB запрещает: добавляем друг друга в контакты.

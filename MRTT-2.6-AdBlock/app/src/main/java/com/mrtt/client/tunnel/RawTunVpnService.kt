@@ -238,7 +238,7 @@ class RawTunVpnService : VpnService() {
     /**
      * Обход/исключения сайтов: читается при подъёме TUN, полностью suspend (отменяемо)
      * и ограничено по времени, чтобы даже большой список доменов не вешал запуск туннеля.
-     * На Android 13+ использует нативный excludeRoute вместо дробления всего IPv4.
+     * Списки «мимо туннеля» разбирает Go ([RouteRules]), Android остаётся общий маршрут.
      */
     private suspend fun localRoutePlan(dnsServers: List<String>): BypassRoutes.BuildResult {
         if (FORCE_FULL_TUNNEL) {
@@ -247,40 +247,16 @@ class RawTunVpnService : VpnService() {
         }
         val startedAt = SystemClock.elapsedRealtime()
         return try {
-            val store = SettingsStore(applicationContext)
-            val routeWhitelist: Boolean
-            val addressWhitelist: Boolean
-            val addresses: List<String>
-            val domains: List<String>
-            withContext(Dispatchers.IO) {
-                routeWhitelist = store.routeWhitelist.first()
-                addressWhitelist = store.addressWhitelist.first()
-                addresses = BypassRoutes.parseRules(store.bypassRoutes.first())
-                    .filter(BypassRoutes::isAddressRule)
-                domains = BypassRoutes.parseRules(
-                    if (routeWhitelist) store.domainBypassWhitelist.first()
-                    else store.domainBypassBlacklist.first()
-                )
-            }
-            val totalRules = addresses.size + domains.size
+            val lists = RouteRules.lists(applicationContext)
+            val totalRules = lists.addresses.size + lists.domains.size
             if (totalRules == 0) {
                 diag("Bypass rules: (empty)")
                 return BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false, allowedCount = 1)
             }
-            val domMode = if (routeWhitelist) "БС" else "ЧС"
-            val ipMode = if (addressWhitelist) "БС" else "ЧС"
-            diag("Bypass rules: total=$totalRules (domains=${domains.size} $domMode, addresses=${addresses.size} $ipMode)")
-            val raw = (addresses + domains).joinToString("\n")
-            val result = BypassRoutes.buildAllowedIpsSuspend(
-                rawRules = raw,
-                context = applicationContext,
-                domainWhitelist = routeWhitelist,
-                addressWhitelist = addressWhitelist,
-                preferExcludeRoutes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
-                // Служебные адреса Go: DNS для всех сайтов и разбор рекламы в видео.
-                protectedIps = dnsServers + "198.18.0.0/15",
-                deadlineMs = BypassRoutes.DEFAULT_BUILD_DEADLINE_MS,
-            )
+            val domMode = if (lists.domainsOnly) "БС" else "ЧС"
+            val ipMode = if (lists.addressesOnly) "БС" else "ЧС"
+            diag("Bypass rules: total=$totalRules (domains=${lists.domains.size} $domMode, addresses=${lists.addresses.size} $ipMode)")
+            val result = RouteRules.systemRoutes(applicationContext, lists, dnsServers)
             val elapsedMs = SystemClock.elapsedRealtime() - startedAt
             val sampleUnresolved = if (result.unresolved.isEmpty()) "" else
                 " sample=${result.unresolved.take(5).joinToString()}"

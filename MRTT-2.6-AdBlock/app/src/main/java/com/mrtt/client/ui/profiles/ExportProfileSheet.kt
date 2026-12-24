@@ -98,7 +98,7 @@ fun ExportProfileSheet(
                 if (hasNfc) TextButton(onClick = { nfc = true }, modifier = Modifier.align(Alignment.End)) {
                     Icon(Icons.Default.Nfc, null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Записать на NFC")
+                    Text("Передать через NFC")
                 }
                 TextButton(
                     onClick = { createDocumentLauncher.launch("${profile.name}.conf") },

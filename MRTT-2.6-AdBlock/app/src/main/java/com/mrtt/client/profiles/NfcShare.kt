@@ -11,7 +11,11 @@ import android.nfc.cardemulation.CardEmulation
 import android.nfc.cardemulation.HostApduService
 import android.nfc.tech.Ndef
 import android.nfc.tech.NdefFormatable
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 
 /** Конфиг через NFC: запись на метку или передача на телефон рядом. */
 internal object NfcShare {
@@ -62,16 +66,52 @@ internal object NfcShare {
     @Volatile
     internal var offered: Type4Tag? = null
 
+    private val main = Handler(Looper.getMainLooper())
+
     fun offer(activity: Activity, link: String) {
-        offered = Type4Tag(message(link).toByteArray())
+        val tag = Type4Tag(message(link).toByteArray())
+        offered = tag
+        enableTag(activity, true)
+        // О включённой службе система узнаёт не сразу.
+        for (delay in longArrayOf(0, 500, 1_500)) main.postDelayed({
+            if (offered === tag) runCatching {
+                CardEmulation.getInstance(adapter(activity)).setPreferredService(activity, ComponentName(activity, NfcShareService::class.java))
+            }
+        }, delay)
+    }
+
+    /** Выключенной службы для Android нет: телефон не отвечает от имени MRTT ни одному считывателю. */
+    fun enableTag(context: Context, on: Boolean) {
         runCatching {
-            CardEmulation.getInstance(adapter(activity)).setPreferredService(activity, ComponentName(activity, NfcShareService::class.java))
+            val service = ComponentName(context, NfcShareService::class.java)
+            val packages = context.packageManager
+            val enabled = packages.getComponentEnabledSetting(service) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            if (enabled != on) packages.setComponentEnabledSetting(
+                service,
+                if (on) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                PackageManager.DONT_KILL_APP,
+            )
         }
     }
 
+    /** Ссылка MRTT с метки или с телефона рядом. */
+    fun read(tag: Tag): Result<String> = runCatching {
+        val ndef = Ndef.get(tag) ?: error("На этой метке нет ссылки MRTT.")
+        val message = ndef.cachedNdefMessage ?: ndef.use { it.connect(); it.ndefMessage }
+        message?.records?.firstNotNullOfOrNull { record -> record.toUri()?.takeIf(::isConfig)?.toString() }
+            ?: error("На этой метке нет ссылки MRTT.")
+    }.recoverCatching { problem ->
+        throw if (problem is IllegalStateException) problem
+        else IllegalStateException("Не получилось. Подержите телефоны вместе дольше и не двигайте.", problem)
+    }
+
+    private fun isConfig(uri: Uri) = uri.scheme?.lowercase() in setOf("mrtt", "mrttsub")
+
     fun stopOffering(activity: Activity) {
+        if (offered == null) return
         offered = null
         runCatching { CardEmulation.getInstance(adapter(activity)).unsetPreferredService(activity) }
+        enableTag(activity, false)
     }
 }
 

@@ -3,9 +3,6 @@ name: Screens on an emulator
 # Открывает последнюю выпущенную сборку в эмуляторе на разных размерах экрана,
 # проверяет, что она не падает, и сохраняет снимки. Ничего не выпускает.
 on:
-  push:
-    branches: ['arena/**']
-    paths: ['.github/workflows/ui-screens.yml', 'MRTT-2.6-AdBlock/scripts/ui_screens.py', 'MRTT-2.6-AdBlock/scripts/ui_load.py']
   workflow_dispatch:
 
 permissions:

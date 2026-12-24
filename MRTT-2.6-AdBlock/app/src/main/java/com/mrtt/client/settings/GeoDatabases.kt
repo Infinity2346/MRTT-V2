@@ -63,6 +63,11 @@ internal class GeoDatabases(context: Context) {
     /** Базы, из которых читаются категории: к списку добавляются ещё не убранные базы прежних версий. */
     private fun readable(): List<GeoSource> = (sources() + legacy).filter(::installed)
 
+    /** Меняется, когда меняется любая из загруженных баз. */
+    fun stamp(): String = readable().joinToString("|") { source ->
+        file(source).let { "${source.id}:${it.length()}:${it.lastModified()}" }
+    }
+
     fun fileSize(source: GeoSource): Long = file(source).takeIf(File::isFile)?.length() ?: 0L
 
     fun lastChecked(source: GeoSource): Long = preferences.getLong("checked:${source.id}", 0L)

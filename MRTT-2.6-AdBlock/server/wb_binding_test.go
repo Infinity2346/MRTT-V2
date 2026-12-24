@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +29,7 @@ type fakeWB struct {
 	mu        sync.Mutex
 	calls     []string
 	token     string // какой токен сейчас действует
+	key       string // пусто — подходит любой ключ
 	turnURLs  []string
 	turnUser  string
 	forbidden atomic.Bool
@@ -48,6 +51,10 @@ func newFakeWB(t *testing.T) *fakeWB {
 			_ = json.NewEncoder(w).Encode(body)
 		}
 		if r.URL.Path == "/oauth-bff/api/v1/token" {
+			if r.Method != http.MethodPost { // так отвечает живой WB
+				reply(405, map[string]string{})
+				return
+			}
 			if !strings.Contains(r.Header.Get("Cookie"), "sid=good") {
 				reply(401, map[string]string{"message": "no session"})
 				return
@@ -56,7 +63,8 @@ func newFakeWB(t *testing.T) *fakeWB {
 			reply(200, map[string]string{"accessToken": "tok-2", "validationKey": "key-2"})
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer "+wb.token || r.Header.Get("x-wbid-sdk-validation-key") == "" {
+		if r.Header.Get("Authorization") != "Bearer "+wb.token || r.Header.Get("x-wbid-sdk-validation-key") == "" ||
+			wb.key != "" && r.Header.Get("x-wbid-sdk-validation-key") != wb.key {
 			reply(401, map[string]string{"message": "Token validation failed"})
 			return
 		}
@@ -446,5 +454,35 @@ func TestWBBeaconCarriesServerChannels(t *testing.T) {
 	}
 	if entries[0].Service != "wb" || strings.Join(entries[0].Relay, " ") != strings.Join(peers, " ") {
 		t.Fatalf("запись Маяка: %+v", entries[0])
+	}
+}
+
+func testJWT(claims map[string]any) string {
+	raw, _ := json.Marshal(claims)
+	return "eyJhbGciOiJIUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(raw) + ".c2lnbmF0dXJlLXNpZ25hdHVyZQ"
+}
+
+// Как у живого входа: в куках три токена, а сохранён не тот. Рабочий узнаётся
+// по полю validation_key, перевходить не нужно.
+func TestWBFindsWorkingTokenInCookies(t *testing.T) {
+	sum := sha256.Sum256([]byte("real-key-value"))
+	end := time.Now().Add(90 * 24 * time.Hour).Unix()
+	access := testJWT(map[string]any{"sub": "100", "exp": end, "type": "access", "validation_key": hex.EncodeToString(sum[:])})
+	refresh := testJWT(map[string]any{"sub": "100", "exp": end, "type": "refresh", "phone": "7"})
+	site := testJWT(map[string]any{"sub": "100", "exp": end, "user": "100", "version": 2})
+	wb := newFakeWB(t)
+	wb.token, wb.key = access, "real-key-value"
+	p, store, grant := newWBProvider(t, wb)
+	body := strings.Replace(wbAccountJSON("100", "200", `,"cookies":"a=`+refresh+`; b=`+access+`; c=`+site+`; other-key=real-key-value"`), "tok-1", site, 1)
+	importWB(t, store, "wb1", body)
+	if _, err := p.lease(t.Context(), grant); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.load("wb1")
+	if err != nil || saved.Token != access || saved.ValidationKey != "real-key-value" || saved.CalleeID != "200" {
+		t.Fatalf("рабочий вход не сохранён: %v", err)
+	}
+	if n := len(wb.calls); n != 2 { // звонок и отмена
+		t.Fatalf("запросов к WB %d: %v", n, wb.calls)
 	}
 }

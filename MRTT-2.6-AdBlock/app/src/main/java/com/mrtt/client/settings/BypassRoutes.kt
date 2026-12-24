@@ -52,8 +52,8 @@ object BypassRoutes {
     internal const val MAX_GEOIP_EXCLUDE_ROUTES = 4_096
 
     /** Верхний предел чтения записей из одной категории геобазы (без выброса исключения). */
-    private const val MAX_GEOIP_READ_ENTRIES = 65_536
-    private const val MAX_GEOSITE_READ_ENTRIES = 32_768
+    internal const val MAX_GEOIP_READ_ENTRIES = 65_536
+    internal const val MAX_GEOSITE_READ_ENTRIES = 32_768
 
     /** Макс. число CIDR в AllowedIPs при вычитании на Android 9–12 (безопасно для Binder/netd). */
     internal const val MAX_COMPLEMENT_ROUTES = 1_024
@@ -1049,14 +1049,14 @@ object BypassRoutes {
     /** Правило-адрес (IP, подсеть, маска со звёздочкой), а не домен: для счётчиков на экране «Маршрут». */
     fun isAddressRule(rule: String): Boolean = GeoDatabases.kindOf(rule) == GeoKind.IP || parseRule(rule.trim()) != null
 
-    private fun parseRule(rule: String): List<Ipv4Cidr>? {
+    internal fun parseRule(rule: String): List<Ipv4Cidr>? {
         parseCidr(rule)?.let { return listOf(it) }
         parseIpWildcard(rule)?.let { return listOf(it) }
         return null
     }
 
     /** Домен или *.domain → список хостов для DNS. */
-    private fun domainLookupHosts(rule: String): List<String>? {
+    internal fun domainLookupHosts(rule: String): List<String>? {
         var host = normalizeRuleInput(rule).lowercase(Locale.US)
         if (host.startsWith("*.")) {
             host = host.removePrefix("*.")

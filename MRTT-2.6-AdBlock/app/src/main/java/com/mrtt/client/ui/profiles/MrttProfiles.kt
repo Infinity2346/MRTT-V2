@@ -94,6 +94,8 @@ internal fun MrttProfiles(
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<ConnectionProfile?>(null) }
     var sharing by remember { mutableStateOf<ConnectionProfile?>(null) }
+    val hasNfc = remember(context) { NfcShare.adapter(context) != null }
+    var receivingNfc by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
     var draggedId by remember { mutableStateOf<String?>(null) }
@@ -286,6 +288,9 @@ internal fun MrttProfiles(
                                 DropdownMenuItem(text = { Text("Сканировать QR-код") }, onClick = {
                                     addMenu = false; scanQr()
                                 })
+                                if (hasNfc) DropdownMenuItem(text = { Text("Получить по NFC") }, onClick = {
+                                    addMenu = false; receivingNfc = true
+                                })
                                 DropdownMenuItem(text = { Text("Открыть файл") }, onClick = {
                                     addMenu = false; openFile.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
                                 })
@@ -423,6 +428,11 @@ internal fun MrttProfiles(
                 scope.launch { importText(text) }
             }) { Text("Добавить") }
         }, dismissButton = { OutlinedButton(enabled = !saving, onClick = { adding = false; error = "" }) { Text("Отмена") } })
+
+    if (receivingNfc) NfcReceiveDialog(
+        onLink = { receivingNfc = false; error = ""; input = it; adding = true },
+        onClose = { receivingNfc = false },
+    )
 
     edit?.let { profile ->
         var name by remember(profile.id) { mutableStateOf(profile.name) }

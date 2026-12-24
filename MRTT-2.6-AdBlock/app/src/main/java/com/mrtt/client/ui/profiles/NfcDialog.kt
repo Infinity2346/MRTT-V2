@@ -1,5 +1,6 @@
 package com.mrtt.client.ui
 
+import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import android.widget.Toast
@@ -17,6 +18,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -28,20 +30,13 @@ import com.mrtt.client.AppActivity
 import com.mrtt.client.NfcShare
 import com.mrtt.client.Type4Tag
 
-/** Записать конфиг на метку или передать на телефон рядом. */
+/** Включён ли NFC и сколько раз окно возвращалось на экран: после этого чтение заводят заново. */
 @Composable
-internal fun NfcDialog(link: String, onClose: () -> Unit) {
+private fun rememberNfcState(): Pair<Boolean, Int> {
     val context = LocalContext.current
-    val activity = AppActivity.currentActivity
     val adapter = remember(context) { NfcShare.adapter(context) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val size = remember(link) { NfcShare.message(link).toByteArray().size }
-    val canPhone = remember(context) { NfcShare.canBeTag(context) && size <= Type4Tag.MAX_MESSAGE }
-    val fits = NfcShare.smallestTag(size)
-    var toPhone by remember { mutableStateOf(fits == null && canPhone) }
     var enabled by remember { mutableStateOf(adapter?.isEnabled == true) }
-    var status by remember { mutableStateOf("") }
-    var done by remember { mutableStateOf(false) }
     var resumed by remember { mutableIntStateOf(0) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -50,6 +45,61 @@ internal fun NfcDialog(link: String, onClose: () -> Unit) {
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
+    return enabled to resumed
+}
+
+private fun openNfcSettings(context: Context) {
+    runCatching { context.startActivity(Intent(Settings.ACTION_NFC_SETTINGS)) }
+        .onFailure { Toast.makeText(context, "Откройте настройки NFC вручную", Toast.LENGTH_SHORT).show() }
+}
+
+/** Получить конфиг с метки или телефона рядом. Пока окно закрыто, приложение ничего не читает. */
+@Composable
+internal fun NfcReceiveDialog(onLink: (String) -> Unit, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val activity = AppActivity.currentActivity
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val (enabled, resumed) = rememberNfcState()
+    val deliver by rememberUpdatedState(onLink)
+    var problem by remember { mutableStateOf("") }
+    DisposableEffect(activity, enabled, resumed) {
+        if (activity != null && enabled && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) runCatching {
+            NfcShare.listen(activity) { tag ->
+                val result = NfcShare.read(tag)
+                activity.runOnUiThread { result.fold({ deliver(it) }, { problem = it.message ?: "Не получилось. Приложите ещё раз." }) }
+            }
+        }
+        onDispose { if (activity != null) NfcShare.stopListening(activity) }
+    }
+    MrttDialog(onDismissRequest = onClose, title = { Text("Получить по NFC", fontWeight = FontWeight.Bold) }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!enabled) Text("NFC выключен. Включите его в настройках телефона.")
+            else {
+                Text("Приложите телефон спинкой к метке или к другому телефону и подержите.")
+                Text("На другом телефоне откройте в MRTT отправку профиля, «Передать через NFC» и «На телефон рядом».",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (problem.isNotEmpty()) Text(problem, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }, confirmButton = {
+        if (!enabled) Button(onClick = { openNfcSettings(context) }) { Text("Включить NFC") }
+        else OutlinedButton(onClick = onClose) { Text("Отмена") }
+    }, dismissButton = { if (!enabled) OutlinedButton(onClick = onClose) { Text("Отмена") } })
+}
+
+/** Записать конфиг на метку или передать на телефон рядом. */
+@Composable
+internal fun NfcDialog(link: String, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val activity = AppActivity.currentActivity
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val (enabled, resumed) = rememberNfcState()
+    val size = remember(link) { NfcShare.message(link).toByteArray().size }
+    val canPhone = remember(context) { NfcShare.canBeTag(context) && size <= Type4Tag.MAX_MESSAGE }
+    val fits = NfcShare.smallestTag(size)
+    var toPhone by remember { mutableStateOf(fits == null && canPhone) }
+    var status by remember { mutableStateOf("") }
+    var done by remember { mutableStateOf(false) }
     DisposableEffect(activity, enabled, toPhone, done, resumed) {
         if (activity != null && enabled && !done && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) runCatching {
             if (toPhone) NfcShare.offer(activity, link)
@@ -90,10 +140,7 @@ internal fun NfcDialog(link: String, onClose: () -> Unit) {
             }
         }
     }, confirmButton = {
-        if (!enabled) Button(onClick = {
-            runCatching { context.startActivity(Intent(Settings.ACTION_NFC_SETTINGS)) }
-                .onFailure { Toast.makeText(context, "Откройте настройки NFC вручную", Toast.LENGTH_SHORT).show() }
-        }) { Text("Включить NFC") }
+        if (!enabled) Button(onClick = { openNfcSettings(context) }) { Text("Включить NFC") }
         else Button(onClick = onClose) { Text("Готово") }
     }, dismissButton = { if (!enabled) OutlinedButton(onClick = onClose) { Text("Отмена") } })
 }

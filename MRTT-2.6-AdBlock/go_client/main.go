@@ -144,7 +144,7 @@ func main() {
 			if !strings.Contains(line, "error:tunnel stopped") && !strings.HasPrefix(line, "HTTP_PING|") &&
 				!strings.HasPrefix(line, "DNS_OWNER_ANSWER|") && !strings.HasPrefix(line, "FLOW_OWNER_ANSWER|") &&
 				!strings.HasPrefix(line, "TURN_CREDS|") && !strings.HasPrefix(line, "CAPTCHA_RESULT|") &&
-				!strings.HasPrefix(line, "SITE_REGION|") && !strings.HasPrefix(line, "SITE_ROUTE|") && !strings.HasPrefix(line, "PHISH|") {
+				!strings.HasPrefix(line, "SITE_REGION|") && !strings.HasPrefix(line, "SITE_ROUTE|") && !strings.HasPrefix(line, "SITE_ROUTES|") && !strings.HasPrefix(line, "PHISH|") {
 				log.Printf("[STDIN] %s", line)
 			}
 			switch {
@@ -178,6 +178,8 @@ func main() {
 				videoAds.turnOn(strings.TrimPrefix(line, "VIDEO_ADS_ON|"))
 			case line == "VIDEO_ADS_OFF":
 				videoAds.enabled.Store(false)
+			case strings.HasPrefix(line, "SITE_ROUTES|"):
+				siteRoutes.load(strings.TrimPrefix(line, "SITE_ROUTES|"))
 			case strings.HasPrefix(line, "SITE_ROUTE|"):
 				siteRoutes.set(strings.TrimPrefix(line, "SITE_ROUTE|"))
 			case line == "STOP":

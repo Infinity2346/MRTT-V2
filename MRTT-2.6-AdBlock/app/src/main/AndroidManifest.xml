@@ -444,9 +444,11 @@
             </intent-filter>
         </receiver>
 
-        <!-- Телефон отвечает как NFC-метка, только пока открыто окно передачи конфига. -->
+        <!-- Телефон отвечает как NFC-метка, только пока открыто окно передачи конфига:
+             NfcShare включает службу на это время, иначе MRTT мешал бы оплате и пропускам. -->
         <service
             android:name=".NfcShareService"
+            android:enabled="false"
             android:exported="true"
             android:permission="android.permission.BIND_NFC_SERVICE">
             <intent-filter>

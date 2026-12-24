@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -110,9 +113,9 @@ func newDirectExitTestEnv(t *testing.T) (*directExitRouter, *Dispatcher, *fakeTu
 	tun := &fakeTunDevice{}
 	d.AttachTUN(tun)
 	return &directExitRouter{
-		flows:     map[string]*directFlow{},
-		byOwner:   map[string]string{},
-		fragFlows: map[string]string{},
+		flows:     map[directKey]*directFlow{},
+		byOwner:   map[string]directKey{},
+		fragFlows: map[directKey]directKey{},
 	}, d, tun
 }
 
@@ -124,9 +127,9 @@ func TestDirectExitDisabledPassesThrough(t *testing.T) {
 	directExitEnabled.Store(false)
 	t.Cleanup(func() { directExitEnabled.Store(true) })
 	r := &directExitRouter{
-		flows:     map[string]*directFlow{},
-		byOwner:   map[string]string{},
-		fragFlows: map[string]string{},
+		flows:     map[directKey]*directFlow{},
+		byOwner:   map[string]directKey{},
+		fragFlows: map[directKey]directKey{},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -254,7 +257,7 @@ func (r *directExitRouter) flowStatesLocked() string {
 	defer r.mu.Unlock()
 	parts := make([]string, 0, len(r.flows))
 	for k, f := range r.flows {
-		parts = append(parts, fmt.Sprintf("%s=%d", k, f.state))
+		parts = append(parts, fmt.Sprintf("%v=%d", k, f.state))
 	}
 	if len(parts) == 0 {
 		return "flows=none"
@@ -338,5 +341,39 @@ func TestDirectExitFragmentFollowsDirectFlow(t *testing.T) {
 	r.answerOwner("1|direct")
 	if !r.route(d, buildTestIPFragment(src, dst, 6, 186)) {
 		t.Fatal("фрагмент прямого потока должен уходить в стек")
+	}
+}
+
+// Сервер закрыл соединение — приложение узнаёт сразу, а не когда закроет само.
+func TestPipeHalfPassesServerClose(t *testing.T) {
+	pair := func() (*net.TCPConn, *net.TCPConn) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		a, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { a.Close(); b.Close() })
+		return a.(*net.TCPConn), b.(*net.TCPConn)
+	}
+	app, inner := pair()
+	outer, server := pair()
+	go pipeHalf(inner, outer)
+	want := bytes.Repeat([]byte("ответ"), 40_000)
+	go func() {
+		_, _ = server.Write(want)
+		_ = server.Close()
+	}()
+	_ = app.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(app)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("получено %d из %d: %v", len(got), len(want), err)
 	}
 }
