@@ -3,6 +3,8 @@ name: Build MRTT APK
 on:
   push:
     branches: [dev, main, stable, MRTT-V2, mrtt-v2, 'arena/**']
+    # Снимки экранов новую сборку не выпускают.
+    paths-ignore: ['.github/workflows/ui-screens.yml', 'MRTT-2.6-AdBlock/scripts/ui_screens.py', '*.md']
   workflow_dispatch:
 
 permissions:
