@@ -134,18 +134,20 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     ) {
         AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Транспорт", style = MaterialTheme.typography.titleMedium)
-            val providerChoices = (TRANSPORT_SERVICES + if (serverSelected) listOf(PROVIDER_BOTH, PROVIDER_ALL) else emptyList())
-                .map { it to transportProviderTitle(it) }
+            // Режимы из нескольких сервисов занимают всю строку, иначе подпись обрежется.
+            val providerRows = TRANSPORT_SERVICES.chunked(2) +
+                if (serverSelected) listOf(listOf(PROVIDER_BOTH), listOf(PROVIDER_ALL)) else emptyList()
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                providerChoices.chunked(2).forEach { rowItems ->
+                providerRows.forEach { rowItems ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        rowItems.forEach { (id, label) ->
+                        rowItems.forEach { id ->
+                            val label = transportProviderTitle(id)
                             FilterChip(
                                 selected = provider == id && !serviceUnknown, enabled = enabled, shape = CircleShape,
                                 modifier = Modifier.weight(1f),
                                 leadingIcon = {
                                     when (id) {
-                                        "ok" -> Icon(painterResource(R.drawable.ic_provider_ok), null,
+                                        "ok", "wb" -> Icon(painterResource(providerIcon(id)), null,
                                             tint = androidx.compose.ui.graphics.Color.Unspecified, modifier = Modifier.size(20.dp))
                                         PROVIDER_BOTH -> Icon(painterResource(R.drawable.ic_provider_vk_max), null,
                                             tint = androidx.compose.ui.graphics.Color.Unspecified,
@@ -172,10 +174,6 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                                     }
                                 },
                             )
-                        }
-                        // «VK + MAX + OK (Beta)» занимает всю строку, иначе подпись обрежется.
-                        if (rowItems.size == 1 && rowItems[0].first != PROVIDER_ALL) {
-                            Spacer(Modifier.weight(1f))
                         }
                     }
                 }
@@ -274,7 +272,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                 }
             }
         }
-        if ((provider == "ok" || isMultiProvider(provider)) && !serverSelected) {
+        if ((provider == "ok" || provider == "wb" || isMultiProvider(provider)) && !serverSelected) {
             AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(transportProviderTitle(provider), style = MaterialTheme.typography.titleMedium)
                 Text("Этот сервис работает только через серверную привязку. Включите «Серверную привязку» или выберите VK/MAX со своим аккаунтом.",

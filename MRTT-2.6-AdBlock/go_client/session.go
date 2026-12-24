@@ -184,6 +184,7 @@ func RunSession(
 	var firstWireWrite uint32
 	var firstWireRead uint32
 
+	peer, viaRelay := activeTurnBinding.relayPeer(creds, peer)
 	target, err := selectTurnTarget(tp, creds.TurnURLs, sessionID+turnAttempt)
 	if err != nil {
 		return false, err
@@ -197,6 +198,9 @@ func RunSession(
 	defer turnConnCloser.Close()
 
 	log.Printf("[СЕССИЯ #%d] TURN %s (%s)", sessionID, strings.ToUpper(target.Transport), turnAddr)
+	if viaRelay {
+		log.Printf("[СЕССИЯ #%d] Сервер ждёт на канале %s", sessionID, peer)
+	}
 
 	// RequestedAddressFamily
 	var addrFamily turn.RequestedAddressFamily
@@ -964,6 +968,7 @@ func RunPing(
 
 func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Credentials, index int) (int64, error) {
 	startPing := time.Now()
+	peer, _ = activeTurnBinding.relayPeer(creds, peer)
 
 	target, err := selectTurnTarget(tp, creds.TurnURLs, index)
 	if err != nil {

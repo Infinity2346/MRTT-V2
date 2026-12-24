@@ -16,7 +16,7 @@ const (
 )
 
 // bindingProviders — все сервисы, к которым можно привязать аккаунт, в порядке показа.
-var bindingProviders = []string{"vk", "max", "ok"}
+var bindingProviders = []string{"vk", "max", "ok", "wb"}
 
 // bindingCandidate — проверенная привязка из запроса клиента и её ключ в реестре.
 type bindingCandidate struct {
@@ -28,9 +28,14 @@ func isMultiProvider(p string) bool { return p == providerBoth || p == providerA
 
 // multiProviderFor — какой режим реально возможен при этих привязках.
 func multiProviderFor(def string, bound []string) string {
+	// WB Chat работает только отдельно: у него свой путь до сервера.
+	if len(bound) == 0 {
+		return def
+	}
+	bound = slices.DeleteFunc(slices.Clone(bound), func(p string) bool { return p == "wb" })
 	switch len(bound) {
 	case 0:
-		return def
+		return "wb"
 	case 1:
 		return bound[0]
 	case 2:
@@ -42,6 +47,9 @@ func multiProviderFor(def string, bound []string) string {
 // multiProviderIncludes — участвует ли сервис в режиме. «VK + MAX» при трёх
 // привязках не должен молча переходить на OK.
 func multiProviderIncludes(mode, provider string, bound []string) bool {
+	if provider == "wb" {
+		return false
+	}
 	if mode == providerAll {
 		return true
 	}
@@ -60,6 +68,8 @@ func providerTitle(p string) string {
 		return "MAX"
 	case "ok":
 		return "OK (Beta)"
+	case "wb":
+		return "WB Chat (Beta)"
 	case providerBoth:
 		return "VK + MAX"
 	case providerAll:

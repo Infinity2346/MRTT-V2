@@ -77,6 +77,9 @@ func startWorkerSession(device, ip string, conn net.Conn, worker *downlinkWorker
 		if host, _, err := net.SplitHostPort(s.relay); err == nil {
 			s.provider = providerByRelay(host)
 		}
+		if name := bridgedRelayName(s.relay); name != "" {
+			s.relay, s.provider = name, "wb"
+		}
 	}
 	workerSessions.Lock()
 	workerSessions.items[s] = struct{}{}
@@ -101,7 +104,7 @@ func (s *workerSession) applyInfo(text string) {
 	}
 	provider := parts[1]
 	switch provider {
-	case "vk", "max", "ok", "teams", "vk-own", "max-own":
+	case "vk", "max", "ok", "wb", "teams", "vk-own", "max-own":
 	default:
 		provider = ""
 	}
@@ -355,7 +358,7 @@ func (d deviceWorkers) text() string {
 	if d.total == 0 {
 		return "воркеров 0" + silent
 	}
-	order := []string{"vk", "max", "ok", "teams", "vk-own", "max-own", ""}
+	order := []string{"vk", "max", "ok", "wb", "teams", "vk-own", "max-own", ""}
 	var parts []string
 	for _, p := range order {
 		if n := d.byProvider[p]; n > 0 {

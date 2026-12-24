@@ -29,6 +29,8 @@ func workerErrorHint(err error) string {
 		return "DNS не резолвит адрес — смените DNS в ⚙️ → Сеть"
 	case strings.Contains(text, "turn квота") || strings.Contains(text, "quota") || strings.Contains(text, "486"):
 		return "TURN временно исчерпал слоты для этого набора"
+	case strings.Contains(text, "createpermission") || strings.Contains(text, "error 403"):
+		return "TURN не пускает на адрес сервера — выберите другой сервис"
 	case strings.Contains(text, "turn allocate"):
 		return "ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
 	case strings.Contains(text, "rate limit") || strings.Contains(text, "flood") || strings.Contains(text, "error 29"):

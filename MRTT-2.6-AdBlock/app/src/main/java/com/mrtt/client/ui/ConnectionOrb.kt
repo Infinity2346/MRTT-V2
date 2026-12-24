@@ -37,6 +37,7 @@ internal fun serviceColor(service: String): Int = when (service) {
     "vk" -> 0xFF2787F5.toInt()
     "max" -> 0xFF9A5BFF.toInt()
     "ok" -> 0xFFFF8A1F.toInt()
+    "wb" -> 0xFFE0218A.toInt()
     else -> 0
 }
 

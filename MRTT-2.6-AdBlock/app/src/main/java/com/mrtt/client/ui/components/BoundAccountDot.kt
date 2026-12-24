@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.MRTTColors
 import com.mrtt.client.R
+import com.mrtt.client.TRANSPORT_SERVICES
 import com.mrtt.client.sortServices
 import com.mrtt.client.transportProviderTitle
 
@@ -83,7 +84,7 @@ internal fun BoundAccountDot(
 }
 
 /**
- * Значки привязанных сервисов: VK, MAX, OK. Рядом — сколько аккаунтов добавлено,
+ * Значки привязанных сервисов: VK, MAX, OK, WB. Рядом — сколько аккаунтов добавлено,
  * если это известно ([counts]).
  */
 @Composable
@@ -113,13 +114,12 @@ internal fun ProviderIcons(
 internal fun providerIcon(provider: String): Int = when (provider) {
     "max" -> R.drawable.ic_provider_max
     "ok" -> R.drawable.ic_provider_ok
+    "wb" -> R.drawable.ic_provider_wb
     else -> R.drawable.ic_provider_vk
 }
 
 internal fun formatBoundProviders(providers: Collection<String>): String =
-    providers.distinct()
-        .sortedBy { when (it) { "vk" -> 0; "max" -> 1; "ok" -> 2; else -> 3 } }
-        .joinToString(" · ") { if (it == "ok") "OK (Beta)" else it.uppercase() }
+    sortServices(providers).joinToString(" · ") { transportProviderTitle(it) }
 
 internal fun formatBoundAccountsSummary(
     accountsByProvider: Map<String, Set<String>>,
@@ -127,8 +127,7 @@ internal fun formatBoundAccountsSummary(
 ): String =
     accountsByProvider.entries
         .filter { it.value.isNotEmpty() }
-        .sortedBy { when (it.key) { "vk" -> 0; "max" -> 1; "ok" -> 2; else -> 3 } }
+        .sortedBy { TRANSPORT_SERVICES.indexOf(it.key) }
         .joinToString(" · ") { (provider, ids) ->
-            val pLabel = if (provider == "ok") "OK (Beta)" else provider.uppercase()
-            "$pLabel: ${ids.sorted().joinToString(", ") { id -> displayAccountName(id, labels) }}"
+            "${transportProviderTitle(provider)}: ${ids.sorted().joinToString(", ") { id -> displayAccountName(id, labels) }}"
         }

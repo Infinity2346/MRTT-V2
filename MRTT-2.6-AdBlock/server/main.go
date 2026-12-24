@@ -453,6 +453,7 @@ func main() {
 	}
 
 	context.AfterFunc(ctx, func() { wrapListener.Close() })
+	setRelayBridgeTarget(wrapListener.Addr())
 
 	log.Printf("   MRTT UDP: %s (DTLS-SRTP / WRAP-SRTP)", wrapListener.Addr())
 	log.Printf("   WRAP: password HKDF + RTP AEAD | keys: %d", serverWrapKeys.Count())

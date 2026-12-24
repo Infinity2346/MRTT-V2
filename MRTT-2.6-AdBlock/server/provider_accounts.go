@@ -42,9 +42,19 @@ type maxAccount struct {
 	// VK only: the session cookies this VPS takes its own token with (see vk_session.go).
 	Cookies string        `json:"cookies,omitempty"`
 	VKCalls []vkCallState `json:"vk_calls,omitempty"`
+	// Только WB Chat: номер аккаунта, кому звонить и ключ проверки токена.
+	UserID        string `json:"user_id,omitempty"`
+	CalleeID      string `json:"callee_id,omitempty"`
+	ValidationKey string `json:"validation_key,omitempty"`
 }
 
 func (a maxAccount) valid() bool {
+	if a.Transport == "wb" {
+		return a.validWB()
+	}
+	if a.UserID != "" || a.CalleeID != "" || a.ValidationKey != "" {
+		return false
+	}
 	if a.Transport == "vk" {
 		if len(a.VKCalls) >= vkCallSlots {
 			return false
@@ -204,6 +214,10 @@ func (s *maxAccountStore) importAccount(id string, from io.Reader) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// «Обновить вход» номер второго аккаунта не спрашивает: прежний остаётся.
+	if account.Transport == "wb" && account.CalleeID == "" && previous.CalleeID != account.UserID {
+		account.CalleeID = previous.CalleeID
+	}
 	return s.save(id, account)
 }
 
@@ -253,6 +267,7 @@ type accountBindingProvider struct {
 	leaseMu      sync.Mutex
 	leaseCache   map[string]cachedServerLease
 	leaseFlights map[string]*leaseFlight
+	wbProviderState
 }
 
 type vkSessionCalls struct {
@@ -370,6 +385,10 @@ func (p *accountBindingProvider) leaseUncached(ctx context.Context, grant bindin
 	var lease bindingLease
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+	if grant.Provider == "wb" {
+		// Свои блокировки: креды одного звонка общие для всех телефонов.
+		return p.wbLease(ctx, grant)
+	}
 	// Fast parallel path for MAX when callToken is already warm: load the
 	// account without holding flock across the HTTP callLease exchange so every
 	// user and group gets its own unique TURN credentials in parallel.

@@ -71,8 +71,8 @@ func validBindingGrantShape(g string) bool {
 	return true
 }
 
-// bindingStageHeaders — на каком шаге отказал VK, MAX или OK; без токенов.
-var bindingStageHeaders = []string{"MRTT-VK-Stage", "MRTT-MAX-Stage", "MRTT-OK-Stage", "MRTT-OK-Detail"}
+// bindingStageHeaders — на каком шаге отказал VK, MAX, OK или WB; без токенов.
+var bindingStageHeaders = []string{"MRTT-VK-Stage", "MRTT-MAX-Stage", "MRTT-OK-Stage", "MRTT-OK-Detail", "MRTT-WB-Stage", "MRTT-WB-Detail"}
 
 // handleBindingProxy executes a /api/turn-binding request over an already
 // authenticated WRAP/DTLS tunnel connection on the main UDP port (56000).

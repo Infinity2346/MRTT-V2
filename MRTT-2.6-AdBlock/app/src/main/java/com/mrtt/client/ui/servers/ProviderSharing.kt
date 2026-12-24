@@ -352,7 +352,7 @@ internal fun ProviderAccountFields(
         try {
             accounts = listServerAccounts(context, server)
             onAccountList(Result.success(accounts))
-            if (accounts.isEmpty()) message = "На VPS пока нет аккаунтов. Добавьте VK или MAX."
+            if (accounts.isEmpty()) message = "На VPS пока нет аккаунтов. Добавьте VK, MAX, OK или WB."
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -366,8 +366,8 @@ internal fun ProviderAccountFields(
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (manage) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (provider in TRANSPORT_SERVICES) {
+            for (row in TRANSPORT_SERVICES.chunked(2)) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (provider in row) {
                     val count = accounts.values.count { it == provider }
                     val chipText = provider.uppercase() + if (!busy && accounts.isNotEmpty()) " · $count" else ""
                     FilterChip(
@@ -461,6 +461,10 @@ internal fun ProviderAccountFields(
                 Text("Аккаунтов $tabLabel пока нет", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            if (!busy && tab == "wb" && tabCount == 1) {
+                Text("WB Chat даёт адреса только во время звонка, поэтому нужен второй аккаунт WB: первый коротко звонит второму. Добавьте его так же.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Button(
                 enabled = enabled && !busy && !removing && !renaming,
                 onClick = { refreshAccount = tab to "" },
@@ -473,7 +477,7 @@ internal fun ProviderAccountFields(
         if (selected.size > 1) {
             Text("Транспорт при импорте")
             ConnectionModeSwitch(
-                listOf(ConnectionModeOption("vk", "VK"), ConnectionModeOption("max", "MAX")),
+                sortServices(selected.keys).map { ConnectionModeOption(it, it.uppercase()) },
                 preferred,
                 enabled && !busy,
                 onPreferred,
@@ -503,6 +507,17 @@ internal fun ProviderAccountFields(
                 onClose = close,
             )
             "ok" -> OkOwnerDialog(
+                server = server,
+                existingId = existingId,
+                existingAccounts = accounts,
+                existingLabels = labels,
+                onSaved = {
+                    revision++
+                    onChanged()
+                },
+                onClose = close,
+            )
+            "wb" -> WbOwnerDialog(
                 server = server,
                 existingId = existingId,
                 existingAccounts = accounts,
@@ -626,7 +641,7 @@ internal fun ProviderAccountFields(
 internal fun normalizeAccountBindings(raw: Map<String, List<String>>): Map<String, List<String>> =
     buildMap {
         for ((provider, ids) in raw) {
-            if (provider != "vk" && provider != "max" && provider != "ok") continue
+            if (provider !in TRANSPORT_SERVICES) continue
             val clean = ids.filter(String::isNotBlank).distinct()
             if (clean.isNotEmpty()) put(provider, clean)
         }
@@ -860,8 +875,8 @@ internal suspend fun listServerAccounts(context: Context, server: ManagedServer)
 }
 
 /**
- * Выбор аккаунтов VK, MAX и OK для конфига/подписки и режим транспорта
- * (VK, MAX, OK, VK + MAX или VK + MAX + OK). [selected] — провайдер → список ID аккаунтов.
+ * Выбор аккаунтов VK, MAX, OK и WB для конфига/подписки и режим транспорта
+ * (VK, MAX, OK, WB, VK + MAX или VK + MAX + OK). [selected] — провайдер → список ID аккаунтов.
  */
 @Composable
 internal fun AccountSlots(

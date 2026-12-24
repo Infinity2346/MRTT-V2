@@ -332,6 +332,8 @@ func main() {
 		diagProvider = "MAX"
 	} else if binding != nil && binding.provider == "ok" {
 		diagProvider = "OK"
+	} else if binding != nil && binding.provider == "wb" {
+		diagProvider = "WB"
 	}
 	if binding != nil {
 		log.Printf("[КЛИЕНТ] Серверная привязка TURN: %s", binding.modeTitle())

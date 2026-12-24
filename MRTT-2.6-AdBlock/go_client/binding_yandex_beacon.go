@@ -57,8 +57,10 @@ type yandexBeaconEntry struct {
 	Pass string   `json:"p"`
 	URLs []string `json:"urls"`
 	Exp  int64    `json:"exp"`
-	// Service — чей это TURN: vk, max или ok (пусто у прежних серверов).
+	// Service — чей это TURN: vk, max, ok или wb (пусто у прежних серверов).
 	Service string `json:"s,omitempty"`
+	// Relay — каналы сервера на TURN WB: слать туда, а не на его обычный адрес.
+	Relay []string `json:"r,omitempty"`
 }
 
 type yandexBeaconPayload struct {
@@ -352,6 +354,10 @@ func (b *turnBinding) requestViaYandexBeacon(ctx context.Context, grant string, 
 		}
 		log.Printf("[МАЯК] Файл с Яндекс Диска расшифрован за %d мс: %s", time.Since(started).Milliseconds(), beaconEntriesText(valid))
 		response, dErr := raceBeaconEntries(bCtx, beaconOrder(valid), func(c context.Context, e yandexBeaconEntry) (*http.Response, error) {
+			peer := peer
+			if relays := parseRelayPeers(e.Relay); len(relays) > 0 {
+				peer = relays[rand.Intn(len(relays))]
+			}
 			return dialTURNAndExchangeBinding(c, tp, peer, e.User, e.Pass, e.URLs, grant, body, "Яндекс Маяк, "+beaconServiceName(e.Service))
 		})
 		if dErr == nil {
@@ -392,7 +398,7 @@ func beaconEntriesText(entries []yandexBeaconEntry) string {
 		counts[e.Service]++
 	}
 	var parts []string
-	for _, service := range []string{"vk", "max", "ok", ""} {
+	for _, service := range []string{"vk", "max", "ok", "wb", ""} {
 		if counts[service] > 0 {
 			parts = append(parts, fmt.Sprintf("%s — %d", beaconServiceName(service), counts[service]))
 		}

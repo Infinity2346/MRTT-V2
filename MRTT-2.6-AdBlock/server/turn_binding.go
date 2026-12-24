@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -82,6 +83,8 @@ type bindingLease struct {
 	Provider        string   `json:"provider,omitempty"`         // actual provider used for this lease
 	DefaultProvider string   `json:"default_provider,omitempty"` // server-selected provider for config sync
 	BoundProviders  []string `json:"bound_providers,omitempty"`  // active bound providers for this config
+	// RelayPeers — куда слать вместо обычного адреса сервера: его каналы на TURN WB.
+	RelayPeers []string `json:"relay_peers,omitempty"`
 }
 
 // mdttDomainFile holds the MDTT domain deploy.sh configured; a client that
@@ -121,34 +124,22 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 	return registry, nil
 }
 
-// boundProvidersForPasswordID returns active bound providers ("vk", "max", "ok") for a config.
+// boundProvidersForPasswordID returns active bound providers ("vk", "max", "ok", "wb") for a config.
 func boundProvidersForPasswordID(registry bindingRegistry, passwordID string, now int64) []string {
 	if passwordID == "" {
 		return nil
 	}
-	var hasVK, hasMAX, hasOK bool
+	have := map[string]bool{}
 	for _, g := range registry.Grants {
-		if g.PasswordID != passwordID || g.Account == "" || g.Peer == "" || g.ExpiresAt <= now {
-			continue
-		}
-		switch g.Provider {
-		case "vk":
-			hasVK = true
-		case "max":
-			hasMAX = true
-		case "ok":
-			hasOK = true
+		if g.PasswordID == passwordID && g.Account != "" && g.Peer != "" && g.ExpiresAt > now {
+			have[g.Provider] = true
 		}
 	}
 	var out []string
-	if hasVK {
-		out = append(out, "vk")
-	}
-	if hasMAX {
-		out = append(out, "max")
-	}
-	if hasOK {
-		out = append(out, "ok")
+	for _, provider := range bindingProviders {
+		if have[provider] {
+			out = append(out, provider)
+		}
 	}
 	return out
 }
@@ -227,6 +218,9 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			// Третий сервис режима VK + MAX + OK (Beta). Старые клиенты поля не шлют.
 			Alt2Provider string `json:"alt2_provider,omitempty"`
 			Alt2Grant    string `json:"alt2_grant,omitempty"`
+			// Четвёртый сервис конфига: появился вместе с WB Chat.
+			Alt3Provider string `json:"alt3_provider,omitempty"`
+			Alt3Grant    string `json:"alt3_grant,omitempty"`
 			CallSlot     int    `json:"call_slot,omitempty"`
 			CallSession  string `json:"call_session,omitempty"`
 			bindingWorkerReport
@@ -281,6 +275,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 		addAlternate(request.AltProvider, request.AltGrant)
 		addAlternate(request.Alt2Provider, request.Alt2Grant)
+		addAlternate(request.Alt3Provider, request.Alt3Grant)
 		if !primaryOK && len(alternates) == 0 {
 			debugLogf("[ПРИВЯЗКА] Отказ 403: у запроса %s нет действующей привязки (peer=%s, от %s)", providerTitle(request.Provider), request.Peer, r.RemoteAddr)
 			w.WriteHeader(http.StatusForbidden)
@@ -551,11 +546,20 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				w.Header().Set("MRTT-OK-Stage", stage)
 				if err != nil {
 					// Причина без токенов: помогает понять, какой шаг OK отказал.
-					detail := err.Error()
-					if len(detail) > 300 {
-						detail = detail[:300]
-					}
-					w.Header().Set("MRTT-OK-Detail", url.PathEscape(detail))
+					w.Header().Set("MRTT-OK-Detail", bindingDetail(err))
+				}
+			}
+			if grant.Provider == "wb" {
+				stage := "turn"
+				var wbErr *wbBindingError
+				if errors.As(err, &wbErr) {
+					stage = wbErr.stage
+				} else if err != nil {
+					stage = "adapter"
+				}
+				w.Header().Set("MRTT-WB-Stage", stage)
+				if err != nil {
+					w.Header().Set("MRTT-WB-Detail", bindingDetail(err))
 				}
 			}
 			// Error text names the refused step only; tokens never enter these errors.
@@ -589,12 +593,23 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		if usedSocket == "" {
 			if grant.Provider == "max" {
 				lease.MAXLeaseSlots = vkCallSlots
+			} else if grant.Provider == "wb" {
+				lease.VKCallSlots = 1 // один звонок на всех: просить его десять раз незачем
 			} else {
 				lease.VKCallSlots = vkCallSlots
 			}
 		}
 		writeAdminJSON(w, http.StatusOK, lease)
 	}
+}
+
+// bindingDetail — причина отказа для заголовка, не длиннее 300 знаков.
+func bindingDetail(err error) string {
+	detail := []rune(err.Error())
+	if len(detail) > 300 {
+		detail = detail[:300]
+	}
+	return url.PathEscape(string(detail))
 }
 
 func (grant bindingGrant) passwordActive() bool {
@@ -663,6 +678,14 @@ func validBindingLease(lease bindingLease, grant bindingGrant) bool {
 	for _, address := range lease.URLs {
 		scheme, _, hasScheme := strings.Cut(address, ":")
 		if !hasScheme || (!strings.EqualFold(scheme, "turn") && !strings.EqualFold(scheme, "turns")) || len(address) > 512 {
+			return false
+		}
+	}
+	if len(lease.RelayPeers) > 16 {
+		return false
+	}
+	for _, peer := range lease.RelayPeers {
+		if addr, err := netip.ParseAddrPort(peer); err != nil || !addr.Addr().Is4() || addr.Port() == 0 {
 			return false
 		}
 	}

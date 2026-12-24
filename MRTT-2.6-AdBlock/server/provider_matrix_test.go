@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -25,12 +27,13 @@ func TestProviderSelectionMatrix(t *testing.T) {
 	if err := store.importAccount("ok1", strings.NewReader(okJSON)); err != nil {
 		t.Fatalf("import ok: %v", err)
 	}
+	importWB(t, store, "wb1", wbAccountJSON("100", "200", ""))
 	secrets, err := store.issueBindings(regPath, strings.NewReader(
-		`{"accounts":["vk1","max1","ok1"],"peer":"1.2.3.4:56000","days":30,"password":"cfg-matrix"}`))
+		`{"accounts":["vk1","max1","ok1","wb1"],"peer":"1.2.3.4:56000","days":30,"password":"cfg-matrix"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{"vk", "max", "ok"} {
+	for _, p := range bindingProviders {
 		if secrets[p] == "" {
 			t.Fatalf("нет секрета привязки для %s: %v", p, secrets)
 		}
@@ -69,6 +72,10 @@ func TestProviderSelectionMatrix(t *testing.T) {
 	provider.calls = mock.URL + "/fb.do"
 	provider.okAPI = mock.URL + "/web-api/v2/videochat/getCallToken"
 	provider.putCachedMaxToken("max1", "max-calltok")
+	provider.wbAPI = newFakeWB(t).URL
+	provider.wbProbe = func(_ context.Context, c wbTURN, _ net.IP) (wbRoute, error) {
+		return wbRoute{urls: c.urls}, nil
+	}
 	handler := turnBindingHandler(regPath, provider)
 
 	lease := func(reqProv, altProv string) (int, bindingLease) {
@@ -90,8 +97,8 @@ func TestProviderSelectionMatrix(t *testing.T) {
 		return rec.Code, l
 	}
 
-	providers := []string{"vk", "max", "ok"}
-	for _, def := range []string{"vk", "max", "ok", "both"} {
+	providers := bindingProviders
+	for _, def := range append([]string{"both"}, providers...) {
 		if _, err := manageWorkerLimits(wlPath, strings.NewReader(
 			`{"op":"default","password":"cfg-matrix","provider":"`+def+`"}`)); err != nil {
 			t.Fatalf("default=%s: %v", def, err)

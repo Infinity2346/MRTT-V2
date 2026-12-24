@@ -38,8 +38,10 @@ type yandexBeaconEntry struct {
 	Pass string   `json:"p"`
 	URLs []string `json:"urls"`
 	Exp  int64    `json:"exp"`
-	// Service — чей это TURN: vk, max или ok. Старые клиенты поле не читают.
+	// Service — чей это TURN: vk, max, ok или wb. Старые клиенты поле не читают.
 	Service string `json:"s,omitempty"`
+	// Relay — каналы сервера на TURN WB, когда на его обычный адрес не пускают.
+	Relay []string `json:"r,omitempty"`
 }
 
 type yandexBeaconPayload struct {
@@ -298,7 +300,7 @@ func (m *yandexBeaconManager) fetchBootstrapPool(ctx context.Context) ([]yandexB
 	}
 	accounts := beaconAccounts(registry, time.Now().Unix())
 	if len(accounts) == 0 {
-		return nil, errors.New("на сервере не привязан ни один аккаунт VK, MAX или OK")
+		return nil, errors.New("на сервере не привязан ни один аккаунт VK, MAX, OK или WB")
 	}
 	// Срок запроса общий с загрузкой на Диск: на неё оставляем запас.
 	limit := 20 * time.Second
@@ -396,7 +398,7 @@ func (m *yandexBeaconManager) fetchServicePool(ctx context.Context, service stri
 			noteTurnHosts(service, r.lease.URLs)
 			entries = append(entries, yandexBeaconEntry{
 				User: r.lease.Username, Pass: r.lease.Password, URLs: r.lease.URLs,
-				Exp: r.lease.ExpiresAt, Service: service,
+				Exp: r.lease.ExpiresAt, Service: service, Relay: r.lease.RelayPeers,
 			})
 		}
 	}

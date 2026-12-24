@@ -507,7 +507,7 @@ object TunnelManager {
                 val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
                 if (binding == null) {
                     val ownProblem = when {
-                        provider == "ok" -> "OK (Beta) через свой аккаунт на устройстве пока не поддерживается."
+                        provider == "ok" || provider == "wb" -> "${transportProviderTitle(provider)} через свой аккаунт на устройстве пока не поддерживается."
                         isMultiProvider(provider) -> "${transportProviderTitle(provider)} работает только через серверную привязку."
                         personalMax && withContext(Dispatchers.IO) { runCatching { PersonalMax(appContext).group() }.getOrNull() } == null ->
                             "Свой аккаунт MAX не привязан на этом устройстве."

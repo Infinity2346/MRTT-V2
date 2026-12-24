@@ -19,6 +19,8 @@ type bindingWorkerRequest struct {
 	// Третий сервис; сервер прежних сборок поле пропускает.
 	Alt2Provider string `json:"alt2_provider,omitempty"`
 	Alt2Grant    string `json:"alt2_grant,omitempty"`
+	Alt3Provider string `json:"alt3_provider,omitempty"`
+	Alt3Grant    string `json:"alt3_grant,omitempty"`
 	Device       string `json:"worker_device,omitempty"`
 	Demand       int    `json:"worker_demand,omitempty"`
 	Active       int    `json:"worker_active,omitempty"`

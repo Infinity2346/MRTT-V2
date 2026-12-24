@@ -54,8 +54,8 @@ internal class TurnBindingConfig private constructor(
         environment["MRTT_BINDING_URL"] = endpoint
         environment["MRTT_BINDING_GRANT"] = grant
         val others = alternates.filter { it.provider != provider && it.grant.isNotEmpty() }.distinctBy { it.provider }
-        others.take(2).forEachIndexed { index, other ->
-            val name = if (index == 0) "MRTT_BINDING_ALT" else "MRTT_BINDING_ALT2"
+        others.take(TRANSPORT_SERVICES.size - 1).forEachIndexed { index, other ->
+            val name = if (index == 0) "MRTT_BINDING_ALT" else "MRTT_BINDING_ALT${index + 1}"
             environment["${name}_PROVIDER"] = other.provider
             environment["${name}_GRANT"] = other.grant
         }
@@ -104,7 +104,7 @@ internal class TurnBindingConfig private constructor(
             val url = URI(endpoint)
             val target = URI("udp://$peer")
             require(
-                provider in listOf("vk", "max", "ok") && workers in 1..100 &&
+                provider in TRANSPORT_SERVICES && workers in 1..100 &&
                     target.host != null && target.port in 1..65535 && target.rawUserInfo == null &&
                     target.rawPath.isNullOrEmpty() && target.rawQuery == null && target.rawFragment == null &&
                     url.scheme == "https" && url.host != null && url.rawUserInfo == null &&
@@ -128,7 +128,7 @@ internal data class ProfileTurnBindings(
     val derivedProviders: Set<String>? = emptySet(),
 ) {
     init {
-        require(grants.size in 1..3 && grants.map { it.provider }.distinct().size == grants.size)
+        require(grants.size in 1..TRANSPORT_SERVICES.size && grants.map { it.provider }.distinct().size == grants.size)
         require(
             providerFits(selected, grants.map { it.provider })
         )
@@ -200,14 +200,14 @@ internal data class ProfileTurnBindings(
 
     companion object {
         fun parse(text: String): ProfileTurnBindings {
-            require(text.length <= 8192)
+            require(text.length <= 16_384)
             val json = JSONObject(text)
             val entries = json.optJSONArray("bindings")
             if (entries == null) {
                 val single = TurnBindingConfig.parse(text)
                 return ProfileTurnBindings(single.provider, listOf(single))
             }
-            require(entries.length() in 1..3)
+            require(entries.length() in 1..TRANSPORT_SERVICES.size)
             val derived = json.optJSONArray("derived_providers")?.let { items ->
                 (0 until items.length()).mapTo(mutableSetOf()) { items.getString(it) }
             }
@@ -231,7 +231,7 @@ private fun deriveProfileBindings(profile: ConnectionProfile, peer: String, prov
     val relayUrl = access.optString("relay")
     val beaconUrl = access.optString("burl")
     val beaconKey = access.optString("bk")
-    val grants = listOf("vk", "max", "ok").map { id ->
+    val grants = TRANSPORT_SERVICES.map { id ->
         TurnBindingConfig.parse(JSONObject().put("provider", id).put("peer", peer)
             .put("url", "https://$address:$apiPort/api/turn-binding").put("grant", bindingKey(id, password))
             .put("workers", if (id == "max") PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
@@ -242,7 +242,7 @@ private fun deriveProfileBindings(profile: ConnectionProfile, peer: String, prov
                 if (beaconKey.isNotBlank()) put("bk", beaconKey)
             }.toString())
     }
-    return ProfileTurnBindings(provider, grants, serverSelected = false, derivedProviders = setOf("vk", "max", "ok"))
+    return ProfileTurnBindings(provider, grants, serverSelected = false, derivedProviders = TRANSPORT_SERVICES.toSet())
 }
 
 /**
@@ -256,9 +256,7 @@ internal fun serverAccessBoundProviders(serverAccess: String): Set<String>? {
     val array = access.optJSONArray("bound") ?: return emptySet()
     return buildSet {
         for (i in 0 until array.length()) {
-            when (val item = array.optString(i)) {
-                "vk", "max", "ok" -> add(item)
-            }
+            array.optString(i).takeIf { it in TRANSPORT_SERVICES }?.let(::add)
         }
     }
 }
@@ -409,10 +407,10 @@ internal class TurnBindings(context: Context) {
 
     /**
      * Старые записи привязки содержат только VK/MAX. Добавляет недостающие серверные
-     * гранты (в том числе OK), чтобы выбранный сервис, проверка привязки и запасной сервис работали.
+     * гранты (OK, WB), чтобы выбранный сервис, проверка привязки и запасной сервис работали.
      */
     private suspend fun completeDerivedGrants(profileId: String, peer: String, existing: ProfileTurnBindings) {
-        if (!existing.serverSelected || existing.grants.size >= 3) return
+        if (!existing.serverSelected || existing.grants.size >= TRANSPORT_SERVICES.size) return
         val derived = runCatching { derivedOptions(profileId, peer) }.getOrNull() ?: return
         val have = existing.grants.map { it.provider }.toSet()
         val extra = derived.grants.filter { it.provider !in have && it.peer == existing.active.peer }

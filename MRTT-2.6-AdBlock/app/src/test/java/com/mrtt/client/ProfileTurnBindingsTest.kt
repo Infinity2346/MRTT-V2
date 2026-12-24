@@ -209,6 +209,40 @@ class ProfileTurnBindingsTest {
     }
 
     @Test
+    fun wbWorksOnlyAloneAndNeverJoinsSharedModes() {
+        val all = listOf("vk", "max", "ok", "wb")
+        assertTrue(providerFits("wb", all))
+        assertFalse(providerFits("both", listOf("vk", "wb")))
+        assertFalse(providerFits("all", listOf("vk", "max", "wb")))
+        assertEquals(listOf("vk", "max", "ok"), providerServices("all"))
+        assertEquals(listOf("max", "ok"), providerServices("both", listOf("ok", "max", "wb")))
+        assertEquals(listOf("wb"), providerServices("wb", all))
+        assertEquals(listOf("all", "vk", "wb"), listOf(all, listOf("vk", "wb"), listOf("wb")).map(::widestProvider))
+        assertEquals("WB (Beta)", transportProviderTitle("wb"))
+        assertEquals(mapOf("wb" to 5), parseServiceWorkers("wb:5"))
+
+        val access = """{"prov":"wb","bound":["vk","wb"]}"""
+        assertEquals("wb", resolveBoundProvider("wb", access))
+        assertEquals("wb", resolveBoundProvider("max", access))
+        assertEquals(setOf("vk", "wb"), serverAccessBoundProviders(access))
+    }
+
+    @Test
+    fun fourGrantsAreSavedAndPassedToGo() {
+        val grants = listOf(grant("vk"), grant("max"), grant("ok"), grant("wb"))
+        val saved = ProfileTurnBindings.parse(ProfileTurnBindings("wb", grants).encode())
+        assertEquals("wb", saved.active.provider)
+        val env = mutableMapOf<String, String>()
+        saved.active.applyTo(env, "/lib", saved.grants, mode = "wb")
+        assertEquals("wb", env["MRTT_BINDING_PROVIDER"])
+        assertEquals(listOf("vk", "max", "ok"),
+            listOf("ALT", "ALT2", "ALT3").map { env["MRTT_BINDING_${it}_PROVIDER"] })
+        assertEquals(grants[2].grant, env["MRTT_BINDING_ALT3_GRANT"])
+        assertNull(env["MRTT_BINDING_ALL"])
+        assertNull(env["MRTT_BINDING_BOTH"])
+    }
+
+    @Test
     fun phoneChoiceIsPinnedOnlyWhenItDiffersFromServer() {
         assertTrue(serviceChosenOnPhone("vk", """{"prov":"ok","bound":["vk","ok"]}"""))
         assertTrue(serviceChosenOnPhone("vk", """{"prov":"both"}"""))

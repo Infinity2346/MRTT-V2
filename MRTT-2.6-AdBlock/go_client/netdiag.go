@@ -246,7 +246,7 @@ type diagReporter struct {
 	run int64
 }
 
-// diagProvider — чьи TURN-серверы проверяются: VK или MAX.
+// diagProvider — чьи TURN-серверы проверяются: VK, MAX, OK или WB.
 var diagProvider = "VK"
 
 func (r *diagReporter) step(id string, st diagStepState, text string) {
@@ -760,6 +760,15 @@ func shortErr(err error) string {
 }
 
 func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerdict {
+	v := cfg.diagnoseSteps(ctx, rep)
+	if activeTurnBinding != nil && diagProvider != "VK" {
+		v.Title = strings.ReplaceAll(v.Title, "VK", diagProvider)
+		v.Text = strings.ReplaceAll(v.Text, "VK", diagProvider)
+	}
+	return v
+}
+
+func (cfg *diagConfig) diagnoseSteps(ctx context.Context, rep *diagReporter) diagVerdict {
 	facts := map[string]string{
 		"mode":   cfg.Listener,
 		"server": cfg.Peer.String(),
@@ -854,6 +863,15 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	facts["turn"] = relay.target.Addr
 	facts["transport"] = relay.target.Transport
 	rep.step("turn", diagOK, fmt.Sprintf("relay %s (%s), %d мс", relay.target.Addr, strings.ToUpper(relay.target.Transport), time.Since(t0).Milliseconds()))
+
+	if peer, viaRelay := activeTurnBinding.relayPeer(creds, cfg.Peer); viaRelay {
+		// Канал сервера ведёт сразу в его основной порт, других портов за ним нет.
+		meeting := *cfg
+		meeting.Peer, meeting.Ports = peer, nil
+		cfg = &meeting
+		facts["server_channel"] = peer.String()
+		rep.step("turn", diagOK, "до сервера идём через его канал "+peer.String())
+	}
 
 	// 2. Проба на порт режима + параллельно другие порты и STUN ─────────
 	passID := wrapKeyID(cfg.Password)

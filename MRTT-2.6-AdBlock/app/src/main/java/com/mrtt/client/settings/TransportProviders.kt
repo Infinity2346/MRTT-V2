@@ -1,7 +1,10 @@
 package com.mrtt.client
 
 /** Сервисы, через которые идут воркеры, в порядке показа. */
-internal val TRANSPORT_SERVICES = listOf("vk", "max", "ok")
+internal val TRANSPORT_SERVICES = listOf("vk", "max", "ok", "wb")
+
+/** Сервисы режимов из нескольких сервисов. WB Chat работает только отдельно. */
+private val JOINT_SERVICES = TRANSPORT_SERVICES - "wb"
 
 /** VK + MAX. На сервере так же называется любая пара привязанных сервисов. */
 internal const val PROVIDER_BOTH = "both"
@@ -15,24 +18,24 @@ internal fun isTransportProvider(provider: String): Boolean = provider in TRANSP
 
 /** Возможен ли режим при этих привязанных сервисах. */
 internal fun providerFits(provider: String, bound: Collection<String>): Boolean = when (provider) {
-    PROVIDER_ALL -> TRANSPORT_SERVICES.all { it in bound }
-    PROVIDER_BOTH -> TRANSPORT_SERVICES.count { it in bound } >= 2
+    PROVIDER_ALL -> JOINT_SERVICES.all { it in bound }
+    PROVIDER_BOTH -> JOINT_SERVICES.count { it in bound } >= 2
     else -> provider in bound
 }
 
 /** Какие сервисы реально работают в режиме. «VK + MAX» никогда не берёт OK, если привязаны оба. */
 internal fun providerServices(provider: String, bound: Collection<String> = TRANSPORT_SERVICES): List<String> = when {
-    provider == PROVIDER_ALL -> TRANSPORT_SERVICES.filter { it in bound }
+    provider == PROVIDER_ALL -> JOINT_SERVICES.filter { it in bound }
     provider == PROVIDER_BOTH && "vk" in bound && "max" in bound -> listOf("vk", "max")
-    provider == PROVIDER_BOTH -> TRANSPORT_SERVICES.filter { it in bound }.take(2)
+    provider == PROVIDER_BOTH -> JOINT_SERVICES.filter { it in bound }.take(2)
     else -> listOf(provider)
 }
 
-/** Самый полный режим для этих сервисов: три — все сразу, два — пара, один — он сам. */
+/** Самый полный режим для этих сервисов: три — все сразу, два — пара, один — он сам, WB — если других нет. */
 internal fun widestProvider(bound: Collection<String>): String? {
-    val services = TRANSPORT_SERVICES.filter { it in bound }
+    val services = JOINT_SERVICES.filter { it in bound }
     return when (services.size) {
-        0 -> null
+        0 -> sortServices(bound).firstOrNull()
         1 -> services.first()
         2 -> PROVIDER_BOTH
         else -> PROVIDER_ALL
@@ -45,6 +48,7 @@ internal fun transportProviderTitle(provider: String, bound: Collection<String> 
     "vk" -> "VK"
     "max" -> "MAX"
     "ok" -> "OK (Beta)"
+    "wb" -> "WB (Beta)"
     PROVIDER_BOTH, PROVIDER_ALL -> providerServices(provider, bound).joinToString(" + ") { transportProviderTitle(it) }
     else -> provider.uppercase()
 }

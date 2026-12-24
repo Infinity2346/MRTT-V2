@@ -38,6 +38,11 @@ type turnBinding struct {
 	// alt2 — третий сервис режима VK + MAX + OK (Beta).
 	alt2Provider string
 	alt2Grant    string
+	// alt3 — четвёртый сервис конфига, появился вместе с WB Chat.
+	alt3Provider string
+	alt3Grant    string
+	// relayPeers — для кредов WB: каналы сервера на том же TURN, см. binding_wb.go.
+	relayPeers map[string][]*net.UDPAddr
 	// pinned — сервис выбран на телефоне и отличается от выбранного на сервере.
 	pinned             bool
 	bothMode           bool // воркеры берутся сразу у нескольких сервисов
@@ -92,6 +97,8 @@ func providerDisplayName(p string) string {
 		return "MAX"
 	case "ok":
 		return "OK (Beta)"
+	case "wb":
+		return "WB Chat (Beta)"
 	case "both":
 		return "VK + MAX"
 	case "all":
@@ -133,7 +140,7 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 	}
 	parsed, err := url.Parse(endpoint)
 	secret, decodeErr := base64.RawURLEncoding.Strict().DecodeString(grant)
-	if (provider != "vk" && provider != "max" && provider != "ok") || err != nil ||
+	if !validServiceName(provider) || err != nil ||
 		parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
 		parsed.Path != "/api/turn-binding" || parsed.RawQuery != "" || parsed.Fragment != "" ||
 		decodeErr != nil || len(secret) != 32 || peer == "" {
@@ -183,11 +190,15 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		// A stall past it restarts MDTT (noteResult) within the start window.
 		client.Timeout = 45 * time.Second
 	}
-	altProvider, altGrant := loadAlternateGrant("MRTT_BINDING_ALT", provider)
-	alt2Provider, alt2Grant := loadAlternateGrant("MRTT_BINDING_ALT2", provider, altProvider)
-	if altProvider == "" {
-		altProvider, altGrant, alt2Provider, alt2Grant = alt2Provider, alt2Grant, "", ""
+	var alternates [3]boundService
+	taken, count := []string{provider}, 0
+	for _, prefix := range []string{"MRTT_BINDING_ALT", "MRTT_BINDING_ALT2", "MRTT_BINDING_ALT3"} {
+		if service, grant := loadAlternateGrant(prefix, taken...); service != "" {
+			alternates[count] = boundService{service, grant}
+			taken, count = append(taken, service), count+1
+		}
 	}
+	altProvider := alternates[0].provider
 	allMode := os.Getenv("MRTT_BINDING_ALL") == "1" && altProvider != ""
 	bothMode := (allMode || os.Getenv("MRTT_BINDING_BOTH") == "1") && altProvider != ""
 	var callSession string
@@ -214,7 +225,9 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 	return &turnBinding{
 		provider: provider, endpoint: endpoint, relayEndpoint: relayEndpoint,
 		beaconURL: beaconURL, beaconKey: beaconKey, grant: grant,
-		altProvider: altProvider, altGrant: altGrant, alt2Provider: alt2Provider, alt2Grant: alt2Grant,
+		altProvider: altProvider, altGrant: alternates[0].grant,
+		alt2Provider: alternates[1].provider, alt2Grant: alternates[1].grant,
+		alt3Provider: alternates[2].provider, alt3Grant: alternates[2].grant,
 		bothMode: bothMode, allMode: allMode, pinned: os.Getenv("MRTT_BINDING_PINNED") == "1",
 		peer: peer, callSession: callSession, client: client, relayClient: relayClient, dns: dns,
 		requestSlot: make(chan struct{}, 10),
@@ -242,7 +255,7 @@ func (b *turnBinding) currentCallSession() string {
 // boundService — сервис конфига и привязка к нему.
 type boundService struct{ provider, grant string }
 
-func validServiceName(p string) bool { return p == "vk" || p == "max" || p == "ok" }
+func validServiceName(p string) bool { return p == "vk" || p == "max" || p == "ok" || p == "wb" }
 
 // loadAlternateGrant читает запасную привязку из окружения и убирает её оттуда.
 func loadAlternateGrant(prefix string, taken ...string) (string, string) {
@@ -269,11 +282,15 @@ func (b *turnBinding) servicesLocked() []boundService {
 	if b.alt2Provider != "" && b.alt2Grant != "" {
 		list = append(list, boundService{b.alt2Provider, b.alt2Grant})
 	}
+	if b.alt3Provider != "" && b.alt3Grant != "" {
+		list = append(list, boundService{b.alt3Provider, b.alt3Grant})
+	}
 	return list
 }
 
 // rotationLocked — между какими сервисами делятся группы, всегда в порядке
-// VK, MAX, OK. «VK + MAX» не берёт OK, если VK и MAX есть оба.
+// VK, MAX, OK. «VK + MAX» не берёт OK, если VK и MAX есть оба. WB Chat работает
+// только отдельно: у него своя выдача и свой путь до сервера.
 func (b *turnBinding) rotationLocked() []string {
 	if !b.bothMode {
 		return nil
@@ -417,6 +434,10 @@ func (b *turnBinding) applyServerSync(actualProvider, defaultProvider string, bo
 		} else if target == b.alt2Provider && b.alt2Grant != "" {
 			b.provider, b.alt2Provider = b.alt2Provider, b.provider
 			b.grant, b.alt2Grant = b.alt2Grant, b.grant
+			switched = true
+		} else if target == b.alt3Provider && b.alt3Grant != "" {
+			b.provider, b.alt3Provider = b.alt3Provider, b.provider
+			b.grant, b.alt3Grant = b.alt3Grant, b.grant
 			switched = true
 		}
 		if b.provider == "vk" || b.provider == "ok" {
@@ -635,12 +656,8 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		vkStage := resp.Header.Get("MRTT-VK-Stage")
 		maxStage := resp.Header.Get("MRTT-MAX-Stage")
 		okStage := resp.Header.Get("MRTT-OK-Stage")
-		okDetail := ""
-		if raw := resp.Header.Get("MRTT-OK-Detail"); raw != "" {
-			if dec, decErr := url.PathUnescape(raw); decErr == nil {
-				okDetail = dec
-			}
-		}
+		okDetail := bindingDetail(resp.Header.Get("MRTT-OK-Detail"))
+		wbStage, wbDetail := resp.Header.Get("MRTT-WB-Stage"), bindingDetail(resp.Header.Get("MRTT-WB-Detail"))
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
 		_ = resp.Body.Close()
 
@@ -715,6 +732,12 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 					return "", "", nil, errors.New("OK (Beta): сервер привязки не смог выдать TURN (HTTP 502)")
 				}
 			}
+			if reqProvider == "wb" {
+				if wbDetail != "" {
+					log.Printf("[ПРИВЯЗКА] WB Chat, этап %q: %s", wbStage, wbDetail)
+				}
+				return "", "", nil, wbBindingRefusal(wbStage)
+			}
 			return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ (HTTP 502)")
 		case http.StatusTooManyRequests:
 			return "", "", nil, fmt.Errorf("%w (HTTP 429)", errBindingBusy)
@@ -736,6 +759,7 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		Provider        string   `json:"provider"`
 		DefaultProvider string   `json:"default_provider"`
 		BoundProviders  []string `json:"bound_providers"`
+		RelayPeers      []string `json:"relay_peers"`
 	}
 	if len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
 		return "", "", nil, fmt.Errorf("%w (повреждённый ответ сервера привязки)", errBindingBusy)
@@ -750,7 +774,7 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	b.applyServerSync(result.Provider, result.DefaultProvider, result.BoundProviders)
 	b.noteServedSlot(slot, result.Provider, reqProvider, callSlot)
 	usedProv := result.Provider
-	if usedProv != "vk" && usedProv != "max" && usedProv != "ok" {
+	if !validServiceName(usedProv) {
 		usedProv = reqProvider
 	}
 	logServedProvider(usedProv, reqProvider, result.DefaultProvider, result.BoundProviders)
@@ -766,6 +790,12 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		if !b.isBothMode() {
 			b.callSlots.Store(slots)
 		}
+	}
+	if usedProv == "wb" && !b.isBothMode() {
+		b.callSlots.Store(max(1, result.VKCallSlots))
+	}
+	if relays := b.setRelayPeers(result.Username, result.Password, result.RelayPeers); relays > 0 {
+		log.Printf("[ВЫДАЧА] Группа #%d: до сервера идём через его каналы на TURN WB: %d", slot+1, relays)
 	}
 	if usedProv == "max" {
 		slots := max(1, result.MAXLeaseSlots)
@@ -870,6 +900,9 @@ func (b *turnBinding) requestWith(ctx context.Context, payload bindingWorkerRequ
 	}
 	if len(rest) > 1 {
 		payload.Alt2Provider, payload.Alt2Grant = rest[1].provider, rest[1].grant
+	}
+	if len(rest) > 2 {
+		payload.Alt3Provider, payload.Alt3Grant = rest[2].provider, rest[2].grant
 	}
 	payload.Peer = b.peer
 	hasBootstrap := b.tp != nil && b.peerAddr != nil

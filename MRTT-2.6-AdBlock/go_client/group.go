@@ -633,6 +633,11 @@ func WorkerGroup(
 					} else if turnCredRefreshNeeded {
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN allocation error")
+					} else if credsSnapshot.Service == "wb" && (stats == nil || stats.ActiveConnections.Load() == 0) {
+						// Не работает ни один поток: каналы сервера на TURN могли
+						// смениться (он перезапущен), берём свежий список.
+						log.Printf("[ВОРКЕР #%d] WB Chat, попытка %d не прошла, беру адреса заново: %s", wid, attempt, errStr)
+						refreshCreds("WB: нет ответа сервера")
 					} else {
 						// Один поток упал рядом с живыми — рабочий момент, он вернётся сам.
 						what := "Ошибка"
@@ -767,7 +772,7 @@ type Credentials struct {
 	Pass          string
 	TurnURLs      []string
 	CacheStreamID int
-	// Service и CallSlot — чей это TURN (vk, max, ok, teams, vk-own, max-own) и
+	// Service и CallSlot — чей это TURN (vk, max, ok, wb, teams, vk-own, max-own) и
 	// номер звонка: подпись воркера в журналах клиента и сервера.
 	Service  string
 	CallSlot int

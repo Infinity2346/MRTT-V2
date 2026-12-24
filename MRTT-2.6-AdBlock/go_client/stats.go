@@ -169,7 +169,7 @@ func (s *Stats) noteWorker(service string, delta int, active int32) string {
 
 func (s *Stats) servicesTextLocked() string {
 	var parts []string
-	for _, service := range []string{"vk", "max", "ok", "teams", "vk-own", "max-own", ""} {
+	for _, service := range []string{"vk", "max", "ok", "wb", "teams", "vk-own", "max-own", ""} {
 		if n := s.services[service]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%s %d", workerServiceName(service), n))
 		}
@@ -188,9 +188,10 @@ func (s *Stats) servicesKey() string {
 		"vk":  s.services["vk"] + s.services["vk-own"] + s.services["teams"],
 		"max": s.services["max"] + s.services["max-own"],
 		"ok":  s.services["ok"],
+		"wb":  s.services["wb"],
 	}
 	var parts []string
-	for _, service := range []string{"vk", "max", "ok"} {
+	for _, service := range []string{"vk", "max", "ok", "wb"} {
 		if n := count[service]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%s:%d", service, n))
 		}

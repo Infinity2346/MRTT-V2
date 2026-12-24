@@ -70,10 +70,11 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 	vkDigest := configBindingDigest("vk", request.Password)
 	maxDigest := configBindingDigest("max", request.Password)
 	okDigest := configBindingDigest("ok", request.Password)
+	wbDigest := configBindingDigest("wb", request.Password)
 	for key, grant := range registry.Grants {
 		// The config's accounts are replaced as a whole; an empty list unbinds it
 		// (including any legacy grant stored under the derived key without PasswordID).
-		if grant.ExpiresAt <= now.Unix() || grant.PasswordID == passwordID || key == vkDigest || key == maxDigest || key == okDigest {
+		if grant.ExpiresAt <= now.Unix() || grant.PasswordID == passwordID || key == vkDigest || key == maxDigest || key == okDigest || key == wbDigest {
 			delete(registry.Grants, key)
 		}
 	}

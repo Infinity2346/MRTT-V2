@@ -30,6 +30,7 @@ class ProviderAccountIdsTest {
         assertEquals("vk-vtoroy-akkaunt", deriveServerAccountId("vk", "Второй аккаунт", emptySet()))
         assertEquals("max-rabochiy", deriveServerAccountId("max", "Рабочий", emptySet()))
         assertEquals("vk-account", deriveServerAccountId("vk", "🔥✨", emptySet()))
+        assertEquals("wb-1-akkaunt", deriveServerAccountId("wb", "1 аккаунт", emptySet()))
 
         // Does not overwrite an already taken ID (same or other provider).
         val taken = setOf("vk-1-akkaunt", "vk-1-akkaunt-2")

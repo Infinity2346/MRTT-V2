@@ -454,11 +454,11 @@ func (p *accountBindingProvider) okLeaseForCall(ctx context.Context, grant bindi
 }
 
 func isValidBindingProvider(provider string) bool {
-	return provider == "vk" || provider == "max" || provider == "ok"
+	return provider == "vk" || provider == "max" || provider == "ok" || provider == "wb"
 }
 
 func isValidDefaultProvider(provider string) bool {
-	return provider == "vk" || provider == "max" || provider == "ok" || isMultiProvider(provider)
+	return isValidBindingProvider(provider) || isMultiProvider(provider)
 }
 
 func accountProviderFor(transport string) string {
@@ -467,6 +467,8 @@ func accountProviderFor(transport string) string {
 		return "vk"
 	case "ok":
 		return "ok"
+	case "wb":
+		return "wb"
 	default:
 		return "max"
 	}
