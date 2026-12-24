@@ -37,6 +37,7 @@ private const val MAX_UPDATE_BYTES = 128L * 1024L * 1024L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
 /** Имя выпуска этого проекта: mrtt-<версия>-<номер сборки>. */
 private val BUILD_TAG_REGEX = Regex("mrtt-(\\d+(?:\\.\\d+)*)-(\\d+)", RegexOption.IGNORE_CASE)
+private val RELEASE_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x86_64")
 private val SERVER_UPDATE_REGEX = Regex("обновите и сервер", RegexOption.IGNORE_CASE)
 
 @Volatile
@@ -70,7 +71,7 @@ data class AppReleaseInfo(
 )
 
 internal suspend fun checkPublishedMRTTRelease(includePrerelease: Boolean): AppReleaseInfo? =
-    withContext(Dispatchers.IO) { fetchLatestReleaseFromList(includePrerelease) }
+    fetchLatestReleaseInfo(installedReleaseTag, includePrerelease)
 
 suspend fun fetchLatestReleaseInfo(
     localVersion: String? = null,
@@ -81,7 +82,18 @@ suspend fun fetchLatestReleaseInfo(
     val release = fetchLatestReleaseFromList(includePrerelease)
         ?: fetchReleaseFromLatestEndpoint(includePrerelease)
         ?: fetchReleaseFromLatestWebRedirect(includePrerelease)
-    if (release?.downloadUrl.isNullOrBlank() && release != null) enrichReleaseWithAssets(release) ?: release else release
+    if (release?.downloadUrl.isNullOrBlank() && release != null) enrichReleaseWithAssets(release) ?: withKnownFiles(release) else release
+}
+
+/**
+ * GitHub ограничивает число запросов с одного адреса, а у мобильного оператора он общий на многих.
+ * Имена файлов своих сборок известны, поэтому обновиться можно и без его API.
+ */
+internal fun withKnownFiles(release: AppReleaseInfo, abis: Array<String> = android.os.Build.SUPPORTED_ABIS): AppReleaseInfo {
+    val match = BUILD_TAG_REGEX.matchEntire(release.versionTag) ?: return release
+    val abi = abis.firstOrNull { it in RELEASE_ABIS } ?: "universal"
+    val folder = "$PROJECT_URL/releases/download/${release.versionTag}"
+    return release.copy(downloadUrl = "$folder/MRTT-${match.groupValues[1]}-$abi.apk", checksumUrl = "$folder/SHA256SUMS.txt")
 }
 
 fun isNewerVersion(local: String, remote: String, includePrerelease: Boolean = false): Boolean {

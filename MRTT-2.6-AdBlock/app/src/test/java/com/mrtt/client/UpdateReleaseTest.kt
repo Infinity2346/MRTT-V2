@@ -64,4 +64,14 @@ class UpdateReleaseTest {
         assertNull(checksumOf(sums, "three.apk"))
         assertNull(checksumOf(sums, "four.apk"))
     }
+
+    @Test
+    fun filesAreKnownWithoutTheGitHubApi() {
+        val found = AppReleaseInfo("mrtt-2.6.1-130", "https://example.test")
+        val ready = withKnownFiles(found, arrayOf("arm64-v8a", "armeabi-v7a"))
+        assertEquals("https://github.com/Infinity2346/MRTT-V2/releases/download/mrtt-2.6.1-130/MRTT-2.6.1-arm64-v8a.apk", ready.downloadUrl)
+        assertEquals("https://github.com/Infinity2346/MRTT-V2/releases/download/mrtt-2.6.1-130/SHA256SUMS.txt", ready.checksumUrl)
+        assertTrue(withKnownFiles(found, arrayOf("riscv64")).downloadUrl!!.endsWith("-universal.apk"))
+        assertNull(withKnownFiles(AppReleaseInfo("v3.0", "https://example.test"), arrayOf("arm64-v8a")).downloadUrl)
+    }
 }
