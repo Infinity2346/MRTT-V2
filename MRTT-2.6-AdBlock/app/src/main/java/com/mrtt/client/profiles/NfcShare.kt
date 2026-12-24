@@ -66,7 +66,7 @@ internal object NfcShare {
     @Volatile
     internal var offered: Type4Tag? = null
 
-    private val main = Handler(Looper.getMainLooper())
+    private val main by lazy { Handler(Looper.getMainLooper()) }
 
     fun offer(activity: Activity, link: String) {
         val tag = Type4Tag(message(link).toByteArray())
