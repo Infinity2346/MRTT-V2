@@ -1,11 +1,5 @@
 package com.mrtt.client
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,7 +20,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -36,6 +34,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mrtt.client.ui.rememberMotionAllowed
+import com.mrtt.client.ui.slowFrame
+import kotlin.math.PI
+import kotlin.math.cos
 
 enum class ConnectionStep(val order: Int, val label: String, val detail: String) {
     DNS(0, "DNS", "Проверка DNS"),
@@ -171,15 +173,12 @@ private fun PipelineNode(
     failedColor: Color,
 ) {
     // Анимация нужна только текущему шагу: у остальных она зря перерисовывала бы экран.
-    val pulse = if (visual != StepVisual.Current) null else rememberInfiniteTransition(label = "pipeline_pulse").animateFloat(
-        initialValue = 0.85f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "pulse",
-    )
+    var pulse by remember { mutableFloatStateOf(1f) }
+    val moves = visual == StepVisual.Current && rememberMotionAllowed()
+    LaunchedEffect(moves) {
+        if (!moves) pulse = 1f
+        while (moves) slowFrame { pulse = 0.925f - 0.075f * cos(it % 1800L / 1800f * 2f * PI.toFloat()) }
+    }
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -203,9 +202,8 @@ private fun PipelineNode(
                 modifier = Modifier
                     .size(22.dp)
                     .graphicsLayer {
-                        val scale = pulse?.value ?: 1f
-                        scaleX = scale
-                        scaleY = scale
+                        scaleX = pulse
+                        scaleY = pulse
                     },
                 shape = RoundedCornerShape(50),
                 color = bg,

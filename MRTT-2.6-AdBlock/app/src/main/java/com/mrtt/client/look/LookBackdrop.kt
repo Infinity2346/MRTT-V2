@@ -17,7 +17,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
@@ -43,6 +42,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.mrtt.client.ui.loadFlag
 import com.mrtt.client.ui.rememberMotionAllowed
+import com.mrtt.client.ui.slowFrame
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -154,8 +154,6 @@ internal fun HolidayBackdrop(modifier: Modifier, look: LookSettings, holiday: Ho
     Box(modifier.clipToBounds()) { HolidayLayer(holiday, day, rememberLocalTime()) }
 }
 
-private const val HOLIDAY_FRAME_PAUSE_MS = 42L
-
 @Composable
 private fun HolidayLayer(holiday: Holiday, day: Boolean, now: LocalDateTime) {
     val context = LocalContext.current
@@ -164,11 +162,7 @@ private fun HolidayLayer(holiday: Holiday, day: Boolean, now: LocalDateTime) {
     var frame by remember { mutableLongStateOf(7_300L) }
     LaunchedEffect(lifecycle, allowed) {
         if (allowed) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            // 20 кадров в секунду: украшения движутся медленно. Между кадрами экран не будим.
-            while (isActive) {
-                withFrameMillis { frame = it }
-                delay(HOLIDAY_FRAME_PAUSE_MS)
-            }
+            while (isActive) slowFrame { frame = it }
         }
     }
     val glow = eveningGlow(now)

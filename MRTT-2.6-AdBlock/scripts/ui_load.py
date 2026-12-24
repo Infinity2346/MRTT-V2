@@ -102,8 +102,13 @@ for title, apk in (("прошлая", sys.argv[1]), ("новая", sys.argv[2]))
     tap("Не менять", "Нет")
     sh(f"am start -a android.intent.action.VIEW -d '{profile_link()}' app.mrtt")
     time.sleep(15)
+    # Все приложения через VPN: без выбора приложений туннель не запускается.
     tap("Подкл.")
     time.sleep(2)
+    for label in ("Подключить", "Выбрать приложения", "ЧС", "Подкл."):
+        if not tap(label):
+            lines.append(f"{title}: нет «{label}»")
+        time.sleep(4)
     button = locate("Подключить")
     sh("am force-stop app.mrtt; settings put global animator_duration_scale 1")
     sh("am start -W -n " + launcher)

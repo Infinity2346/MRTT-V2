@@ -13,7 +13,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -30,7 +29,6 @@ import com.mrtt.client.R
 import com.mrtt.client.TRANSPORT_SERVICES
 import com.mrtt.client.sortServices
 import com.mrtt.client.transportProviderTitle
-import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.cos
 
@@ -44,14 +42,11 @@ internal fun BoundAccountDot(
     color: Color = MRTTColors.connected,
     description: String = "Привязан серверный аккаунт",
 ) {
-    // Точек на экране много, а дышат они медленно: 12 кадров в секунду вместо 120.
+    // Точек на экране много, а дышат они медленно: 10 кадров в секунду вместо 120.
     var pulse by remember { mutableFloatStateOf(0.8f) }
     val allowed = rememberMotionAllowed()
     LaunchedEffect(allowed) {
-        while (allowed) {
-            withFrameMillis { pulse = 0.775f - 0.225f * cos(it % 3200L / 3200f * 2f * PI.toFloat()) }
-            delay(80L)
-        }
+        while (allowed) slowFrame(100L) { pulse = 0.775f - 0.225f * cos(it % 3200L / 3200f * 2f * PI.toFloat()) }
     }
     Canvas(
         modifier = modifier

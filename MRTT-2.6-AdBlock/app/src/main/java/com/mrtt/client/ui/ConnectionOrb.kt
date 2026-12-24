@@ -25,11 +25,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.ui.rememberMotionAllowed
+import com.mrtt.client.ui.slowFrame
 import androidx.core.graphics.ColorUtils
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlin.math.*
 
@@ -46,10 +46,10 @@ internal fun serviceColor(service: String): Int = when (service) {
 internal fun speedLevel(bytesPerSecond: Long): Float =
     (ln(1f + bytesPerSecond.coerceAtLeast(0L) / 20_000f) / ln(1f + 12_500_000f / 20_000f)).coerceIn(0f, 1f)
 
-/** Около 25 кадров в секунду, пока волны движутся. */
-private const val ORB_PAUSE_MS = 33L
-/** Около 8 кадров в секунду, когда интернет не используется и волны почти стоят. */
-private const val ORB_STILL_PAUSE_MS = 117L
+/** 20 кадров в секунду, пока волны движутся. */
+private const val ORB_STEP_MS = 50L
+/** 10 кадров в секунду, когда интернет не используется и волны почти стоят. */
+private const val ORB_STILL_STEP_MS = 100L
 /** Сразу после подключения свечение и цвет ещё меняются. */
 private const val ORB_SMOOTH_NS = 3_000_000_000L
 
@@ -83,9 +83,8 @@ internal fun ConnectionOrb(connected: Boolean, busy: Boolean, label: String, mod
             // каждый лишний кадр — это работа процессора и видеоядра.
             val smoothUntil = System.nanoTime() + ORB_SMOOTH_NS
             while (isActive) {
-                withFrameMillis { frame = it }
                 val still = !busy && motion.level >= 0f && motion.level < .02f && motion.shown < .02f && System.nanoTime() > smoothUntil
-                delay(if (still) ORB_STILL_PAUSE_MS else ORB_PAUSE_MS)
+                slowFrame(if (still) ORB_STILL_STEP_MS else ORB_STEP_MS) { frame = it }
             }
         }
     }

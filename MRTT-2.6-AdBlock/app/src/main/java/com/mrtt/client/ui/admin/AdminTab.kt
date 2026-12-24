@@ -58,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,7 +69,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -863,25 +863,13 @@ private fun AdminPasswordCard(
  */
 @Composable
 private fun LiveUserPulseBadge(activeCount: Int) {
-    val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "live_pulse")
-    val pulseScale by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 2.15f,
-        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-            animation = androidx.compose.animation.core.tween(1300),
-            repeatMode = androidx.compose.animation.core.RepeatMode.Restart,
-        ),
-        label = "pulse_scale",
-    )
-    val pulseAlpha by transition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 0f,
-        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-            animation = androidx.compose.animation.core.tween(1300),
-            repeatMode = androidx.compose.animation.core.RepeatMode.Restart,
-        ),
-        label = "pulse_alpha",
-    )
+    var part by remember { mutableFloatStateOf(0f) }
+    val allowed = com.mrtt.client.ui.rememberMotionAllowed()
+    LaunchedEffect(allowed) {
+        while (allowed) com.mrtt.client.ui.slowFrame { part = it % 1300L / 1300f }
+    }
+    val pulseScale = 1f + 1.15f * part
+    val pulseAlpha = 0.55f * (1f - part)
     val liveColor = MRTTColors.connected
     Surface(
         color = liveColor.copy(alpha = 0.14f),
