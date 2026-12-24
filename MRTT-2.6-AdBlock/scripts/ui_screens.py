@@ -233,6 +233,18 @@ for w, h in ((360, 800), (915, 412)):
     files += sorted(glob.glob(f"{OUT}/dialog-{w}-*.png"))
 sheet("dialogs", files)
 
+# Выбор WB на экране «Транспорт»: подписи сервисов целиком и подсказка про серверную привязку.
+files = []
+for w, h in ((320, 568), (360, 800), (915, 412)):
+    size(w, h)
+    tap("Транспорт", last=True)
+    tap("WB (Beta)")
+    shot(f"wb-{w}")
+    alive(f"WB {w}x{h}")
+    files.append(f"{OUT}/wb-{w}.png")
+tap("VK")
+sheet("wb", files)
+
 # Боковое меню: капля под пальцем и перетаскивание с Профилей на Логи.
 files = []
 for night in ("no", "yes"):
