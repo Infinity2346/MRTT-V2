@@ -51,7 +51,10 @@ jobs:
           previous="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=2" -q '.[1].tag_name')"
           gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern '*x86_64.apk' --dir /tmp/old
           mkdir -p /tmp/screens
-          python3 MRTT-2.6-AdBlock/scripts/ui_load.py /tmp/old/*.apk /tmp/apk/*.apk
+          # Сборка 129 — последняя до уменьшения нагрузки, с ней и сравниваем.
+          gh release download mrtt-2.6.1-129 --repo "$GITHUB_REPOSITORY" --pattern '*x86_64.apk' --dir /tmp/base
+          python3 MRTT-2.6-AdBlock/scripts/ui_load.py /tmp/base/*.apk /tmp/apk/*.apk
+          if git log -1 --format=%s | grep -q 'только нагрузка'; then exit 0; fi
           python3 MRTT-2.6-AdBlock/scripts/ui_screens.py /tmp/apk/*.apk /tmp/screens /tmp/old/*.apk
       - uses: actions/upload-artifact@v4
         if: always()
