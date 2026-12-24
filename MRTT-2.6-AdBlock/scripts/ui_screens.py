@@ -63,7 +63,7 @@ def alive(where):
 
 
 def start():
-    sh("am start -W -n app.mrtt/com.mrtt.client.MainActivity")
+    sh("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p app.mrtt")
     time.sleep(4)
 
 
@@ -230,6 +230,75 @@ for w, h in ((360, 800), (915, 412)):
     alive(f"окна {w}x{h}")
     files += sorted(glob.glob(f"{OUT}/dialog-{w}-*.png"))
 sheet("dialogs", files)
+
+# Боковое меню: капля под пальцем и перетаскивание с Профилей на Логи.
+files = []
+for night in ("no", "yes"):
+    sh(f"cmd uimode night {night}")
+    size(915, 412)
+    tap("Профили", last=True)
+    start_at, end_at = find("Профили", last=True), find("Логи", last=True)
+    if start_at and end_at:
+        x, middle = start_at[0], (start_at[1] + end_at[1]) // 2
+        sh(f"input motionevent DOWN {x} {start_at[1]}")
+        for y in range(start_at[1], middle, 6):
+            sh(f"input motionevent MOVE {x} {y}")
+        time.sleep(.5)
+        shot(f"rail-{night}-1")
+        for y in range(middle, end_at[1] + 1, 6):
+            sh(f"input motionevent MOVE {x} {y}")
+        sh(f"input motionevent UP {x} {end_at[1]}")
+        time.sleep(1.5)
+        shot(f"rail-{night}-2")
+        chosen = [n.get("content-desc") or n.get("text") for n in nodes() if n.get("selected") == "true"]
+        notes.append(f"после перетаскивания выбрано: {chosen}")
+    else:
+        notes.append("нет бокового меню")
+sh("cmd uimode night no")
+files = sorted(glob.glob(f"{OUT}/rail-*.png"))
+sheet("rail", files)
+
+# Праздник вручную: вместе с фоном меняется и значок.
+size(412, 915)
+tap("Подкл.", last=True)
+tap("Настройки")
+tap("Фон, кнопка и праздники")
+if not find("Какие праздники"):
+    sh("input swipe 200 600 200 300 300")
+    time.sleep(1)
+if find("Праздничный значок"):
+    tap("Праздничный значок")
+shot("holiday-1")
+tap("Какие праздники")
+for _ in range(6):
+    if find("Хэллоуин"):
+        break
+    sh("input swipe 200 600 200 300 300")
+    time.sleep(1)
+row = find("Хэллоуин")
+button = next((n for n in nodes() if n.get("text") == "Выбрать" and row and
+               abs(sum(map(int, re.findall(r"\d+", n["bounds"])[1::2])) // 2 - row[1]) < 30), None)
+shot("holiday-2")
+if button:
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", button["bounds"]))
+    sh(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")
+    time.sleep(3)
+    shot("holiday-3")
+    sh("input keyevent 3")
+    time.sleep(8)
+    shot("holiday-4")
+    package = sh("dumpsys package app.mrtt")
+    enabled = re.search(r"enabledComponents:\s*((?:\n?\s*com\.mrtt\S+)+)", package)
+    notes.append("значок после выбора Хэллоуина: " + (" ".join(enabled.group(1).split()) if enabled else "обычный"))
+    start_icon = sh("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER app.mrtt").split()
+    notes.append("запуск: " + (start_icon[-1] if start_icon else "?"))
+    sh("monkey -p app.mrtt -c android.intent.category.LAUNCHER 1")
+    time.sleep(4)
+    shot("holiday-5")
+    alive("праздник вручную")
+else:
+    notes.append("нет «Выбрать» у Хэллоуина")
+sheet("holiday", sorted(glob.glob(f"{OUT}/holiday-*.png")))
 
 # Другая тема и крупный шрифт.
 for label, before, after in (("night", "cmd uimode night yes", "cmd uimode night no"),
