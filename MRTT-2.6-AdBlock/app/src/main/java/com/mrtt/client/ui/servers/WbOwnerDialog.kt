@@ -6,6 +6,7 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -35,7 +36,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -45,14 +48,20 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.jcraft.jsch.JSchException
 import com.mrtt.client.ManagedServer
+import com.mrtt.client.TunnelManager
 import com.mrtt.client.createAuthWebView
 import com.mrtt.client.createIsolatedAuthWebView
 import com.mrtt.client.destroyIsolatedAuthProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+
+/** Сколько ждать, пока страница покажет номер человека, и сколько — ответа на проверку входа. */
+private const val WB_FIND_MS = 25_000L
+private const val WB_CHECK_MS = 14_000L
 
 /** Вход в аккаунт WB Chat на его же странице и привязка этого аккаунта к серверу. */
 @Composable
@@ -66,6 +75,7 @@ internal fun WbOwnerDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
     val background = MaterialTheme.colorScheme.background.toArgb()
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val supported = remember { WbAuthBridge.supported() }
@@ -80,9 +90,17 @@ internal fun WbOwnerDialog(
     val cleanLabel = sanitizeAccountLabel(label)
     val cleanCallee = callee.trim()
     val isDuplicate = existingId == null && hasDuplicateAccountLabel("wb", cleanLabel, existingAccounts, existingLabels)
-    val calleeWrong = cleanCallee.isNotEmpty() && !isWbUserId(cleanCallee)
+    val target = remember(cleanCallee) { parseWbCallee(cleanCallee) }
+    val calleeWrong = target == null
+    val calleeName = target?.name.orEmpty()
 
-    var opened by remember(existingId) { mutableStateOf(existingId != null) }
+    var opened by remember(existingId) { mutableStateOf(false) }
+    var foundId by remember { mutableStateOf("") }
+    var searchFailed by remember { mutableStateOf(false) }
+    var searches by remember { mutableIntStateOf(0) }
+    var checking by remember { mutableStateOf(false) }
+    var report by remember { mutableStateOf<List<String>>(emptyList()) }
+    val calleeId = target?.id.orEmpty().ifEmpty { foundId }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var session by remember { mutableStateOf<WbSession?>(null) }
@@ -119,7 +137,7 @@ internal fun WbOwnerDialog(
                     "Обновите «Android System WebView» в магазине приложений: старая версия не позволяет войти в WB Chat.",
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error,
                 ) else Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
+                    if (existingId == null) OutlinedTextField(
                         value = label,
                         onValueChange = { label = it.take(MAX_ACCOUNT_LABEL_LENGTH) },
                         modifier = Modifier.fillMaxWidth(),
@@ -137,12 +155,17 @@ internal fun WbOwnerDialog(
                         value = callee,
                         onValueChange = { callee = it.take(128) },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Кому звонить: ID в WB (не обязательно)") },
+                        label = { Text("Кому звонить: ID, имя или ссылка") },
+                        placeholder = { Text("https://chat.wb.ru/имя") },
                         singleLine = true,
                         isError = calleeWrong,
                         supportingText = {
-                            if (calleeWrong) Text("ID состоит из латинских букв, цифр и знаков . _ : -")
-                            else Text("Пусто — сервер звонит другому вашему аккаунту WB. Поэтому нужны два аккаунта.")
+                            when {
+                                calleeWrong -> Text("Введите ID, @имя или ссылку вида https://chat.wb.ru/имя")
+                                calleeName.isNotEmpty() -> Text("Номер @$calleeName найдётся на сайте WB после входа.")
+                                existingId != null -> Text("Пусто — оставить как было.")
+                                else -> Text("Можно не заполнять: тогда добавьте сюда второй аккаунт WB, и сервер позвонит ему.")
+                            }
                         },
                         shape = MaterialTheme.shapes.small,
                     )
@@ -150,8 +173,11 @@ internal fun WbOwnerDialog(
             },
             confirmButton = {
                 TextButton(
-                    enabled = supported && cleanLabel.isNotEmpty() && !isDuplicate && !calleeWrong,
-                    onClick = { opened = true },
+                    enabled = supported && (existingId != null || cleanLabel.isNotEmpty()) && !isDuplicate && !calleeWrong,
+                    onClick = {
+                        WbAuthBridge.reset()
+                        opened = true
+                    },
                 ) { Text("Войти в WB") }
             },
             dismissButton = { TextButton(onClick = onClose) { Text("Закрыть") } },
@@ -159,9 +185,66 @@ internal fun WbOwnerDialog(
         return
     }
 
+    // Поиск мог закончиться и без входа: номер бывает виден в списке чатов.
+    LaunchedEffect(session?.userId, searches) {
+        val view = webViewRef
+        if (session == null || calleeName.isEmpty() || foundId.isNotEmpty() || view == null) return@LaunchedEffect
+        searchFailed = false
+        message = ""
+        closePopup()
+        view.loadUrl(wbProfileUrl(calleeName))
+        delay(WB_FIND_MS)
+        if (foundId.isEmpty()) {
+            searchFailed = true
+            WbAuthBridge.check(view, cookieManagerRef)
+        }
+    }
+    LaunchedEffect(session == null) {
+        while (session == null) {
+            delay(5_000)
+            (popupWebViewRef ?: webViewRef)?.let { WbAuthBridge.offerCookies(it, cookieManagerRef) }
+        }
+    }
+    LaunchedEffect(checking) {
+        if (!checking) return@LaunchedEffect
+        delay(WB_CHECK_MS)
+        checking = false
+        if (session == null) message = "Страница WB Chat ещё не открыта. Закончите вход и проверьте ещё раз."
+    }
+
+    fun receive(event: WbPageEvent) {
+        when (event) {
+            is WbPageEvent.Login -> {
+                if (session == null) TunnelManager.noteWbLogin("Вход в WB Chat определён")
+                session = event.session
+                checking = false
+                message = ""
+                report = emptyList()
+            }
+            is WbPageEvent.Found -> if (event.name == calleeName && foundId.isEmpty()) {
+                foundId = event.userId
+                searchFailed = false
+                message = ""
+                report = emptyList()
+                TunnelManager.noteWbLogin("Номер второго аккаунта найден по имени")
+            }
+            is WbPageEvent.Report -> {
+                checking = false
+                if (session == null) message = wbCheckResult(event.reason)
+                if (session == null || searchFailed) {
+                    report = event.lines
+                    TunnelManager.noteWbLogin(
+                        if (session == null) "Вход в WB Chat не определён (${event.reason})" else "Номер второго аккаунта по имени не найден",
+                        event.lines,
+                    )
+                }
+            }
+        }
+    }
+
     fun saveAccount(ready: WbSession) {
-        if (cleanCallee == ready.userId) {
-            message = "ID для звонка совпадает с этим аккаунтом. Нужен другой аккаунт WB."
+        if (calleeId == ready.userId) {
+            message = "Для звонка указан этот же аккаунт. Нужен другой аккаунт WB."
             return
         }
         val idToSave = existingId ?: deriveServerAccountId("wb", cleanLabel, existingAccounts.keys)
@@ -169,7 +252,7 @@ internal fun WbOwnerDialog(
             busy = true
             message = ""
             try {
-                val bytes = wbAccountPayload(ready, readWbCookies(cookieManagerRef), cleanCallee, UUID.randomUUID().toString())
+                val bytes = wbAccountPayload(ready, readWbCookies(cookieManagerRef), calleeId, UUID.randomUUID().toString())
                     .toString().toByteArray()
                 try {
                     withContext(Dispatchers.IO) {
@@ -217,10 +300,16 @@ internal fun WbOwnerDialog(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (ready == null) {
-                        OutlinedButton(onClick = {
-                            closePopup()
-                            webViewRef?.loadUrl(WB_PRIVACY_PAGE)
-                        }) { Text("Проверить вход") }
+                        OutlinedButton(enabled = !checking, onClick = {
+                            message = ""
+                            report = emptyList()
+                            checking = true
+                            (popupWebViewRef ?: webViewRef)?.let { WbAuthBridge.check(it, cookieManagerRef) }
+                        }) { Text(if (checking) "Проверка…" else "Проверить вход") }
+                    } else if (calleeName.isNotEmpty() && foundId.isEmpty()) {
+                        OutlinedButton(enabled = searchFailed && !busy, onClick = { searches++ }) {
+                            Text(if (searchFailed) "Искать ещё" else "Поиск…")
+                        }
                     } else {
                         Button(enabled = !busy, onClick = { saveAccount(ready) }) {
                             Text(if (busy) "Сохранение…" else "Готово")
@@ -231,13 +320,22 @@ internal fun WbOwnerDialog(
                     when {
                         message.isNotBlank() -> message
                         ready == null -> "Войдите в WB Chat. Когда вход определится, здесь появится «Готово». Если вошли, а её нет, нажмите «Проверить вход»."
-                        hasSecond || cleanCallee.isNotEmpty() || existingId != null -> "Вход выполнен ✓ Нажмите «Готово»."
+                        searchFailed -> "Вход выполнен ✓ Но номер @$calleeName WB не показал. Откройте чат с ним и нажмите на трубку: номер возьмётся из звонка. Или сохраните без него и добавьте второй аккаунт WB входом."
+                        calleeName.isNotEmpty() && foundId.isEmpty() -> "Вход выполнен ✓ Ищу номер @$calleeName…"
+                        calleeName.isNotEmpty() -> "Вход выполнен ✓ @$calleeName найден ✓ Нажмите «Готово»."
+                        hasSecond || calleeId.isNotEmpty() || existingId != null -> "Вход выполнен ✓ Нажмите «Готово»."
                         else -> "Вход выполнен ✓ Нажмите «Готово», затем так же добавьте второй аккаунт WB: первый звонит второму."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (message.isNotBlank()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                 )
+                if (report.isNotEmpty() || searchFailed) Row(Modifier.padding(horizontal = 8.dp)) {
+                    if (report.isNotEmpty()) TextButton(onClick = {
+                        clipboard.setText(AnnotatedString((listOf("Отчёт входа WB Chat, без токенов и номеров") + report).joinToString("\n")))
+                    }) { Text("Скопировать отчёт") }
+                    if (ready != null && searchFailed) TextButton(enabled = !busy, onClick = { saveAccount(ready) }) { Text("Сохранить без него") }
+                }
                 loadError?.let {
                     Text(
                         "Ошибка загрузки WB: $it",
@@ -257,7 +355,13 @@ internal fun WbOwnerDialog(
                             profileName = auth.profileName
                             cookieManagerRef = auth.cookieManager
                             auth.cookieManager.setAcceptCookie(true)
+                            var returns = 0
                             val client = object : WebViewClient() {
+                                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                    if (view != null && request != null) WbAuthBridge.observe(view, request)
+                                    return null
+                                }
+
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                     val scheme = request?.url?.scheme?.lowercase().orEmpty()
                                     return scheme != "http" && scheme != "https"
@@ -265,6 +369,14 @@ internal fun WbOwnerDialog(
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                     loadError = null
+                                    if (isWbDownloadPage(url) && returns < 3) {
+                                        returns++
+                                        view?.post { view.loadUrl(WB_WEB_HOME) }
+                                    }
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    if (view != null && calleeName.isNotEmpty()) WbAuthBridge.find(view, calleeName)
                                 }
 
                                 override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
@@ -281,7 +393,7 @@ internal fun WbOwnerDialog(
                                     setSupportMultipleWindows(windows)
                                 }
                                 view.webViewClient = client
-                                WbAuthBridge.attach(view) { session = it }
+                                WbAuthBridge.attach(view, ::receive)
                             }
                             val created = auth.webView
                             prepare(created, true)

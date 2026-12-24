@@ -1,167 +1,622 @@
 // Вход в WB Chat: сообщает приложению токен, ключ проверки и номер аккаунта,
-// которые страница chat.wb.ru и так держит у себя. Ничего на странице не меняет.
+// которые страница chat.wb.ru и так держит у себя, и находит номер второго
+// аккаунта по имени. Работу страницы не меняет.
 //
-// На странице входа у WB есть и анонимный токен. Поэтому вход считается
-// выполненным, только когда сам WB отдал с этим токеном настройки аккаунта.
+// Сайт WB хранит вход по-разному, поэтому токен ищется во всех местах, где
+// страница им пользуется. Найденное ещё не вход: у WB бывают и анонимные токены.
+// Вход засчитывается, только когда сам WB принял токен.
 (function () {
     'use strict';
     var home = 'https://chat.wb.ru';
-    if (window !== window.top || location.origin !== home || window.__mrttWbAuth) return;
-    window.__mrttWbAuth = true;
+    if (window !== window.top || location.origin !== home || window.__mrttWb) return;
 
     var tokenPath = '/oauth-bff/api/v1/token';
+    var callPath = '/api/vcs/v1/p2p/calls:initiateCall';
     var ownPath = /^\/api\/platform\/v\d+\/users\/([^/]+)\/(privacySettings|contacts)(\/|$)/;
-    var bridge = window.MrttWbAuth;
-    var pageFetch = window.fetch;
-    var token = '', key = '', user = '', previous = '', sent = '';
-    var asked = 0, probes = 0, probing = false;
+    var jwt = /eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g;
+    var tokenNames = ['accessToken', 'access_token'];
+    var keyNames = ['validationKey', 'validation_key'];
+    var claimNames = ['sub', 'uid', 'userId', 'user_id', 'wbid', 'wbUserId', 'accountId', 'account_id'];
+    var userNames = ['username', 'userName', 'user_name', 'nickname', 'nick', 'login', 'handle', 'shortName', 'link'];
+    var idNames = ['userId', 'user_id', 'uid', 'wbid', 'wbUserId', 'accountId', 'account_id', 'peerId', 'contactId', 'id'];
+    var scanLimit = 262144;
+
+    var bridge = window.MrttWbAuth, pageFetch = window.fetch;
+    var tokens = [], key = '', pageUsers = [], session = null, sent = '';
+    var asked = 0, asking = false, probing = false, scanned = 0, ticks = 0, control = 0;
+    var want = '', callee = '', calleeFrom = '';
+    var requests = {}, sockets = {}, places = {}, notes = {};
+
+    // ---- разбор значений -------------------------------------------------
 
     function text(value) {
-        return typeof value === 'string' && value && !/[^!-~]/.test(value) ? value : '';
+        return typeof value === 'string' && value.length <= 8192 && value && !/[^!-~]/.test(value) ? value : '';
     }
 
     function number(value) {
-        var id = typeof value === 'number' ? String(value) : text(value);
+        var id = typeof value === 'number' || typeof value === 'bigint' ? String(value) : text(value);
         return /^[A-Za-z0-9_.:-]{1,128}$/.test(id) && id !== '.' && id !== '..' ? id : '';
     }
 
+    function claimsOf(token) {
+        try {
+            var part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+            var claims = JSON.parse(atob(part + '==='.slice((part.length + 3) % 4)));
+            return claims && typeof claims === 'object' ? claims : {};
+        } catch (_) {
+            return {};
+        }
+    }
+
+    // В байтовом сообщении к подписи может прилипнуть соседний байт. Длина подписи
+    // известна по её виду, лишнее отрезаем.
+    var signatures = { HS256: [43], HS384: [64], HS512: [86], ES256: [86], ES384: [128], EdDSA: [86], RS256: [342, 512, 683], PS256: [342, 512, 683], RS512: [342, 512, 683] };
+    function trim(token) {
+        try {
+            var parts = token.split('.');
+            var alg = JSON.parse(atob(parts[0].replace(/-/g, '+').replace(/_/g, '/'))).alg;
+            var size = (signatures[alg] || []).filter(function (n) { return n < parts[2].length && parts[2].length - n < 40; }).pop();
+            if (size && signatures[alg].indexOf(parts[2].length) < 0) return parts[0] + '.' + parts[1] + '.' + parts[2].slice(0, size);
+        } catch (_) { /* другой вид токена */ }
+        return token;
+    }
+
+    // Для отчёта: номера, хеши и ключи заменяются, остаются только названия.
+    function mask(value) {
+        value = String(value);
+        return value.replace(/[\w-]{25,}|[0-9a-f]{4,}(-[0-9a-f]{4,})+|\d{4,}|[0-9a-f]{12,}/gi, '<…>').slice(0, 90);
+    }
+
+    function count(list, name) {
+        if (list[name] || Object.keys(list).length < 40) list[name] = (list[name] || 0) + 1;
+    }
+
+    // Пока вход и номер второго аккаунта не найдены, стоит смотреть и дальше.
+    function searching() {
+        return !session || (want && !callee);
+    }
+
+    // ---- находки ---------------------------------------------------------
+
+    function useKey(value) {
+        value = text(value);
+        if (!value || value === key || value.length > 1024 || value.indexOf(';') >= 0) return;
+        key = value;
+        tokens.forEach(function (item) { if (item.state !== 'ok') item.state = 'new'; });
+        report();
+    }
+
+    function useToken(value, from) {
+        value = text(value);
+        if (!value) return null;
+        for (var i = 0; i < tokens.length; i++) if (tokens[i].value === value) return tokens[i];
+        var item = { value: value, from: from, state: 'new', tries: 0, user: '', claims: claimsOf(value), result: '' };
+        tokens.push(item);
+        // Старые отвергнутые уступают место новым: вход мог случиться только что.
+        if (tokens.length > 12) {
+            var old = tokens.findIndex(function (other) { return other.state === 'bad'; });
+            tokens.splice(old < 0 ? 0 : old, 1);
+        }
+        setTimeout(probe, 0);
+        return item;
+    }
+
     function report() {
-        if (!token || !user || !bridge) return;
-        var message = JSON.stringify({ token: token, key: key, user: user });
+        if (!session || !bridge) return;
+        var message = JSON.stringify({ type: 'session', token: session.value, key: key, user: session.user });
         if (message === sent) return;
         sent = message;
         bridge.postMessage(message);
     }
 
-    function useKey(value) {
-        value = text(value);
-        if (value && value !== key) {
-            key = value;
-            probes = 0;
-            report();
-        }
-    }
-
-    function useToken(value) {
-        value = text(value);
-        if (!value || value === token) return;
-        token = value;
-        previous = user || previous;
-        user = '';
-        probes = 0;
-    }
-
-    function useUser(value, forToken) {
-        value = number(value);
-        if (!value || forToken !== token) return;
-        user = value;
+    function accept(item, user) {
+        item.state = 'ok';
+        item.user = user;
+        session = item;
         report();
     }
 
-    function useAnswer(body) {
-        if (!body || typeof body !== 'object') return;
-        useKey(body.validationKey || body.validation_key);
-        useToken(body.accessToken || body.access_token);
+    function useCallee(value, from) {
+        value = number(value);
+        if (!value || !want || callee || (session && value === session.user)) return;
+        callee = value;
+        calleeFrom = from;
+        if (bridge) bridge.postMessage(JSON.stringify({ type: 'callee', name: want, user: value }));
     }
 
-    // Номера, которые могут быть номером аккаунта: из самого токена.
-    function candidates() {
-        var found = previous ? [previous] : [];
-        try {
-            var part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-            var claims = JSON.parse(atob(part + '==='.slice((part.length + 3) % 4)));
-            ['sub', 'uid', 'userId', 'user_id', 'wbid', 'wbUserId', 'accountId', 'account_id'].forEach(function (name) {
-                var id = number(claims[name]);
-                if (id && found.indexOf(id) < 0) found.push(id);
-            });
-        } catch (_) { /* токен не читается — номер придёт из запроса страницы */ }
-        return found;
+    function first(object, names) {
+        for (var i = 0; i < names.length; i++) {
+            var value;
+            try { value = object[names[i]]; } catch (_) { continue; }
+            if (value !== undefined && value !== null && value !== '') return value;
+        }
+        return undefined;
     }
 
-    // Спрашивает у WB настройки аккаунта: ответ 200 подтверждает и токен, и номер.
-    function probe() {
-        if (probing || !token || user || probes >= 10) return;
-        var ids = candidates(), current = token;
-        if (!ids.length) return;
-        probing = true;
-        probes += 1;
-        var headers = { Authorization: 'Bearer ' + current };
-        if (key) headers['x-wbid-sdk-validation-key'] = key;
-        (function next(i) {
-            if (i >= ids.length || current !== token || user) {
-                probing = false;
+    function isWanted(object) {
+        return userNames.some(function (name) {
+            var value;
+            try { value = object[name]; } catch (_) { return false; }
+            if (typeof value !== 'string' || value.length > 300) return false;
+            value = value.toLowerCase().replace(/^https:\/\/chat\.wb\.ru\//, '').replace(/^@/, '').replace(/\/$/, '');
+            return value === want;
+        });
+    }
+
+    // Обходит объект: токен и ключ по названиям полей, второй аккаунт по имени.
+    function walk(value, from) {
+        var seen = new WeakSet(), left = from === 'экран' ? 600 : 4000;
+        (function next(node, parentId, depth) {
+            if (left-- <= 0 || node === null || node === undefined) return;
+            if (typeof node === 'string') return useText(node, from, depth);
+            if (typeof node !== 'object' || depth > 8 || seen.has(node)) return;
+            seen.add(node);
+            if (node instanceof ArrayBuffer || ArrayBuffer.isView(node)) return useBytes(node, from);
+            if (typeof Node === 'function' && node instanceof Node) return;
+            if (node instanceof Map || node instanceof Set) {
+                node.forEach(function (item) { next(item, '', depth + 1); });
                 return;
             }
-            pageFetch.call(window, home + '/api/platform/v2/users/' + encodeURIComponent(ids[i]) + '/privacySettings',
-                { headers: headers, credentials: 'include', cache: 'no-store' }).then(function (answer) {
-                if (answer.status === 200) useUser(ids[i], current);
-                next(i + 1);
-            }, function () { next(i + 1); });
-        })(0);
+            var id = number(first(node, idNames));
+            if (want && !callee && isWanted(node)) useCallee(id || parentId, from);
+            if (!session) {
+                useKey(first(node, keyNames));
+                var token = first(node, tokenNames);
+                if (token) {
+                    var item = useToken(token, from);
+                    var user = number(first(node, claimNames));
+                    if (item && user && !item.owner) item.owner = user;
+                }
+            }
+            Object.keys(node).forEach(function (name) {
+                var child;
+                try { child = node[name]; } catch (_) { return; }
+                // Номер снаружи годится, только если внутри описание того же человека.
+                next(child, /^(profile|info|userInfo|details)$/.test(name) ? id : '', depth + 1);
+            });
+        })(value, '', 0);
     }
 
-    function look(address, header) {
+    function useText(value, from, depth) {
+        if (!searching() || value.length < 2 || value.length > scanLimit) return;
+        if (!session) (value.match(jwt) || []).slice(0, 6).forEach(function (token) { useToken(trim(token), from); });
+        var start = value.charAt(0);
+        if ((depth || 0) < 4 && (start === '{' || start === '[')) {
+            try { walk(JSON.parse(value), from); } catch (_) { /* не JSON */ }
+        }
+    }
+
+    function useBytes(value, from) {
+        if (!searching() || !value.byteLength || value.byteLength > scanLimit) return;
+        var bytes = value instanceof ArrayBuffer ? new Uint8Array(value)
+            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        useText(new TextDecoder('latin1').decode(bytes), from);
+    }
+
+    function use(value, from) {
+        try {
+            if (!searching()) return;
+            if (typeof value === 'string') useText(value, from);
+            else if (typeof Blob === 'function' && value instanceof Blob) {
+                if (value.size <= scanLimit) value.arrayBuffer().then(function (data) { use(data, from); }, function () {});
+            } else walk(value, from);
+        } catch (_) { /* работе сайта наблюдение не мешает */ }
+    }
+
+    // ---- проверка у WB ---------------------------------------------------
+
+    function ask(path, options, token) {
+        var headers = options.headers || {};
+        if (token) {
+            headers.Authorization = 'Bearer ' + token;
+            if (key) headers['x-wbid-sdk-validation-key'] = key;
+        }
+        options.headers = headers;
+        options.credentials = token ? 'include' : 'omit';
+        options.cache = 'no-store';
+        return pageFetch.call(window, home + path, options).then(function (answer) { return answer.status; },
+            function () { return 0; });
+    }
+
+    // Звонок без адресата: никому не звонит, но показывает, принят ли токен.
+    function askCall(token) {
+        return ask(callPath, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ calleeId: '', callType: 'CALL_TYPE_AUDIO', idempotencyKey: 'check-' + Date.now() })
+        }, token);
+    }
+
+    function candidates(item) {
+        var found = [];
+        function add(id) {
+            id = number(id);
+            if (id && found.indexOf(id) < 0) found.push(id);
+        }
+        add(item.user);
+        add(item.owner);
+        claimNames.forEach(function (name) { add(item.claims[name]); });
+        pageUsers.forEach(add);
+        return found.slice(0, 10);
+    }
+
+    function check(item) {
+        var ids = candidates(item), statuses = [];
+        item.state = 'checking';
+        item.tries += 1;
+        return ids.reduce(function (before, id) {
+            return before.then(function () {
+                if (item.state === 'ok') return;
+                return ask('/api/platform/v2/users/' + encodeURIComponent(id) + '/privacySettings', {}, item.value).then(function (status) {
+                    statuses.push(status);
+                    if (status === 200) accept(item, id);
+                });
+            });
+        }, Promise.resolve()).then(function () {
+            if (item.state === 'ok') return;
+            // Адрес настроек WB мог убрать. Тогда токен проверяет сам сервис звонков:
+            // с токеном он ругается на пустого адресата, а без него — на вход.
+            var gone = ids.length && statuses.every(function (s) { return s === 404 || s === 405 || s === 410 || s === 501; });
+            if (!gone) return;
+            return askCall(item.value).then(function (withToken) {
+                statuses.push('звонок ' + withToken);
+                if (withToken !== 400 && withToken !== 422) return;
+                return askCall('').then(function (without) {
+                    control = without;
+                    if (without === 401 || without === 403) accept(item, ids[0]);
+                });
+            });
+        }).then(function () {
+            item.result = ids.length ? statuses.join(', ') : 'нет номера аккаунта';
+            if (item.state !== 'ok') item.state = item.tries < 6 ? 'retry' : 'bad';
+        });
+    }
+
+    function probe() {
+        if (probing || session) return;
+        var item = tokens.slice().reverse().find(function (other) { return other.state === 'new'; });
+        if (!item) return;
+        probing = true;
+        check(item).catch(function () {}).then(function () {
+            probing = false;
+            probe();
+        });
+    }
+
+    // Сайт мог восстановить вход сам и токен больше не просить. Вход по СМС
+    // занимает минуты, поэтому спрашиваем не только в начале.
+    function askToken() {
+        if (asking || session) return;
+        asking = true;
+        asked += 1;
+        pageFetch.call(window, tokenPath, { credentials: 'include', cache: 'no-store' }).then(function (answer) {
+            notes.token = answer.status;
+            if (answer.status === 200) return answer.json().then(function (body) { use(body, 'ответ с токеном'); });
+        }).catch(function () { notes.token = 'нет ответа'; }).then(function () { asking = false; });
+    }
+
+    // ---- наблюдение за страницей -----------------------------------------
+
+    function sawToken(address, token, headerKey, from) {
         var url = new URL(address, document.baseURI);
         if (url.origin !== home) return null;
-        if (url.pathname === tokenPath) return { answer: true };
-        var bearer = /^Bearer\s+(\S+)$/i.exec(header('authorization') || '');
-        if (!bearer) return null;
-        useToken(bearer[1]);
-        useKey(header('x-wbid-sdk-validation-key'));
+        useKey(headerKey);
+        var item = useToken(token, from);
         var own = ownPath.exec(url.pathname);
-        return own ? { user: decodeURIComponent(own[1]), token: token } : null;
+        var user = own ? number(decodeURIComponent(own[1])) : '';
+        if (user && pageUsers.indexOf(user) < 0 && pageUsers.length < 6) pageUsers.push(user);
+        // Сайт перешёл на другой токен: обновил его или вошли в другой аккаунт.
+        if (session && item && item.state === 'new') check(item).catch(function () {});
+        return user && item ? { item: item, user: user } : null;
+    }
+
+    function calling(address) {
+        return want && !callee && /call/i.test(address);
+    }
+
+    function sawBody(address, body) {
+        if (!calling(address)) return;
+        try {
+            if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) body = new TextDecoder().decode(body);
+            // Человек сам нажал «Позвонить»: в запросе есть номер, которому звонят.
+            if (typeof body === 'string' && body.length <= 8192) useCallee(JSON.parse(body).calleeId, 'звонок на странице');
+        } catch (_) { /* другой вид запроса */ }
+    }
+
+    function sawAnswer(method, address, status) {
+        var url = new URL(address, document.baseURI);
+        if (/\.(js|css|wasm|svg|png|webp|jpe?g|woff2?|ico|json)$/i.test(url.pathname)) return false;
+        count(requests, method.toUpperCase() + ' ' + (url.origin === home ? '' : url.host) + mask(url.pathname) + ' → ' + status);
+        return url.origin === home;
+    }
+
+    function bearerOf(header) {
+        var found = /^Bearer\s+(\S+)$/i.exec(header('authorization') || '');
+        return found ? found[1] : '';
     }
 
     window.fetch = function (input, options) {
+        var request = typeof Request === 'function' && input instanceof Request ? input : null;
+        try {
+            // После отправки тело запроса уже не прочитать.
+            if (request && calling(request.url)) request.clone().text().then(function (body) { sawBody(request.url, body); }, function () {});
+        } catch (_) { /* работе сайта наблюдение не мешает */ }
         var answer = pageFetch.apply(this, arguments);
         try {
-            var request = input instanceof Request ? input : null;
+            var address = request ? request.url : String(input);
+            var method = String((options && options.method) || (request && request.method) || 'GET');
             var headers = new Headers((options && options.headers) || (request ? request.headers : undefined));
-            var seen = look(request ? request.url : input, function (name) { return headers.get(name); });
-            if (seen) answer.then(function (result) {
-                if (result.status !== 200) return;
-                if (seen.answer) return result.clone().json().then(useAnswer);
-                useUser(seen.user, seen.token);
+            var bearer = bearerOf(function (name) { return headers.get(name); });
+            var seen = bearer && sawToken(address, bearer, headers.get('x-wbid-sdk-validation-key'), 'запрос страницы');
+            sawBody(address, options && options.body);
+            answer.then(function (result) {
+                if (seen && result.status === 200) accept(seen.item, seen.user);
+                if (!sawAnswer(method, address, result.status) || !searching() || !result.body) return;
+                var type = result.headers.get('content-type') || '';
+                var size = Number(result.headers.get('content-length'));
+                // Потоки и файлы не трогаем: их копия только занимала бы память.
+                if (/stream|grpc|video|audio|image/.test(type) && !size || size > scanLimit) return;
+                return result.clone().arrayBuffer().then(function (data) {
+                    use(/json|text/.test(type) ? new TextDecoder().decode(data) : data, 'ответ сайта');
+                });
             }).catch(function () {});
         } catch (_) { /* работе сайта наблюдение не мешает */ }
         return answer;
     };
 
     var xhr = XMLHttpRequest.prototype, open = xhr.open, setHeader = xhr.setRequestHeader, send = xhr.send;
-    var requests = new WeakMap();
+    var opened = new WeakMap();
     xhr.open = function (method, address) {
-        requests.set(this, { address: address, headers: {} });
+        opened.set(this, { method: String(method), address: String(address), headers: {} });
         return open.apply(this, arguments);
     };
     xhr.setRequestHeader = function (name, value) {
-        var request = requests.get(this);
+        var request = opened.get(this);
         if (request) request.headers[String(name).toLowerCase()] = String(value);
         return setHeader.apply(this, arguments);
     };
-    xhr.send = function () {
+    xhr.send = function (body) {
         try {
-            var self = this, request = requests.get(this);
-            var seen = request && look(request.address, function (name) { return request.headers[name]; });
-            if (seen) this.addEventListener('load', function () {
-                if (self.status !== 200) return;
-                if (!seen.answer) return useUser(seen.user, seen.token);
-                try {
-                    useAnswer(self.responseType === 'json' ? self.response : JSON.parse(self.responseText));
-                } catch (_) { /* ответ в другом виде */ }
-            });
+            var self = this, request = opened.get(this);
+            if (request) {
+                var bearer = bearerOf(function (name) { return request.headers[name]; });
+                var seen = bearer && sawToken(request.address, bearer, request.headers['x-wbid-sdk-validation-key'], 'запрос страницы');
+                sawBody(request.address, body);
+                this.addEventListener('load', function () {
+                    try {
+                        if (seen && self.status === 200) accept(seen.item, seen.user);
+                        if (!sawAnswer(request.method, request.address, self.status) || !searching()) return;
+                        use(self.responseType === '' || self.responseType === 'text' ? self.responseText : self.response, 'ответ сайта');
+                    } catch (_) { /* ответ в другом виде */ }
+                });
+            }
         } catch (_) { /* работе сайта наблюдение не мешает */ }
         return send.apply(this, arguments);
     };
 
-    // Страница могла восстановить вход сама и токен больше не просить.
-    function tick() {
-        if (!token && asked < 6) {
-            asked += 1;
-            pageFetch.call(window, tokenPath, { credentials: 'include', cache: 'no-store' }).then(function (answer) {
-                if (answer.status === 200) return answer.json().then(useAnswer);
-            }).catch(function () {});
-        }
-        probe();
+    // Оборачивает конструктор, не меняя его поведения.
+    function watch(name, created) {
+        var original = window[name];
+        if (typeof original !== 'function') return;
+        window[name] = new Proxy(original, {
+            construct: function (target, args, self) {
+                var made = Reflect.construct(target, args, self);
+                try { created(made, args); } catch (_) { /* работе сайта наблюдение не мешает */ }
+                return made;
+            }
+        });
     }
-    setInterval(tick, 3000);
+
+    function placeOf(address) {
+        var url = new URL(address, document.baseURI);
+        return url.protocol + '//' + url.host + mask(url.pathname);
+    }
+
+    watch('WebSocket', function (socket, args) {
+        var place = placeOf(args[0]);
+        count(sockets, place);
+        use(String(args[0]), 'адрес сокета');
+        if (args[1]) use([].concat(args[1]).join(' '), 'протокол сокета');
+        var write = socket.send;
+        socket.send = function (data) {
+            count(sockets, place + (typeof data === 'string' ? ' ↑ текст' : ' ↑ байты'));
+            use(data, 'сокет, от страницы');
+            return write.apply(this, arguments);
+        };
+        socket.addEventListener('message', function (event) {
+            count(sockets, place + (typeof event.data === 'string' ? ' ↓ текст' : ' ↓ байты'));
+            use(event.data, 'сокет, от WB');
+        });
+    });
+    ['WebTransport', 'EventSource'].forEach(function (name) {
+        watch(name, function (_, args) { count(sockets, name + ' ' + placeOf(args[0])); });
+    });
+    watch('Worker', function (worker, args) {
+        count(sockets, 'Worker ' + mask(new URL(args[0], document.baseURI).pathname));
+        var write = worker.postMessage;
+        worker.postMessage = function (data) {
+            use(data, 'сообщение воркеру');
+            return write.apply(this, arguments);
+        };
+        worker.addEventListener('message', function (event) { use(event.data, 'сообщение от воркера'); });
+    });
+
+    // Новая версия сайта хранит вход зашифрованным: смотрим, что она расшифровала.
+    if (window.SubtleCrypto) {
+        var decrypt = SubtleCrypto.prototype.decrypt, encrypt = SubtleCrypto.prototype.encrypt;
+        SubtleCrypto.prototype.decrypt = function () {
+            var answer = decrypt.apply(this, arguments);
+            answer.then(function (data) { use(data, 'расшифровка на странице'); }, function () {});
+            return answer;
+        };
+        SubtleCrypto.prototype.encrypt = function (_, __, data) {
+            use(data, 'шифрование на странице');
+            return encrypt.apply(this, arguments);
+        };
+    }
+
+    // Чтобы узнать номер, человек может нажать на странице «Позвонить». Микрофон
+    // для этого не нужен: сайт получает тишину.
+    var media = navigator.mediaDevices, microphone = media && media.getUserMedia;
+    if (microphone) media.getUserMedia = function (wish) {
+        if (!want || callee || (wish && wish.video)) return microphone.apply(media, arguments);
+        return Promise.resolve(new AudioContext().createMediaStreamDestination().stream);
+    };
+
+    // ---- хранилища и экран -----------------------------------------------
+
+    function scanStorage() {
+        ['localStorage', 'sessionStorage'].forEach(function (name) {
+            try {
+                var store = window[name];
+                for (var i = 0; i < store.length && i < 200; i++) {
+                    var item = store.key(i);
+                    places[name + ': ' + mask(item)] = 1;
+                    use(store.getItem(item), name);
+                }
+            } catch (_) { /* хранилище закрыто */ }
+        });
+    }
+
+    function scanDatabase(info) {
+        return new Promise(function (done) {
+            var request = indexedDB.open(info.name);
+            // Базу, которой нет, не создаём.
+            request.onupgradeneeded = function () { request.transaction.abort(); };
+            request.onerror = done;
+            request.onblocked = done;
+            request.onsuccess = function () {
+                var db = request.result;
+                db.onversionchange = function () { db.close(); };
+                var stores = Array.from(db.objectStoreNames);
+                Promise.all(stores.map(function (name) {
+                    return new Promise(function (next) {
+                        try {
+                            var all = db.transaction(name).objectStore(name).getAll(null, 60);
+                            all.onerror = next;
+                            all.onsuccess = function () {
+                                places['IndexedDB: ' + mask(info.name) + '/' + mask(name) + ' (' + all.result.length + ')'] = 1;
+                                use(all.result, 'IndexedDB ' + mask(info.name));
+                                next();
+                            };
+                        } catch (_) { next(); }
+                    });
+                })).then(function () { db.close(); done(); });
+            };
+        });
+    }
+
+    function scanAll() {
+        scanned = Date.now();
+        scanStorage();
+        if (!window.indexedDB || !indexedDB.databases) return Promise.resolve();
+        return indexedDB.databases().then(function (list) {
+            return Promise.all(list.slice(0, 12).map(scanDatabase));
+        }).catch(function () {});
+    }
+
+    // Имя видно на экране: рядом с ним страница держит и данные этого человека.
+    function scanScreen() {
+        if (!want || callee || !document.body) return;
+        var walker = document.createTreeWalker(document.body, 4), node, found = 0, known = new WeakSet();
+        while ((node = walker.nextNode()) && found < 6) {
+            var value = String(node.nodeValue).trim().toLowerCase();
+            if (value !== '@' + want && value !== want && value !== 'chat.wb.ru/' + want) continue;
+            found += 1;
+            notes.screen = 'имя видно на странице';
+            var element = node.parentElement;
+            for (var up = 0; element && up < 12 && !callee; up++, element = element.parentElement) {
+                Object.keys(element).forEach(function (name) {
+                    if (!/^__(react|vue|svelte|solid)/.test(name) && name.charAt(0) !== '$') return;
+                    var fiber = element[name];
+                    if (name.indexOf('__reactFiber') !== 0) return use(fiber, 'экран');
+                    for (var step = 0; fiber && step < 40 && !callee && !known.has(fiber); step++, fiber = fiber.return) {
+                        known.add(fiber);
+                        use(fiber.memoizedProps, 'экран');
+                    }
+                });
+            }
+        }
+    }
+
+    // ---- отчёт -----------------------------------------------------------
+
+    function reason() {
+        if (session) return 'ok';
+        if (!tokens.length) return 'no-token';
+        if (tokens.every(function (item) { return item.result === 'нет номера аккаунта'; })) return 'no-user';
+        return 'refused';
+    }
+
+    function describe() {
+        var lines = ['Страница: ' + mask(location.pathname) + ', вход: ' + reason(),
+            'Запрос токена: ' + (notes.token || 'не было') + ', попыток ' + asked + ', ключ проверки ' + (key ? 'есть' : 'нет')];
+        tokens.forEach(function (item) {
+            lines.push('Токен (' + item.from + '): ' + item.state + ', ответы WB: ' + (item.result || 'нет') +
+                ', поля: ' + (Object.keys(item.claims).map(mask).join(' ') || 'не читаются'));
+        });
+        if (control) lines.push('Звонок без токена: ' + control);
+        if (want) lines.push('Второй аккаунт: ' + (callee ? 'найден (' + calleeFrom + ')' : 'не найден, ' + (notes.screen || 'имени на странице нет')));
+        function list(title, from) {
+            var names = Object.keys(from);
+            if (names.length) lines.push(title + ': ' + names.slice(0, 40).map(function (name) {
+                return name + (from[name] > 1 ? ' ×' + from[name] : '');
+            }).join('; ').slice(0, 1800));
+        }
+        list('Связь', sockets);
+        list('Запросы', requests);
+        list('Хранилища', places);
+        var name = want && new RegExp(want.replace(/[.\-]/g, '\\$&'), 'gi');
+        return name ? lines.map(function (line) { return line.replace(name, '<имя>'); }) : lines;
+    }
+
+    // Приложение зовёт это само и по кнопке «Проверить вход».
+    window.__mrttWb = {
+        find: function (name) {
+            name = String(name || '').toLowerCase();
+            if (name === want) return;
+            want = name;
+            callee = '';
+            scanned = 0;
+        },
+        seen: function (address, token, headerKey) {
+            try {
+                if (token) sawToken(address, token, headerKey, 'запрос из приложения');
+                else count(requests, mask(new URL(address).pathname) + ' (фон)');
+            } catch (_) { /* чужой адрес */ }
+        },
+        cookies: function (value) {
+            value.split(';').forEach(function (part) {
+                var at = part.indexOf('=');
+                if (at < 1) return;
+                var name = part.slice(0, at).trim();
+                places['cookie: ' + mask(name)] = 1;
+                if (name === 'wbid-sdk-validation-key') useKey(part.slice(at + 1).trim());
+                use(part.slice(at + 1), 'cookie');
+            });
+        },
+        check: function () {
+            tokens.forEach(function (item) { if (item.state !== 'ok') { item.state = 'new'; item.tries = 0; } });
+            askToken();
+            scanAll().then(function () {
+                scanScreen();
+                setTimeout(probe, 500);
+                setTimeout(function () {
+                    if (bridge) bridge.postMessage(JSON.stringify({ type: 'report', reason: reason(), lines: describe() }));
+                }, 6000);
+            });
+        }
+    };
+
+    setInterval(function () {
+        ticks += 1;
+        if (!searching()) return;
+        if (!session) {
+            if (ticks <= 5 || ticks % 5 === 0) askToken();
+            if (ticks % 3 === 0) tokens.forEach(function (item) { if (item.state === 'retry') item.state = 'new'; });
+            probe();
+        }
+        if (Date.now() - scanned > 15000) scanAll();
+        scanScreen();
+    }, 3000);
 })();

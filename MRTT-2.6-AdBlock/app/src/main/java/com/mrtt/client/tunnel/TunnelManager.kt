@@ -2160,6 +2160,12 @@ object TunnelManager {
         isConnecting.value = false
     }
 
+    /** Итог входа в WB Chat: коротко на экран журнала, подробности — в файл. */
+    internal fun noteWbLogin(summary: String, details: List<String> = emptyList()) {
+        updateLog("wb_login", "[WB] $summary", 50, false)
+        details.forEach { GoJournal.add("[WB] $it") }
+    }
+
     private fun log(message: String) {
         updateLog("internal_${message.hashCode()}", message, 50, false)
     }

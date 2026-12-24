@@ -288,7 +288,7 @@ func (p *accountBindingProvider) wbCallee(id string, account maxAccount) (callee
 			return second.UserID, "аккаунт " + other, nil
 		}
 	}
-	return "", "", errors.New("WB: некому звонить. Добавьте на сервер второй аккаунт WB или укажите его ID при входе")
+	return "", "", errors.New("WB: некому звонить. Добавьте на сервер второй аккаунт WB или укажите при входе его ID, имя или ссылку")
 }
 
 func (p *accountBindingProvider) wbOrigin() string {
