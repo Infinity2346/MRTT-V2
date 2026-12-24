@@ -121,11 +121,11 @@ func (s *Stats) RunLoop(shutdown <-chan struct{}) {
 			// rate остаётся машинным полем для trafficRates в Android.
 			// Остальные поля намеренно не обрезаются: скорость и причина
 			// низкой пропускной способности видны прямо в журнале.
-			log.Printf("[СТАТИСТИКА] Активных: %d | Трафик: %.2f МБ | ↓%.2f МБ / ↑%.2f МБ | скорость: ↓%s / ↑%s | очереди: воркеры=%d возврат=%d | дропы: TUN=%d возврат=%d | TUN: чтение=%d отправлено=%d ошибки=%d | rate=%d,%d | нужно=%d | состав:%s",
+			log.Printf("[СТАТИСТИКА] Активных: %d | Трафик: %.2f МБ | ↓%.2f МБ / ↑%.2f МБ | скорость: ↓%s / ↑%s | очереди: воркеры=%d возврат=%d | дропы: TUN=%d возврат=%d | TUN: чтение=%d отправлено=%d ошибки=%d | rate=%d,%d | нужно=%d | сервисы=%s | состав:%s",
 				active, totalMB, downMB, upMB,
 				formatThroughputRate(downRate), formatThroughputRate(upRate),
 				q.workerQueued, q.returnQueued, q.tunDropped, q.returnDropped,
-				q.tunRead, q.tunSent, q.downErrors, downRate, upRate, s.wanted, s.servicesText())
+				q.tunRead, q.tunSent, q.downErrors, downRate, upRate, s.wanted, s.servicesKey(), s.servicesText())
 		}
 	}
 }
@@ -178,6 +178,24 @@ func (s *Stats) servicesTextLocked() string {
 		return ""
 	}
 	return " (" + strings.Join(parts, ", ") + ")"
+}
+
+// servicesKey — сколько воркеров у каждого сервиса, для экрана: «vk:4,max:3».
+func (s *Stats) servicesKey() string {
+	s.servicesMu.Lock()
+	defer s.servicesMu.Unlock()
+	count := map[string]int{
+		"vk":  s.services["vk"] + s.services["vk-own"] + s.services["teams"],
+		"max": s.services["max"] + s.services["max-own"],
+		"ok":  s.services["ok"],
+	}
+	var parts []string
+	for _, service := range []string{"vk", "max", "ok"} {
+		if n := count[service]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%s:%d", service, n))
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func (s *Stats) servicesText() string {

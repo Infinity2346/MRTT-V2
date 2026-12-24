@@ -288,7 +288,9 @@ func (d *Dispatcher) AttachTUN(f packetDevice) {
 
 func (d *Dispatcher) Shutdown() {
 	d.cancel()
-	d.stripeIn.close()
+	if d.stripeIn != nil {
+		d.stripeIn.close()
+	}
 	d.mu.Lock()
 	tunFile := d.tunFile
 	d.mu.Unlock()

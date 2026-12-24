@@ -1,0 +1,2 @@
+Флаги стран: проект country-flags / svg-country-flags (https://github.com/hampusborgos/country-flags).
+Рисунки получены из Wikimedia Commons и находятся в общественном достоянии (public domain).
