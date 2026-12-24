@@ -123,6 +123,9 @@ if len(sys.argv) > 3:
         shot("update-2")
         time.sleep(35)
         shot("update-3")
+        tap("Установить")
+        time.sleep(5)
+        shot("update-3-system")
         if tap("Update", must=False) or tap("Install", must=False):
             time.sleep(25)
             shot("update-4")
@@ -133,6 +136,8 @@ if len(sys.argv) > 3:
     tap("Не менять", must=False)
     tap("Профили", last=True)
     shot("update-5")
+    time.sleep(4)
+    shot("update-6")
     notes.append("профиль после обновления: " + ("на месте" if find("Мой VPS") else "ПРОПАЛ"))
     sheet("update", sorted(glob.glob(f"{OUT}/update-*.png")))
     sh("pm clear app.mrtt")
