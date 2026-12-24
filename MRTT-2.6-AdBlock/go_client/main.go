@@ -120,6 +120,7 @@ func main() {
 		select {
 		case s := <-sig:
 			log.Printf("[КЛИЕНТ] Сигнал %v, завершаю...", s)
+			clientStopping.Store(true)
 			cancel()
 		case <-ctx.Done():
 			return
@@ -180,6 +181,7 @@ func main() {
 			case strings.HasPrefix(line, "SITE_ROUTE|"):
 				siteRoutes.set(strings.TrimPrefix(line, "SITE_ROUTE|"))
 			case line == "STOP":
+				clientStopping.Store(true)
 				cancel()
 				return
 			case strings.HasPrefix(line, "CAPTCHA_RESULT|"):
@@ -245,6 +247,9 @@ func main() {
 
 	flag.Parse()
 	setDeviceInfo(*deviceInfoFlag)
+	if *httpProbe == "" && !*pingOnly && !*diagOnly {
+		clientRun = time.Now().UnixMilli()
+	}
 	if *videoCA != "" {
 		if _, _, err := ensureVideoCA(*videoCA); err != nil {
 			log.Fatal(err)

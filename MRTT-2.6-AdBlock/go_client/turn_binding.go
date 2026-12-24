@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"slices"
@@ -35,8 +36,10 @@ type turnBinding struct {
 	altProvider   string
 	altGrant      string
 	// alt2 — третий сервис режима VK + MAX + OK (Beta).
-	alt2Provider       string
-	alt2Grant          string
+	alt2Provider string
+	alt2Grant    string
+	// pinned — сервис выбран на телефоне и отличается от выбранного на сервере.
+	pinned             bool
 	bothMode           bool // воркеры берутся сразу у нескольких сервисов
 	allMode            bool // у всех трёх, а не только у VK и MAX
 	peer               string
@@ -212,7 +215,7 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		provider: provider, endpoint: endpoint, relayEndpoint: relayEndpoint,
 		beaconURL: beaconURL, beaconKey: beaconKey, grant: grant,
 		altProvider: altProvider, altGrant: altGrant, alt2Provider: alt2Provider, alt2Grant: alt2Grant,
-		bothMode: bothMode, allMode: allMode,
+		bothMode: bothMode, allMode: allMode, pinned: os.Getenv("MRTT_BINDING_PINNED") == "1",
 		peer: peer, callSession: callSession, client: client, relayClient: relayClient, dns: dns,
 		requestSlot: make(chan struct{}, 10),
 	}, nil
@@ -390,7 +393,10 @@ func (b *turnBinding) applyServerSync(actualProvider, defaultProvider string, bo
 	var emitLine string
 
 	b.mu.Lock()
-	if multi {
+	if b.pinned {
+		// Телефон держится своего выбора. О смене сервиса на сервере узнаёт
+		// приложение по строке ниже и само решает, переподключаться ли.
+	} else if multi {
 		if b.altProvider != "" && b.altGrant != "" {
 			if !b.bothMode || b.allMode != (target == "all") {
 				b.bothMode, b.allMode = true, target == "all"
@@ -796,7 +802,36 @@ func (b *turnBinding) setTunnelParams(tp *TurnParams, peer *net.UDPAddr) {
 	b.mu.Unlock()
 }
 
+// request просит креды выбранного сервиса. Если сервис выбран на телефоне, запасные
+// привязки идут только вторым запросом, после отказа: получив их сразу, сервер
+// выдал бы свой сервис по умолчанию вместо выбранного.
 func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest) (*http.Response, error) {
+	resp, err := b.requestWith(ctx, payload, !b.pinned)
+	if !b.pinned || payload.Only || err != nil {
+		return resp, err
+	}
+	switch resp.StatusCode {
+	case http.StatusForbidden, http.StatusConflict, http.StatusBadGateway:
+	default:
+		return resp, nil
+	}
+	if b.altGrant == "" {
+		return resp, nil
+	}
+	spare, spareErr := b.requestWith(ctx, payload, true)
+	if spareErr != nil {
+		return resp, nil
+	}
+	if spare.StatusCode != http.StatusOK {
+		_ = spare.Body.Close()
+		return resp, nil
+	}
+	_ = resp.Body.Close()
+	log.Printf("[ПРИВЯЗКА] %s сейчас не выдаёт TURN, сервер дал запасной сервис", providerDisplayName(payload.Provider))
+	return spare, nil
+}
+
+func (b *turnBinding) requestWith(ctx context.Context, payload bindingWorkerRequest, spares bool) (*http.Response, error) {
 	endpoint := b.endpoint
 	if b.dns != nil && payload.Only {
 		// Отчёт о потоках (раз в 5 с, срок 10 с) только пользуется уже
@@ -827,6 +862,9 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	payload.Provider = services[primary].provider
 	grant := services[primary].grant
 	rest := append(append([]boundService{}, services[primary+1:]...), services[:primary]...)
+	if !spares {
+		rest = nil
+	}
 	if len(rest) > 0 {
 		payload.AltProvider, payload.AltGrant = rest[0].provider, rest[0].grant
 	}
@@ -841,30 +879,13 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 
 	var resp *http.Response
 	var err error
+	connected := false // сервер ответил на рукопожатие: сеть его не закрывает
 	if skipDirect {
 		err = errors.New("direct HTTPS skipped (recently blocked)")
 	} else {
-		reqCtx := ctx
-		var directCancel context.CancelFunc
-		if b.dns == nil && (hasBootstrap || b.relayEndpoint != "") {
-			// Short direct HTTPS probe so whitelist networks fail over quickly
-			// to Yandex Beacon / VK Teams TURN bootstrap (or relay) without MDTT.
-			reqCtx, directCancel = context.WithTimeout(ctx, 2500*time.Millisecond)
-		}
-		var req *http.Request
-		req, err = http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			if directCancel != nil {
-				directCancel()
-			}
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+grant)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err = b.client.Do(req)
-		if directCancel != nil {
-			directCancel()
-		}
+		// С запасными путями прямой HTTPS проверяется коротко: в сетях с белым
+		// списком надо быстро перейти к ним.
+		resp, connected, err = b.requestDirect(ctx, endpoint, grant, body, b.dns == nil && (hasBootstrap || b.relayEndpoint != ""))
 	}
 	// Fallback 1: optional HTTPS relay URL if configured.
 	if err != nil && b.dns == nil && b.relayEndpoint != "" && b.relayClient != nil && ctx.Err() == nil {
@@ -884,9 +905,11 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	if err != nil && b.dns == nil && hasBootstrap && ctx.Err() == nil {
 		bResp, bErr := b.requestViaBootstrapCascade(ctx, grant, body)
 		if bErr == nil {
-			b.mu.Lock()
-			b.directBlockedUntil = time.Now().Add(3 * time.Minute)
-			b.mu.Unlock()
+			if !connected {
+				b.mu.Lock()
+				b.directBlockedUntil = time.Now().Add(3 * time.Minute)
+				b.mu.Unlock()
+			}
 			return bResp, nil
 		}
 		log.Printf("[ПРИВЯЗКА] До сервера не удалось дойти ни одним путём: %v", bErr)
@@ -905,6 +928,62 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 		}
 	}
 	return resp, err
+}
+
+const (
+	directConnectTimeout = 2500 * time.Millisecond
+	directAnswerTimeout  = 15 * time.Second
+)
+
+// requestDirect отправляет запрос на сервер по HTTPS. quick — есть запасные пути:
+// на соединение даётся directConnectTimeout, а когда оно установлено, сервер ждём
+// дольше: он в это время входит в сервис и создаёт звонок. Раньше срок был один на
+// всё, и долгий вход в MAX обрывался на 2,5 с и начинался заново.
+//
+// Срок снимается вместе с закрытием тела ответа: снятый раньше, он обрывал чтение
+// уже выданных кредов, и клиент запрашивал их повторно.
+func (b *turnBinding) requestDirect(ctx context.Context, endpoint, grant string, body []byte, quick bool) (_ *http.Response, connected bool, _ error) {
+	reqCtx, cancel := context.WithCancel(ctx)
+	var ready atomic.Bool
+	if quick {
+		timer := time.AfterFunc(directConnectTimeout, cancel)
+		reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			// Готовое соединение могло умереть вместе с сетью, поэтому ему
+			// верим меньше: срок остаётся коротким.
+			if !info.Reused && timer.Stop() {
+				ready.Store(true)
+				timer.Reset(directAnswerTimeout)
+			}
+		}})
+		stop := cancel
+		cancel = func() { timer.Stop(); stop() }
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		cancel()
+		return nil, false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+grant)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		cancel()
+		return nil, ready.Load(), err
+	}
+	resp.Body = &cancelBody{resp.Body, cancel}
+	return resp, true, nil
+}
+
+// cancelBody снимает срок запроса, когда тело ответа больше не нужно.
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }
 
 // mdttBody сообщает исход чтения ответа через MDTT один раз: EOF — туннель

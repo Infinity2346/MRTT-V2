@@ -21,9 +21,22 @@ const (
 	workerInfoPrefix      = "WORKERINFO:"
 	workerAnnounceDelay   = 2 * time.Second
 	workerSummaryInterval = 30 * time.Second
+
+	// runEndPrefix — кадр «клиент закрывается целиком»: "RAWRUN_END:<запуск>".
+	runEndPrefix = "RAWRUN_END:"
+
+	// workerLiveWindow — сколько воркер без единого пакета ещё считается живым.
+	// При выключенном экране клиент шлёт keepalive раз в 20 с, так что это два
+	// пропуска подряд. Соединение может ждать и дольше, но в счётчиках и на
+	// панели выключенный телефон не должен значиться подключённым.
+	workerLiveWindow = 45 * time.Second
 )
 
 type workerSession struct {
+	key     string // полный ключ устройства
+	conn    net.Conn
+	lastRx  *atomic.Int64 // unix ms последнего пакета от телефона
+	heard   atomic.Bool   // после конфига от воркера хоть что-то пришло
 	device  string
 	ip      string
 	relay   string
@@ -32,6 +45,7 @@ type workerSession struct {
 	down    *atomic.Int64
 
 	mu       sync.Mutex
+	run      int64 // запуск клиента из WORKERINFO; 0 — старый клиент или проба
 	number   int
 	provider string // из WORKERINFO, иначе по адресу relay
 	slot     int
@@ -55,9 +69,10 @@ func shortDevice(id string) string {
 	return id
 }
 
-func startWorkerSession(device, ip string, remote net.Addr, down *atomic.Int64) *workerSession {
-	s := &workerSession{device: shortDevice(device), ip: ip, started: time.Now(), down: down}
-	if remote != nil {
+func startWorkerSession(device, ip string, conn net.Conn, worker *downlinkWorker) *workerSession {
+	s := &workerSession{key: device, conn: conn, lastRx: &worker.lastRx,
+		device: shortDevice(device), ip: ip, started: time.Now(), down: &worker.sentBytes}
+	if remote := conn.RemoteAddr(); remote != nil {
 		s.relay = remote.String()
 		if host, _, err := net.SplitHostPort(s.relay); err == nil {
 			s.provider = providerByRelay(host)
@@ -74,7 +89,7 @@ func startWorkerSession(device, ip string, remote net.Addr, down *atomic.Int64) 
 	return s
 }
 
-// applyInfo разбирает кадр "WORKERINFO:<номер>|<сервис>|<звонок>".
+// applyInfo разбирает кадр "WORKERINFO:<номер>|<сервис>|<звонок>[|<запуск>]".
 func (s *workerSession) applyInfo(text string) {
 	parts := strings.Split(strings.TrimPrefix(text, workerInfoPrefix), "|")
 	if len(parts) < 3 {
@@ -91,8 +106,14 @@ func (s *workerSession) applyInfo(text string) {
 		provider = ""
 	}
 	slot, err := strconv.Atoi(parts[2])
+	var run int64
+	if len(parts) > 3 {
+		if value, runErr := strconv.ParseInt(parts[3], 10, 64); runErr == nil && value > 0 {
+			run = value
+		}
+	}
 	s.mu.Lock()
-	s.number = number
+	s.number, s.run = number, run
 	if provider != "" {
 		s.provider = provider
 	}
@@ -100,7 +121,143 @@ func (s *workerSession) applyInfo(text string) {
 		s.slot, s.slotSet = slot, true
 	}
 	s.mu.Unlock()
+	if run > 0 {
+		if runEnded(s.key, run) {
+			// Воркер успел подключиться, когда клиент уже закрывался.
+			s.shut("клиент выключен", false)
+			return
+		}
+		s.replaceOlder(run, number)
+	}
 	s.announce()
+}
+
+func (s *workerSession) live(now time.Time) bool {
+	return now.UnixMilli()-s.lastRx.Load() <= workerLiveWindow.Milliseconds()
+}
+
+// shut закрывает воркер снаружи; его цикл чтения сам снимет сессию с учёта.
+func (s *workerSession) shut(reason string, tell bool) {
+	s.setReason(reason)
+	if tell {
+		_ = s.conn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _ = s.conn.Write([]byte("RAW_DISCONNECTED"))
+	}
+	_ = s.conn.Close()
+}
+
+// siblings — остальные воркеры того же устройства, подошедшие под условие.
+func (s *workerSession) siblings(match func(*workerSession) bool) []*workerSession {
+	workerSessions.Lock()
+	defer workerSessions.Unlock()
+	var out []*workerSession
+	for other := range workerSessions.items {
+		if other == s || other.key != s.key {
+			continue
+		}
+		other.mu.Lock()
+		ok := match(other)
+		other.mu.Unlock()
+		if ok {
+			out = append(out, other)
+		}
+	}
+	return out
+}
+
+// replaceOlder снимает воркеры, которые этот заменил: тот же номер того же
+// запуска и всё, что осталось от прошлых запусков клиента. Раньше они ждали
+// своего срока до 150 с, и сервер показывал воркеров больше, чем есть у телефона.
+func (s *workerSession) replaceOlder(run int64, number int) {
+	now := time.Now()
+	for _, old := range s.siblings(func(o *workerSession) bool {
+		switch {
+		case o.run == run:
+			return o.number == number && o.started.Before(s.started)
+		case o.run > 0:
+			return o.run < run
+		}
+		// Без номера запуска ходят старые клиенты и короткие пробы связи: их
+		// не трогаем, пока они отвечают.
+		return o.started.Before(s.started) && now.UnixMilli()-o.lastRx.Load() > 15_000
+	}) {
+		old.shut("телефон заменил этот воркер новым", false)
+	}
+}
+
+// endRun закрывает все воркеры выключенного клиента: достаточно, чтобы дошёл
+// кадр хотя бы одного из них.
+func (s *workerSession) endRun(text string) bool {
+	run, err := strconv.ParseInt(strings.TrimPrefix(text, runEndPrefix), 10, 64)
+	if err != nil || run <= 0 {
+		return false
+	}
+	markRunEnded(s.key, run)
+	list := s.siblings(func(o *workerSession) bool {
+		return o.run > 0 && o.run <= run || o.run == 0 && !o.heard.Load()
+	})
+	go func() {
+		for _, other := range list {
+			other.shut("клиент выключен", true)
+		}
+	}()
+	return true
+}
+
+type endedRun struct {
+	run int64
+	at  time.Time
+}
+
+var endedRuns = struct {
+	sync.Mutex
+	items map[string]endedRun
+}{items: map[string]endedRun{}}
+
+func markRunEnded(key string, run int64) {
+	now := time.Now()
+	endedRuns.Lock()
+	defer endedRuns.Unlock()
+	for k, e := range endedRuns.items {
+		if now.Sub(e.at) > 5*time.Minute {
+			delete(endedRuns.items, k)
+		}
+	}
+	endedRuns.items[key] = endedRun{run, now}
+}
+
+func runEnded(key string, run int64) bool {
+	endedRuns.Lock()
+	defer endedRuns.Unlock()
+	return endedRuns.items[key].run == run
+}
+
+// liveDevices — телефоны, от которых недавно что-то приходило.
+func liveDevices() map[string]bool {
+	now := time.Now()
+	workerSessions.Lock()
+	defer workerSessions.Unlock()
+	out := make(map[string]bool)
+	for s := range workerSessions.items {
+		if s.live(now) {
+			out[s.key] = true
+		}
+	}
+	return out
+}
+
+// liveWorkerCount — воркеры, которые отвечают прямо сейчас.
+func liveWorkerCount() int {
+	now := time.Now()
+	workerSessions.Lock()
+	defer workerSessions.Unlock()
+	n := 0
+	for s := range workerSessions.items {
+		if s.live(now) {
+			n++
+		}
+	}
+	return n
 }
 
 func workerProviderTitle(p string) string {
@@ -183,15 +340,20 @@ func trafficText(n int64) string {
 }
 
 type deviceWorkers struct {
-	total      int
+	total      int // живые
+	silent     int // давно молчат и скоро будут сняты
 	byProvider map[string]int
 	up, down   int64
 	ip         string
 }
 
 func (d deviceWorkers) text() string {
+	silent := ""
+	if d.silent > 0 {
+		silent = fmt.Sprintf(", ещё %d молчат", d.silent)
+	}
 	if d.total == 0 {
-		return "воркеров 0"
+		return "воркеров 0" + silent
 	}
 	order := []string{"vk", "max", "ok", "teams", "vk-own", "max-own", ""}
 	var parts []string
@@ -200,10 +362,11 @@ func (d deviceWorkers) text() string {
 			parts = append(parts, fmt.Sprintf("%s %d", workerProviderTitle(p), n))
 		}
 	}
-	return fmt.Sprintf("воркеров %d (%s)", d.total, strings.Join(parts, ", "))
+	return fmt.Sprintf("воркеров %d (%s)%s", d.total, strings.Join(parts, ", "), silent)
 }
 
 func collectDeviceWorkers() map[string]deviceWorkers {
+	now := time.Now()
 	workerSessions.Lock()
 	defer workerSessions.Unlock()
 	out := make(map[string]deviceWorkers)
@@ -215,8 +378,12 @@ func collectDeviceWorkers() map[string]deviceWorkers {
 		s.mu.Lock()
 		provider := s.provider
 		s.mu.Unlock()
-		d.total++
-		d.byProvider[provider]++
+		if s.live(now) {
+			d.total++
+			d.byProvider[provider]++
+		} else {
+			d.silent++
+		}
 		d.up += s.up.Load()
 		d.down += s.down.Load()
 		d.ip = s.ip
@@ -246,7 +413,7 @@ func runWorkerSummary(ctx context.Context) {
 		l1, _, _ := readLoadAvg()
 		log.Printf("[МОНИТОРИНГ] CPU %.0f%%, нагрузка %.2f, память %s из %s (%.0f%%), соединений %d, всего с запуска %d, туннель ↑%s ↓%s",
 			sampleCPUPercent(), l1, trafficText(int64(used)), trafficText(int64(mem)), memPct,
-			atomic.LoadInt32(&activeConns), atomic.LoadInt64(&totalConns),
+			liveWorkerCount(), atomic.LoadInt64(&totalConns),
 			trafficText(atomic.LoadInt64(&totalBytesFromClient)), trafficText(atomic.LoadInt64(&totalBytesToClient)))
 		devices := collectDeviceWorkers()
 		names := make([]string, 0, len(devices))

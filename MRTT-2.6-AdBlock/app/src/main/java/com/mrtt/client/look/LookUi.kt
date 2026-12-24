@@ -100,7 +100,7 @@ private fun rememberLookTheme(store: SettingsStore): LookTheme {
 
 /** Всё о виде приложения: фон, кнопка, праздники, своя картинка. */
 @Composable
-internal fun LookSettingsDialog(store: SettingsStore, onPreview: (Holiday) -> Unit, onClose: () -> Unit) {
+internal fun LookSettingsDialog(store: SettingsStore, onHoliday: () -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val saved by remember(context) { LookStore.flow(context) }.collectAsStateWithLifecycle()
@@ -143,7 +143,7 @@ internal fun LookSettingsDialog(store: SettingsStore, onPreview: (Holiday) -> Un
                 SettingsAction("Вернуть обычный фон") { change { it.copy(picture = false) } }
             }
             HorizontalDivider()
-            MrttToggle("Праздники сами по дате", look.holidays) { on -> change { it.copy(holidays = on) } }
+            MrttToggle("Праздничное оформление", look.holidays) { on -> change { it.copy(holidays = on) } }
             if (look.holidays) {
                 MrttToggle("Праздничный фон", look.holidayBackground) { on -> change { it.copy(holidayBackground = on) } }
                 MrttToggle("Праздничная кнопка", look.holidayButton) { on -> change { it.copy(holidayButton = on) } }
@@ -152,7 +152,8 @@ internal fun LookSettingsDialog(store: SettingsStore, onPreview: (Holiday) -> Un
                 if (look.holidayIcon == true) Text(
                     "Значок меняется, когда MRTT закрыт. На некоторых телефонах он при этом переезжает на другое место.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                SettingsAction("Какие праздники", "${Holiday.entries.size - look.holidaysOff.size} из ${Holiday.entries.size}") { holidays = true }
+                SettingsAction("Какие праздники", Holiday.byId(look.chosen)?.let { "выбран «${it.title}»" }
+                    ?: "по дате, ${Holiday.entries.size - look.holidaysOff.size} из ${Holiday.entries.size}") { holidays = true }
             }
             HorizontalDivider()
             SettingsAction("Поделиться оформлением") { sharing = true }
@@ -167,7 +168,13 @@ internal fun LookSettingsDialog(store: SettingsStore, onPreview: (Holiday) -> Un
         }
     }, confirmButton = { Button(onClick = onClose) { Text("Готово") } })
 
-    if (holidays) HolidayListDialog(look, ::change, onPreview = { holidays = false; onPreview(it) }) { holidays = false }
+    if (holidays) HolidayListDialog(look, ::change, onChoose = { holiday ->
+        change { it.choose(holiday) }
+        holidays = false
+        toast(context, if (look.holidayIcon == true) "«${holiday.title}» стоит, пока не вернёте «По дате». Значок сменится, когда свернёте MRTT"
+            else "«${holiday.title}» стоит, пока не вернёте «По дате»")
+        onHoliday()
+    }) { holidays = false }
     if (sharing) ShareLookDialog(look, rememberLookTheme(store)) { sharing = false }
     editing?.let { bitmap -> PictureEditor(bitmap, look) { editing = null } }
     received?.let { shared ->
@@ -176,9 +183,13 @@ internal fun LookSettingsDialog(store: SettingsStore, onPreview: (Holiday) -> Un
 }
 
 @Composable
-private fun HolidayListDialog(look: LookSettings, change: ((LookSettings) -> LookSettings) -> Unit, onPreview: (Holiday) -> Unit, onClose: () -> Unit) {
+private fun HolidayListDialog(look: LookSettings, change: ((LookSettings) -> LookSettings) -> Unit, onChoose: (Holiday) -> Unit, onClose: () -> Unit) {
     MrttDialog(onDismissRequest = onClose, title = { Text("Праздники", fontWeight = FontWeight.Bold) }, text = {
         Column {
+            Text(if (look.chosen.isEmpty()) "Отмеченные праздники включаются сами в свои дни. «Выбрать» ставит праздник сразу, в любой день."
+                else "Сейчас праздник выбран вручную и сам не сменится.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (look.chosen.isNotEmpty()) SettingsAction("Вернуть «По дате»") { change { it.choose(null) } }
             for (holiday in Holiday.entries) {
                 val on = holiday.id !in look.holidaysOff
                 Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(MaterialTheme.shapes.medium)
@@ -191,7 +202,7 @@ private fun HolidayListDialog(look: LookSettings, change: ((LookSettings) -> Loo
                         Text(if (holiday == Holiday.BIRTHDAY && look.birthday.isNotEmpty()) shortDate(look.birthday) else holiday.dates,
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    TextButton(onClick = { onPreview(holiday) }) { Text("Показать") }
+                    TextButton(enabled = look.chosen != holiday.id, onClick = { onChoose(holiday) }) { Text(if (look.chosen == holiday.id) "Выбран" else "Выбрать") }
                     Checkbox(on, onCheckedChange = null)
                 }
                 if (holiday == Holiday.BIRTHDAY && on) BirthdayField(look.birthday) { date -> change { it.copy(birthday = date) } }
@@ -407,23 +418,8 @@ internal fun HolidayIconQuestion(holiday: Holiday, onAnswer: (Boolean) -> Unit) 
             Text("Менять значок в праздники?", fontWeight = FontWeight.Bold)
         }
     }, text = {
-        Text("Сегодня «${holiday.title}», и значок MRTT тоже может стать праздничным. После праздника вернётся обычный. " +
+        Text("Сейчас включён праздник «${holiday.title}», и значок MRTT тоже может стать праздничным. Потом вернётся обычный. " +
             "На некоторых телефонах значок при этом переезжает на другое место или выходит из папки.")
     }, confirmButton = { Button(onClick = { onAnswer(true) }) { Text("Менять") } },
         dismissButton = { OutlinedButton(onClick = { onAnswer(false) }) { Text("Не менять") } })
-}
-
-/** Полоска поверх экрана, пока праздник показывается из настроек. */
-@Composable
-internal fun HolidayPreviewBar(holiday: Holiday, modifier: Modifier, onClose: () -> Unit) {
-    LaunchedEffect(holiday) {
-        kotlinx.coroutines.delay(20_000)
-        onClose()
-    }
-    Surface(modifier, shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh, contentColor = MaterialTheme.colorScheme.onSurface) {
-        Row(Modifier.padding(start = 16.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(holiday.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            TextButton(onClick = onClose) { Text("Закрыть") }
-        }
-    }
 }

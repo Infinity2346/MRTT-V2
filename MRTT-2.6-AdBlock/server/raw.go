@@ -1244,7 +1244,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			break
 		}
 	}
-	session := startWorkerSession(deviceID, assignedIP, clientConn.RemoteAddr(), &dlWorker.sentBytes)
+	session := startWorkerSession(deviceID, assignedIP, clientConn, dlWorker)
 	defer session.finish()
 
 	activeDevicesMu.Lock()
@@ -1274,8 +1274,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		// Клиент снимает молчащий поток не позже чем через 60 с и заводит
 		// новый. Если у устройства есть живые потоки, ждать 150 с незачем:
 		// брошенная сессия только завышала «Активных» и занимала память.
-		replacedTimeout     = 75 * time.Second
-		readTimeout         = 20 * time.Second
+		replacedTimeout = 50 * time.Second
+		// Ответ с конфигом не дошёл: телефон бросил этот relay и воркером его
+		// не считает. Живой клиент представляется сразу после конфига, а
+		// keepalive шлёт не реже раза в 20 с.
+		neverUsedTimeout    = 25 * time.Second
+		readTimeout         = 10 * time.Second
 		readDeadlineRefresh = 5 * time.Second
 	)
 	// acceptable: пакет телефона с его собственным адресом и разрешённой целью.
@@ -1332,6 +1336,10 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 					return
 				}
 				silence := time.Since(lastActivity)
+				if !session.heard.Load() && silence > neverUsedTimeout && router.hasFreshPeer(assignedIP, dlWorker, time.Now()) {
+					session.setReason("конфиг не дошёл до телефона, воркер не начал работу")
+					return
+				}
 				if silence > idleTimeout || silence > replacedTimeout && router.hasFreshPeer(assignedIP, dlWorker, time.Now()) {
 					session.setReason(fmt.Sprintf("клиент молчал %d с (relay умер, сон телефона или смена сети)", int(silence.Seconds())))
 					return
@@ -1353,6 +1361,9 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		// IPv4-пакета всегда 0x45 (версия 4, IHL 5) и никогда не 0xFF, так
 		// что разбор по первому байту безопасен для любой длины.
 		if nn > 0 && (*b)[0] == 0xFF {
+			if !session.heard.Load() {
+				session.heard.Store(true)
+			}
 			answerKeepalive(clientConn, nn) // keepalive
 			continue
 		}
@@ -1366,6 +1377,19 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			// Срок не снимаем: каждая запись на этом соединении (downlink,
 			// ответ keepalive) ставит свой, а снятие отменяло бы срок уже
 			// идущей записи потока downlink.
+			continue
+		}
+		// Всё, кроме повтора запроса, шлёт только телефон, получивший конфиг.
+		if !session.heard.Load() {
+			session.heard.Store(true)
+		}
+		if nn < 64 && bytes.HasPrefix((*b)[:nn], []byte(runEndPrefix)) {
+			if session.endRun(string((*b)[:nn])) {
+				session.setReason("клиент выключен")
+				_ = clientConn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+				_, _ = clientConn.Write([]byte("RAW_DISCONNECTED"))
+				return
+			}
 			continue
 		}
 		if nn < 64 && bytes.HasPrefix((*b)[:nn], []byte(workerInfoPrefix)) {

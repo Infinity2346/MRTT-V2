@@ -48,6 +48,7 @@ internal class TurnBindingConfig private constructor(
         nativeLibraryDir: String,
         alternates: List<TurnBindingConfig> = emptyList(),
         mode: String = provider,
+        pinned: Boolean = false,
     ) {
         environment["MRTT_BINDING_PROVIDER"] = provider
         environment["MRTT_BINDING_URL"] = endpoint
@@ -61,6 +62,7 @@ internal class TurnBindingConfig private constructor(
         if (others.isNotEmpty() && isMultiProvider(mode)) {
             environment[if (mode == PROVIDER_ALL) "MRTT_BINDING_ALL" else "MRTT_BINDING_BOTH"] = "1"
         }
+        if (pinned) environment["MRTT_BINDING_PINNED"] = "1"
         if (pin.isNotEmpty()) environment["MRTT_BINDING_PIN"] = pin
         if (relayUrl.isNotEmpty()) environment["MRTT_BINDING_RELAY_URL"] = relayUrl
         if (beaconUrl.isNotEmpty() && beaconKey.isNotEmpty()) {
@@ -355,6 +357,12 @@ internal fun keepKnownService(incoming: String, saved: String): String {
     return next.toString()
 }
 
+/** Выбор телефона [mode] отличается от последнего известного сервиса сервера. */
+internal fun serviceChosenOnPhone(mode: String, serverAccess: String): Boolean {
+    val server = runCatching { JSONObject(serverAccess).optString("prov") }.getOrDefault("")
+    return isTransportProvider(server) && server != mode
+}
+
 /** An explicit own-account choice must survive server-access refreshes. */
 internal fun shouldAdoptServerProvider(options: ProfileTurnBindings?): Boolean =
     options == null || options.serverSelected
@@ -430,6 +438,12 @@ internal class TurnBindings(context: Context) {
             }
         }
         return if (requested == "max" && PersonalMax(app).group() == null) ownMax(profileId, peer) else null
+    }
+
+    /** На телефоне выбран не тот сервис, что на сервере: ядро не должно переходить за сервером само. */
+    suspend fun isPinned(profileId: String, mode: String): Boolean {
+        val access = runCatching { profiles.getProfileOnce(profileId)?.serverAccess.orEmpty() }.getOrDefault("")
+        return serviceChosenOnPhone(mode, access)
     }
 
     /**

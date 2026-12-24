@@ -153,7 +153,7 @@ internal object LookShare {
         }
         shared.picture?.let { LookPicture.write(context, it) }
         LookStore.update(context) {
-            shared.look.copy(birthday = it.birthday, holidayIcon = it.holidayIcon, pictureVersion = System.currentTimeMillis())
+            shared.look.copy(chosen = it.chosen, birthday = it.birthday, holidayIcon = it.holidayIcon, pictureVersion = System.currentTimeMillis())
         }
         setTheme(store, shared.theme)
     }

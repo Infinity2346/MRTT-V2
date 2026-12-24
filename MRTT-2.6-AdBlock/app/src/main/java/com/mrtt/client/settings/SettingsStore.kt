@@ -535,8 +535,7 @@ class SettingsStore(context: Context) {
         val srtp: String = "auto",
         val turn: String = TURN_TRANSPORT_UDP,
         val workers: Int = 9,
-        val vkWorkers: Int? = null,
-        val maxWorkers: Int? = null,
+        val savedWorkers: Int? = null,
         val preferredProvider: String? = null,
     )
 
@@ -598,8 +597,7 @@ class SettingsStore(context: Context) {
         TransportScreenState(profileId, endpoint, readSrtpMode(prefs),
             prefs[TURN_TRANSPORT]?.let(::normalizeTurnTransport)
                 ?: if (prefs[TURN_TCP_ENABLED] ?: false) TURN_TRANSPORT_TCP else TURN_TRANSPORT_UDP,
-            prefs[WORKERS_PER_HASH] ?: 9, prefs[transportWorkersKey(profileId, "vk")],
-            prefs[transportWorkersKey(profileId, "max")], prefs[transportProviderKey(profileId)])
+            prefs[WORKERS_PER_HASH] ?: 9, savedWorkers(prefs, profileId), prefs[transportProviderKey(profileId)])
     }
     val turnHosts: Flow<String> = dataStore.data.map { it[TURN_HOSTS] ?: "" }
     val sni: Flow<String> = dataStore.data.map { it[SNI] ?: "" }
@@ -1026,20 +1024,22 @@ class SettingsStore(context: Context) {
         dataStore.edit { it[stringPreferencesKey("domain_dns_rules")] = raw.trim() }
     }
 
-    internal fun transportWorkers(profileId: String, provider: String): Flow<Int?> = dataStore.data.map { prefs ->
-        val other = if (provider == "max") "vk" else "max"
-        prefs[transportWorkersKey(profileId, provider)]
-            ?: prefs[transportWorkersKey(profileId, other)]
-    }
+    /**
+     * Число воркеров профиля — одно на все сервисы. Раньше у OK и у режимов из нескольких
+     * сервисов оставался свой старый ключ: на экране стояло 30, а запускалось 100.
+     */
+    private fun savedWorkers(prefs: androidx.datastore.preferences.core.Preferences, profileId: String): Int? =
+        prefs[transportWorkersKey(profileId, "vk")] ?: prefs[transportWorkersKey(profileId, "max")]
 
-    internal suspend fun saveTransportWorkers(profileId: String, provider: String, workers: Int) {
+    internal fun transportWorkers(profileId: String): Flow<Int?> = dataStore.data.map { savedWorkers(it, profileId) }
+
+    internal suspend fun saveTransportWorkers(profileId: String, workers: Int) {
         val clamped = workers.coerceIn(1, 100)
         dataStore.edit { prefs ->
-            prefs[transportWorkersKey(profileId, provider)] = clamped
-            // Preserve the user's chosen worker count across VK <-> MAX switches
-            // so switching providers never resets workers back to 9.
+            // Ключи VK и MAX остаются оба: их читают прежние сборки.
             prefs[transportWorkersKey(profileId, "vk")] = clamped
             prefs[transportWorkersKey(profileId, "max")] = clamped
+            for (old in listOf("ok", PROVIDER_BOTH, PROVIDER_ALL)) prefs.remove(transportWorkersKey(profileId, old))
             prefs[WORKERS_PER_HASH] = clamped
         }
     }

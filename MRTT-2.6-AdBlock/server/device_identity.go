@@ -293,12 +293,12 @@ func adminDeviceViewLocked(id string, dev *ClientDevice, online bool) adminDevic
 func subscriptionDeviceViewsLocked(digests []string) []adminDeviceView {
 	views := make([]adminDeviceView, 0, len(digests))
 	known := make(map[string]adminDeviceView, len(digests))
-	activeDevicesMu.Lock()
+	live := liveDevices()
 	for id, dev := range db.Devices {
 		if dev == nil || dev.SubscriptionDeviceID == "" {
 			continue
 		}
-		view := adminDeviceViewLocked(dev.SubscriptionDeviceID, dev, activeDevices[id] > 0)
+		view := adminDeviceViewLocked(dev.SubscriptionDeviceID, dev, live[id])
 		if previous, seen := known[view.ID]; seen {
 			view.Online = view.Online || previous.Online
 			if view.Name == "" || previous.Name != "" && previous.LastSeen > view.LastSeen {
@@ -308,7 +308,6 @@ func subscriptionDeviceViewsLocked(digests []string) []adminDeviceView {
 		}
 		known[view.ID] = view
 	}
-	activeDevicesMu.Unlock()
 	for _, id := range digests {
 		if view, ok := known[id]; ok {
 			views = append(views, view)

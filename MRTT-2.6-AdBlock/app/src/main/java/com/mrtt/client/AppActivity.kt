@@ -12,7 +12,6 @@ import com.mrtt.client.ui.LocalNavBarBottomReserve
 import com.mrtt.client.ui.AppWindowLayout
 import com.mrtt.client.ui.FoldSplit
 import com.mrtt.client.ui.HolidayIconQuestion
-import com.mrtt.client.ui.HolidayPreviewBar
 import com.mrtt.client.ui.LocalWindowFold
 import com.mrtt.client.ui.NavigationSideRail
 import com.mrtt.client.ui.RailItem
@@ -422,12 +421,9 @@ fun MainScreen(
     }
     val connecting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
     val savedLook by remember(context) { LookStore.flow(context) }.collectAsStateWithLifecycle()
-    val holidayPreview by LookStore.preview.collectAsStateWithLifecycle()
     val today = rememberLocalTime().toLocalDate()
-    val look = (savedLook ?: LookSettings()).let {
-        if (holidayPreview != null) it.copy(holidayBackground = true, holidayButton = true) else it
-    }
-    val holiday = holidayPreview ?: look.holidayOn(today)
+    val look = savedLook ?: LookSettings()
+    val holiday = look.holidayOn(today)
     val lookPicture = rememberLookPicture(look)
     val activeProfile = profileList?.let { list -> list.profiles.firstOrNull { it.id == list.active } }
     // Страны для флагов: вход узнаём по адресу, выход каскада — после подключения.
@@ -756,10 +752,12 @@ fun MainScreen(
         }
         if (layout.rail) NavigationSideRail(
             activeNavItems.map { item ->
-                RailItem(item.label, if (item.id == selectedTab) item.selectedIcon else item.unselectedIcon, item.id == selectedTab,
+                RailItem(item.label, item.unselectedIcon, item.selectedIcon, item.id == selectedTab,
                     if (item.id == 4) unreadErrors else 0) { openTab(item.id) }
             },
-            Modifier.align(Alignment.CenterStart)
+            backdrop = appBackdrop,
+            onHover = { view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) },
+            modifier = Modifier.align(Alignment.CenterStart)
                 .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Start + WindowInsetsSides.Vertical)),
         )
         if (!layout.rail && !layout.tiny && !keyboardOpen) ProxyNavigationBar(
@@ -777,10 +775,6 @@ fun MainScreen(
             modifier = Modifier.align(Alignment.BottomCenter),
         )
 
-        holidayPreview?.let { shown ->
-            HolidayPreviewBar(shown, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp)) { LookStore.preview.value = null }
-        }
-
         MissingAppsGlassOverlay(
             message = missingAppsMessage,
             backdrop = appBackdrop,
@@ -793,13 +787,12 @@ fun MainScreen(
         )
     }
 
-    if (showQuickSettings) MrttQuickSettings(settingsStore, themeMode, onThemeChange, onPreview = {
+    if (showQuickSettings) MrttQuickSettings(settingsStore, themeMode, onThemeChange, onHoliday = {
         showQuickSettings = false
         selectedTab = 0
-        LookStore.preview.value = it
     }) { showQuickSettings = false }
     receivedLook?.let { ReceivedLookDialog(it, settingsStore) { receivedLook = null } }
-    if (holiday != null && holidayPreview == null && savedLook?.holidayIcon == null && tab == 0 && !layout.tiny &&
+    if (holiday != null && savedLook?.holidayIcon == null && tab == 0 && !layout.tiny &&
         !showQuickSettings && receivedLook == null && !connecting) {
         HolidayIconQuestion(holiday) { answer -> LookStore.update(context) { it.copy(holidayIcon = answer) } }
     }

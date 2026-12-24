@@ -354,6 +354,12 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 
+		// Начатый вход в сервис доводим до конца, даже если клиент не дождался: его
+		// повтор получит готовый ответ. Раньше обрыв запроса отменял вход в MAX, и
+		// каждая попытка начинала его заново.
+		leaseCtx, leaseCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		defer leaseCancel()
+
 		errAccountBusy := errors.New("account busy")
 		tryGrantLease := func(g bindingGrant, key string, callSession string) (bindingLease, string, int, error) {
 			gSocket := registry.Sockets[g.Provider]
@@ -377,7 +383,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					}
 					accountMu.Unlock()
 				}()
-				l, lErr := requestBindingLease(r.Context(), gSocket, g)
+				l, lErr := requestBindingLease(leaseCtx, gSocket, g)
 				if lErr == nil && !validBindingLease(l, g) {
 					lErr = errBadLease
 				}
@@ -426,7 +432,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					providerGrant.callSession = accID + ":" + key
 				}
 				leaseStarted := time.Now()
-				l, lErr := accountProvider.lease(r.Context(), providerGrant)
+				l, lErr := accountProvider.lease(leaseCtx, providerGrant)
 
 				accountMu.Lock()
 				if inFlight[accKey]--; inFlight[accKey] == 0 {

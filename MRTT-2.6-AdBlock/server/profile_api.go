@@ -173,12 +173,12 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 	deviceID = rawDeviceKeyLocked(deviceID, password, false, entry)
 
 	activeCount := 0
-	activeDevicesMu.Lock()
+	live := liveDevices()
 	if len(entry.DeviceIDs) == 0 && entry.DeviceID != "" {
 		if entry.DeviceID == deviceID {
 			isCurrentBound = true
 		}
-		if count := activeDevices[entry.DeviceID]; count > 0 {
+		if live[entry.DeviceID] {
 			activeCount = 1
 		}
 	} else {
@@ -186,12 +186,11 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 			if id == deviceID {
 				isCurrentBound = true
 			}
-			if count := activeDevices[id]; count > 0 {
+			if live[id] {
 				activeCount++
 			}
 		}
 	}
-	activeDevicesMu.Unlock()
 
 	resp := map[string]interface{}{
 		"max_devices":      maxDevs,

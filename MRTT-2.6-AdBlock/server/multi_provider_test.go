@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type multiFixture struct {
@@ -207,8 +208,9 @@ func TestBeaconPoolSurvivesBrokenService(t *testing.T) {
 
 func TestWorkerSessionLogText(t *testing.T) {
 	noteTurnHosts("max", []string{"turn:10.9.8.7:3478?transport=udp"})
-	var down atomic.Int64
-	s := startWorkerSession("raw:0123456789abcdef", "10.77.0.2", &net.UDPAddr{IP: net.IPv4(10, 9, 8, 7), Port: 5000}, &down)
+	worker := &downlinkWorker{}
+	worker.noteRx(time.Now())
+	s := startWorkerSession("raw:0123456789abcdef", "10.77.0.2", workerTestConn{addr: &net.UDPAddr{IP: net.IPv4(10, 9, 8, 7), Port: 5000}}, worker)
 	if s.provider != "max" {
 		t.Fatalf("сервис по relay: %q", s.provider)
 	}

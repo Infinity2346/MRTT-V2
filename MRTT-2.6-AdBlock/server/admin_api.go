@@ -178,16 +178,15 @@ func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
 		}
 	}
 
-	activeDevicesMu.Lock()
+	live := liveDevices()
 	active := 0
 	devices := make([]adminDeviceView, 0, len(deviceIDs))
 	for _, id := range deviceIDs {
-		if activeDevices[id] > 0 {
+		if live[id] {
 			active++
 		}
-		devices = append(devices, adminDeviceViewLocked(id, db.Devices[id], activeDevices[id] > 0))
+		devices = append(devices, adminDeviceViewLocked(id, db.Devices[id], live[id]))
 	}
-	activeDevicesMu.Unlock()
 
 	return adminPasswordView{
 		Password:          pass,

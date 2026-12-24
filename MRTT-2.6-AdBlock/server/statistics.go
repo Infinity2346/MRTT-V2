@@ -127,7 +127,7 @@ func statsLoop(ctx context.Context, configDir string) {
 		case <-ticker.C:
 			fromC := atomic.LoadInt64(&totalBytesFromClient)
 			toC := atomic.LoadInt64(&totalBytesToClient)
-			active := atomic.LoadInt32(&activeConns)
+			active := liveWorkerCount()
 			total := atomic.LoadInt64(&totalConns)
 			uptime := time.Since(serverStartTime)
 

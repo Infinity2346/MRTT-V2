@@ -24,6 +24,8 @@ internal data class LookSettings(
     /** null — ещё не спрашивали: на некоторых рабочих столах значок при смене переставляется. */
     val holidayIcon: Boolean? = null,
     val holidaysOff: Set<String> = emptySet(),
+    /** Праздник, выбранный вручную: стоит в любой день, пока не вернут «по дате». Пусто — по дате. */
+    val chosen: String = "",
     val birthday: String = "",
     val picture: Boolean = false,
     val pictureDim: Float = .45f,
@@ -34,9 +36,16 @@ internal data class LookSettings(
     val pictureVersion: Long = 0L,
 ) {
     fun holidayOn(day: LocalDate = LocalDate.now()): Holiday? =
-        if (holidays) Holiday.at(day, holidaysOff, birthday) else null
+        if (holidays) Holiday.byId(chosen) ?: Holiday.at(day, holidaysOff, birthday) else null
 
-    /** full = false — для друга: без дня рождения и без ответа о значке. */
+    /** Выбрать праздник вручную. Если фон и кнопка были выключены, включаем: иначе выбора не видно. */
+    fun choose(holiday: Holiday?): LookSettings = when {
+        holiday == null -> copy(chosen = "")
+        holidayBackground || holidayButton -> copy(chosen = holiday.id, holidays = true)
+        else -> copy(chosen = holiday.id, holidays = true, holidayBackground = true, holidayButton = true)
+    }
+
+    /** full = false — для друга: без дня рождения, выбранного праздника и ответа о значке. */
     fun toJson(full: Boolean): JSONObject = JSONObject()
         .put("time", timeOfDay).put("speed", liveSpeed).put("service", serviceColor).put("planet", planet)
         .put("holidays", holidays).put("hBack", holidayBackground).put("hButton", holidayButton)
@@ -46,7 +55,7 @@ internal data class LookSettings(
         .apply {
             if (full) {
                 holidayIcon?.let { put("hIcon", it) }
-                put("birthday", birthday).put("version", pictureVersion)
+                put("chosen", chosen).put("birthday", birthday).put("version", pictureVersion)
             }
         }
 
@@ -73,6 +82,7 @@ internal data class LookSettings(
                 holidaysOff = json.optJSONArray("off")?.let { list ->
                     (0 until minOf(list.length(), 32)).mapNotNull { Holiday.byId(list.optString(it))?.id }.toSet()
                 } ?: base.holidaysOff,
+                chosen = if (full) Holiday.byId(json.optString("chosen"))?.id.orEmpty() else base.chosen,
                 birthday = if (full) json.optString("birthday") else base.birthday,
                 picture = flag("picture", base.picture),
                 pictureDim = part("dim", base.pictureDim),
@@ -95,9 +105,6 @@ internal object LookStore {
     private const val PREFS = "mrtt_look"
     private const val KEY = "look"
     private val state = MutableStateFlow<LookSettings?>(null)
-
-    /** Праздник, который попросили показать в настройках. */
-    val preview = MutableStateFlow<Holiday?>(null)
 
     fun flow(context: Context): StateFlow<LookSettings?> {
         get(context)

@@ -41,7 +41,9 @@ func isWrapHello(packet []byte) bool {
 
 func isRawGreeting(packet []byte) bool {
 	return bytes.Equal(packet, []byte("PING")) || bytes.HasPrefix(packet, []byte("GETCONF_RAW:")) ||
-		bytes.HasPrefix(packet, []byte("AUTH:"))
+		bytes.HasPrefix(packet, []byte("AUTH:")) ||
+		// Запрос кредов в обход HTTPS: без него запасной путь молчал.
+		bytes.HasPrefix(packet, []byte("BINDING:"))
 }
 
 // The hello is authenticated by the profile key. The server commits to the

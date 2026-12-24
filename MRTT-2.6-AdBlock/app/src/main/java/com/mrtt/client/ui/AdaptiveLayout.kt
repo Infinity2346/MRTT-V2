@@ -2,7 +2,6 @@ package com.mrtt.client.ui
 
 import android.app.Activity
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -16,10 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,17 +29,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -135,38 +130,47 @@ internal fun ReadableWidth(max: Dp = AppWindowLayout.MAX_CONTENT, content: @Comp
     }
 }
 
-internal data class RailItem(val label: String, val icon: ImageVector, val selected: Boolean, val badge: Int, val onClick: () -> Unit)
+internal data class RailItem(val label: String, val icon: ImageVector, val selectedIcon: ImageVector, val selected: Boolean, val badge: Int, val onClick: () -> Unit)
 
-/** Меню сбоку. На низком экране подписи прячутся, а если не хватает и этого, меню прокручивается. */
+/** Меню сбоку: то же жидкое стекло и то же перетаскивание, что у нижнего. На низком экране подписи прячутся. */
 @Composable
-internal fun NavigationSideRail(items: List<RailItem>, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(26.dp)
+internal fun NavigationSideRail(items: List<RailItem>, backdrop: LiquidBackdrop, onHover: () -> Unit, modifier: Modifier = Modifier) {
+    if (items.isEmpty()) return
     BoxWithConstraints(modifier.width(AppWindowLayout.RAIL_WIDTH).fillMaxHeight().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-        val cell = ((maxHeight - 8.dp) / items.size.coerceAtLeast(1)).coerceIn(38.dp, 66.dp)
-        // На низком экране строки чуть ниже, зато видны все разделы: спрятанный за прокруткой никто не найдёт.
+        // Видны все разделы: спрятанный за прокруткой никто не найдёт.
+        val cell = ((maxHeight - 8.dp) / items.size).coerceIn(12.dp, 66.dp)
         val labels = cell >= 54.dp
-        Column(Modifier.width(72.dp).mrttGlass(shape).clip(shape).verticalScroll(rememberScrollState()).padding(4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            for (item in items) {
-                val color = if (item.selected) colors.primary else colors.onSurfaceVariant
+        LiquidFloatingRail(
+            selectedIndex = items.indexOfFirst { it.selected }.coerceAtLeast(0),
+            tabsCount = items.size,
+            cell = cell,
+            backdrop = backdrop,
+            onSelected = { items.getOrNull(it)?.onClick?.invoke() },
+            onHoverTabChanged = { onHover() },
+        ) { activateTab ->
+            val active = LocalLiquidTabActive.current
+            val color = LocalContentColor.current
+            val scale = LocalLiquidTabScale.current
+            items.forEachIndexed { index, item ->
                 Column(
-                    Modifier.fillMaxWidth().height(cell).clip(RoundedCornerShape(20.dp))
-                        .background(if (item.selected) colors.primary.copy(alpha = .14f) else androidx.compose.ui.graphics.Color.Transparent)
-                        .clickable(role = Role.Tab, onClickLabel = item.label, onClick = item.onClick)
-                        .semantics(mergeDescendants = true) { selected = item.selected },
+                    Modifier.liquidTabItem(item.selected) { activateTab(index) }.fillMaxWidth().height(cell)
+                        .graphicsLayer {
+                            scaleX = scale()
+                            scaleY = scale()
+                        },
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Box {
-                        Icon(item.icon, if (labels) null else item.label, Modifier.size(22.dp), tint = color)
+                        Icon(if (active) item.selectedIcon else item.icon, if (labels) null else item.label,
+                            Modifier.size(minOf(22.dp, cell - 4.dp)), tint = color)
                         if (item.badge > 0) Box(Modifier.align(Alignment.TopEnd).size(8.dp)
-                            .background(colors.error, androidx.compose.foundation.shape.CircleShape))
+                            .background(MaterialTheme.colorScheme.error, CircleShape))
                     }
                     // Подпись не растёт вместе с крупным шрифтом телефона: иначе она не влезет в меню.
                     if (labels) Text(item.label, Modifier.padding(top = 3.dp), color = color, maxLines = 1, softWrap = false,
                         overflow = TextOverflow.Clip, textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = with(LocalDensity.current) { 10.dp.toSp() }, lineHeight = 13.sp),
-                        fontWeight = if (item.selected) FontWeight.SemiBold else FontWeight.Medium)
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
                 }
             }
         }

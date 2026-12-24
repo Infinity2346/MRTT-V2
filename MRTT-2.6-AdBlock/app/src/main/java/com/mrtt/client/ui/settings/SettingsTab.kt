@@ -325,15 +325,14 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
 
             TransportNetworkOptions(store, enabled)
             key(profileId, provider, serverSelected, teams) {
-                val savedWorkers = if (provider == "max") state.maxWorkers else state.vkWorkers
                 val limit = when {
                     provider == "max" -> PersonalMax.MAX_WORKERS
                     teams -> SettingsStore.TEAMS_MAX_WORKERS
                     else -> SettingsStore.VK_ACCOUNT_MAX_WORKERS
                 }
-                val shown = (savedWorkers ?: workers).let { if (teams) SettingsStore.teamsWorkers(it) else it }
+                val shown = (state.savedWorkers ?: workers).let { if (teams) SettingsStore.teamsWorkers(it) else it }
                 WorkerControls(shown, limit, enabled, step = if (teams) SettingsStore.WORKERS_PER_VK_GROUP else 1) { target ->
-                    scope.launch { store.saveTransportWorkers(profileId, provider, target) }
+                    scope.launch { store.saveTransportWorkers(profileId, target) }
                 }
             }
 
@@ -562,7 +561,7 @@ private fun DnsChoice(title: String, preset: String, custom: String, enabled: Bo
 }
 
 @Composable
-internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeChange: (String) -> Unit, onPreview: (Holiday) -> Unit, onClose: () -> Unit) {
+internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeChange: (String) -> Unit, onHoliday: () -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val phishing by store.phishingWarnings.collectAsStateWithLifecycle(initialValue = true)
@@ -607,7 +606,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             SettingsAction("Проект на GitHub") { openMRTTPage(context, PROJECT_URL) }
         }
     }, confirmButton = {})
-    if (showLook) LookSettingsDialog(store, onPreview = { showLook = false; onPreview(it) }) { showLook = false }
+    if (showLook) LookSettingsDialog(store, onHoliday = { showLook = false; onHoliday() }) { showLook = false }
     if (showClosed) MrttDialog(onDismissRequest = { showClosed = false }, title = { Text("Закрытые подделки") }, text = {
         Column {
             if (closedSites.isNullOrEmpty()) Text("Закрытых сайтов нет.")

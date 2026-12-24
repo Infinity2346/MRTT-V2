@@ -207,4 +207,13 @@ class ProfileTurnBindingsTest {
         assertNull(single["MRTT_BINDING_BOTH"])
         assertThrows(IllegalArgumentException::class.java) { ProfileTurnBindings("all", grants.take(2)) }
     }
+
+    @Test
+    fun phoneChoiceIsPinnedOnlyWhenItDiffersFromServer() {
+        assertTrue(serviceChosenOnPhone("vk", """{"prov":"ok","bound":["vk","ok"]}"""))
+        assertTrue(serviceChosenOnPhone("vk", """{"prov":"both"}"""))
+        assertFalse(serviceChosenOnPhone("ok", """{"prov":"ok"}"""))
+        assertFalse(serviceChosenOnPhone("ok", """{"bound":["vk","ok"]}"""))
+        assertFalse(serviceChosenOnPhone("ok", ""))
+    }
 }

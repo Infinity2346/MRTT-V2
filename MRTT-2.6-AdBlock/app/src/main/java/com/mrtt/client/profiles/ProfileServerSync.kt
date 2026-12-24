@@ -111,14 +111,14 @@ internal object ProfileServerSync {
     }
 
     /** Разовая сверка перед подключением. */
-    suspend fun syncProfileById(context: Context, profileId: String, timeoutMs: Long = 1_800L): Boolean {
+    suspend fun syncProfileById(context: Context, profileId: String, timeoutMs: Long = 1_800L, reconnect: Boolean = true): Boolean {
         if (profileId.isBlank()) return false
         val app = context.applicationContext
         val profile = runCatching { ProfilesStore(app).getProfileOnce(profileId) }.getOrNull() ?: return false
         val target = endpoint(profile) ?: return false
         return withContext(Dispatchers.IO) {
             val state = withTimeoutOrNull(timeoutMs) { attempt { request(target, "", "") } } ?: return@withContext false
-            attempt { adopt(app, profileId, state) } ?: false
+            attempt { adopt(app, profileId, state, reconnect) } ?: false
         }
     }
 
@@ -136,10 +136,10 @@ internal object ProfileServerSync {
         }.awaitAll()
     }
 
-    private suspend fun adopt(context: Context, profileId: String, state: ServiceState): Boolean {
+    private suspend fun adopt(context: Context, profileId: String, state: ServiceState, reconnect: Boolean = true): Boolean {
         if (state.provider.isEmpty() && state.bound.isEmpty()) return false
         val changed = TurnBindings(context).syncFromServer(profileId, state.provider, state.bound)
-        if (changed) TunnelManager.onProfileProviderSynced(context, profileId, state.provider.ifEmpty { state.bound.first() })
+        if (changed && reconnect) TunnelManager.onProfileProviderSynced(context, profileId, state.provider.ifEmpty { state.bound.first() })
         return changed
     }
 

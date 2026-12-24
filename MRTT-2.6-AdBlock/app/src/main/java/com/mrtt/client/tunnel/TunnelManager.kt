@@ -460,9 +460,14 @@ object TunnelManager {
                     }
                 }
                 if (params.profileId.isNotBlank()) {
-                    // Быстрая синхронизация актуального провайдера VK/MAX с сервера перед стартом
-                    // (таймаут 1.8 с — не задерживает подключение при работе через MDTT).
-                    runCatching { ProfileServerSync.syncProfileById(appContext, params.profileId, timeoutMs = 1_800L) }
+                    // Сервис конфига перед стартом. Если он уже известен, долго не ждём: о смене
+                    // сервер сообщит и по туннелю, сразу после подключения.
+                    runCatching {
+                        val known = ProfilesStore(appContext).getProfileOnce(params.profileId)?.serverAccess.orEmpty()
+                        ProfileServerSync.syncProfileById(appContext, params.profileId,
+                            timeoutMs = if (serverAccessBoundProviders(known).isNullOrEmpty()) 1_800L else 500L,
+                            reconnect = false)
+                    }
                 }
                 val binding = try {
                     withContext(Dispatchers.IO) { TurnBindings(appContext).forProfile(params.profileId, params.peer) }
@@ -536,7 +541,7 @@ object TunnelManager {
                     else -> PIPELINE_BINDING_STEP_TIMEOUT_MS
                 }
                 teamsActive = teamsMode
-                val requestedWorkers = SettingsStore(appContext).transportWorkers(params.profileId, provider).first() ?: params.workersPerHash
+                val requestedWorkers = SettingsStore(appContext).transportWorkers(params.profileId).first() ?: params.workersPerHash
                 val totalWorkers = binding?.workerCount(requestedWorkers)
                     ?: if (teamsMode) SettingsStore.teamsWorkers(requestedWorkers)
                     else requestedWorkers.coerceIn(1, if (personalMax) PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
@@ -869,6 +874,7 @@ object TunnelManager {
                         context.applicationInfo.nativeLibraryDir,
                         alternates,
                         mode = selectedProvider,
+                        pinned = tb.isPinned(params.profileId, selectedProvider),
                     )
                     if (binding.hasDnsTunnel) SettingsStore(context).mdttResolvers().takeIf(String::isNotBlank)
                         ?.let { env["MRTT_DNS_TUNNEL_RESOLVERS"] = it }
@@ -1275,7 +1281,7 @@ object TunnelManager {
                                             2,
                                             false,
                                         )
-                                        start(ctx, active, isSwitching = true)
+                                        restartTransport("смена сервиса", force = true)
                                     }
                                 }.onFailure { err ->
                                     if (err is kotlinx.coroutines.CancellationException) throw err
@@ -2415,7 +2421,7 @@ object TunnelManager {
                 2,
                 false,
             )
-            start(context.applicationContext, active, isSwitching = true)
+            restartTransport("смена сервиса", force = true)
         }
     }
 

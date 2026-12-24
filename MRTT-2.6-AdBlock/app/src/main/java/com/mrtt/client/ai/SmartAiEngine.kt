@@ -860,7 +860,7 @@ object SmartAiEngine {
                 }
             }
             "workers" -> if (snap.previousWorkers > 0) {
-                settingsStore.saveTransportWorkers("default", "vk", snap.previousWorkers)
+                settingsStore.saveTransportWorkers(settingsStore.currentProfileId.first(), snap.previousWorkers)
             }
             "adblock" -> if (snap.previousAdBlockMaster >= 0) {
                 AdBlock(context.filesDir).change(enabled = snap.previousAdBlockMaster == 1)
@@ -1097,7 +1097,8 @@ object SmartAiEngine {
             }
             AiProposalKind.WORKERS_COUNT -> {
                 val settingsStore = SettingsStore(context.applicationContext)
-                val prev = runCatching { settingsStore.workersPerHash.first() }.getOrDefault(9)
+                val profileId = settingsStore.currentProfileId.first()
+                val prev = settingsStore.transportWorkers(profileId).first() ?: settingsStore.workersPerHash.first()
                 val target = proposal.intParam.coerceIn(1, 100)
                 pushSnapshot(
                     AiRollbackSnapshot(
@@ -1107,7 +1108,7 @@ object SmartAiEngine {
                         reason = "Воркеры: $prev -> $target",
                     )
                 )
-                settingsStore.saveTransportWorkers("default", "vk", target)
+                settingsStore.saveTransportWorkers(profileId, target)
                 appendLog(AiLogCategory.SYSTEM, "", "Изменено число воркеров MRTT: $prev -> $target", "Можно откатить")
                 "Установлено воркеров: $target (переподключите туннель для применения)"
             }

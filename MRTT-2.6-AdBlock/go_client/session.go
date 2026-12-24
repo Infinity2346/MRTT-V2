@@ -494,6 +494,14 @@ func RunSession(
 		ip, dnsCSV, mtu, rule, err := requestRawConfigBeside(activeConn, deviceID, password, wantsRouting,
 			func() bool { return stats.ActiveConnections.Load() > 0 })
 		if err != nil {
+			// Сервер мог ответить и уже записать воркер, а ответ потерялся:
+			// без прощания он держал бы его ещё больше минуты.
+			if !errors.Is(err, errRawWorkerLimit) && !strings.Contains(err.Error(), "FATAL_AUTH") {
+				if !stopConn() {
+					<-deadlineApplied
+				}
+				closeRawWorker(activeConn, deviceID)
+			}
 			return false, err
 		}
 		if ip == "" {
@@ -565,9 +573,13 @@ func RunSession(
 			creds.CallSlot, int(time.Since(sessionStarted).Seconds()),
 			stats.noteWorker(creds.Service, -1, stats.ActiveConnections.Load()-1))
 	}()
+	workerInfo := fmt.Sprintf("WORKERINFO:%d|%s|%d", sessionID, creds.Service, creds.CallSlot)
+	if clientRun > 0 {
+		workerInfo += fmt.Sprintf("|%d", clientRun)
+	}
 	if tp.RawMode {
 		// Сервер прежних сборок этот кадр пропускает: он не похож на IPv4-пакет.
-		frames := []string{fmt.Sprintf("WORKERINFO:%d|%s|%d", sessionID, creds.Service, creds.CallSlot)}
+		frames := []string{workerInfo}
 		frames = append(frames, frames[0], stripeHello)
 		if deviceInfo != "" {
 			frames = append(frames, "DEVICEINFO:"+deviceInfo)
@@ -627,6 +639,9 @@ func RunSession(
 		planner := newLivenessPlanner(liveness, time.Now())
 		// Приветствие раздачи могло потеряться: повторяем вместе с keepalive.
 		stripeHellos := 3
+		// По этому кадру сервер снимает старый воркер с тем же номером, поэтому
+		// он тоже повторяется.
+		workerInfos := 2
 
 		for {
 			select {
@@ -650,6 +665,10 @@ func RunSession(
 				if tp.RawMode && stripeHellos > 0 && !slot.stripe.ready.Load() {
 					stripeHellos--
 					control(stripeHello)
+				}
+				if tp.RawMode && workerInfos > 0 {
+					workerInfos--
+					control(workerInfo)
 				}
 				size := keepaliveMinSize + rand.Intn(keepaliveMaxSize)
 				pkt := getPktBuf(size)
@@ -875,17 +894,40 @@ func RunSession(
 	return configDelivered, nil
 }
 
+// clientRun — номер этого запуска клиента (время старта, мс). По нему сервер
+// отличает живые воркеры от оставшихся после прошлого запуска. 0 — короткая
+// проба связи: она идёт рядом с работающим туннелем и трогать его не должна.
+var clientRun int64
+
+// clientStopping — клиент закрывается целиком (STOP или сигнал), а не один воркер.
+var clientStopping atomic.Bool
+
+// closeRawWorker прощается с сервером. Пакет может потеряться, поэтому он уходит
+// до трёх раз, пока сервер не подтвердит.
 func closeRawWorker(conn net.Conn, deviceID string) {
-	_ = conn.SetDeadline(time.Now().Add(350 * time.Millisecond))
-	if _, err := conn.Write([]byte("DISCONNECT_RAW:" + deviceID)); err != nil {
-		return
-	}
-	// A new server acknowledges the request; an old DTLS server closes the
-	// connection. Wait briefly so the bridge can send the queued packet.
 	var reply [1600]byte
-	for {
-		n, err := conn.Read(reply[:])
-		if err != nil || string(reply[:n]) == "RAW_DISCONNECTED" {
+	for range 3 {
+		_ = conn.SetDeadline(time.Now().Add(150 * time.Millisecond))
+		if clientRun > 0 && clientStopping.Load() {
+			// Закрывает на сервере все воркеры этого запуска: хватает одного
+			// дошедшего кадра. Прежний сервер его пропускает.
+			if _, err := fmt.Fprintf(conn, "RAWRUN_END:%d", clientRun); err != nil {
+				return
+			}
+		}
+		if _, err := conn.Write([]byte("DISCONNECT_RAW:" + deviceID)); err != nil {
+			return
+		}
+		// A new server acknowledges the request; an old DTLS server closes the
+		// connection. Wait briefly so the bridge can send the queued packet.
+		for {
+			n, err := conn.Read(reply[:])
+			if err == nil && string(reply[:n]) != "RAW_DISCONNECTED" {
+				continue
+			}
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				break
+			}
 			return
 		}
 	}

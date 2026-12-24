@@ -109,6 +109,29 @@ internal fun liquidRubberBandOffset(
     return maxShiftPx * fraction.sign * EaseOut.transform(abs(fraction))
 }
 
+/** Вкладка стеклянного меню: нажатия пальцем ловит сама панель, а это — экранный диктор и клавиатура. */
+internal fun Modifier.liquidTabItem(selected: Boolean, onClick: () -> Unit): Modifier = this
+    .semantics(mergeDescendants = true) {
+        this.selected = selected
+        role = Role.Tab
+        onClick {
+            onClick()
+            true
+        }
+    }
+    .onKeyEvent { event ->
+        val isActivate = event.key == Key.Enter ||
+            event.key == Key.NumPadEnter ||
+            event.key == Key.Spacebar
+        if (isActivate) {
+            if (event.type == KeyEventType.KeyUp) onClick()
+            true
+        } else {
+            false
+        }
+    }
+    .focusable()
+
 @Composable
 internal fun RowScope.LiquidFloatingBottomBarItem(
     selected: Boolean,
@@ -119,26 +142,7 @@ internal fun RowScope.LiquidFloatingBottomBarItem(
     val scale = LocalLiquidTabScale.current
     Column(
         modifier = modifier
-            .semantics(mergeDescendants = true) {
-                this.selected = selected
-                role = Role.Tab
-                onClick {
-                    onClick()
-                    true
-                }
-            }
-            .onKeyEvent { event ->
-                val isActivate = event.key == Key.Enter ||
-                    event.key == Key.NumPadEnter ||
-                    event.key == Key.Spacebar
-                if (isActivate) {
-                    if (event.type == KeyEventType.KeyUp) onClick()
-                    true
-                } else {
-                    false
-                }
-            }
-            .focusable()
+            .liquidTabItem(selected, onClick)
             .fillMaxHeight()
             .weight(1f)
             .graphicsLayer {

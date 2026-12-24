@@ -553,9 +553,7 @@ func handleAdminMonitoring(w http.ResponseWriter, r *http.Request) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 
-	activeDevicesMu.Lock()
-	activeDevCount := len(activeDevices)
-	activeDevicesMu.Unlock()
+	activeDevCount := len(liveDevices())
 
 	var totalPasswords, activePasswords, totalDevices int
 	dbMutex.Lock()
@@ -602,7 +600,7 @@ func handleAdminMonitoring(w http.ResponseWriter, r *http.Request) {
 		"go_sys_bytes":     ms.Sys,
 		"goroutines":       runtime.NumGoroutine(),
 		"open_fds":         countOpenFDs(),
-		"active_workers":   atomic.LoadInt32(&activeConns),
+		"active_workers":   liveWorkerCount(),
 		"total_conns":      atomic.LoadInt64(&totalConns),
 		"active_devices":   activeDevCount,
 		"total_devices":    totalDevices,
