@@ -94,6 +94,7 @@ type WorkerSlot struct {
 	// через остальных: иначе его доля трафика и закреплённые за ним
 	// TCP-соединения пропадали до самого снятия потока.
 	suspect atomic.Bool
+	stripe  stripePeer // сервер на этом воркере умеет собирать раздачу (stripe.go)
 }
 
 const suspectLoad = 1 << 20
@@ -171,6 +172,30 @@ type Dispatcher struct {
 	tunDroppedCount    atomic.Uint64
 	returnDroppedCount atomic.Uint64
 	downWriteErrors    atomic.Uint64
+	stripeIn           *stripeAssembler // раздача от сервера
+	stripeRTT          stripeRTT
+}
+
+// receiveStriped собирает раздачу сервера и отдаёт пакеты по порядку.
+func (d *Dispatcher) receiveStriped(frame []byte) (late bool) {
+	return d.stripeIn.push(frame)
+}
+
+func (d *Dispatcher) newStripeIn() *stripeAssembler {
+	clone := func(b []byte) []byte {
+		p := getPktBuf(len(b))
+		copy(p, b)
+		return p
+	}
+	return newStripeAssembler(func(b []byte) {
+		p := clone(b)
+		select {
+		case d.ReturnCh <- p:
+		default:
+			d.returnDroppedCount.Add(1)
+			putPktBuf(p)
+		}
+	}, clone, putPktBuf)
 }
 
 // queueSnapshot читает длины каналов и атомарные счётчики без блокировки
@@ -212,6 +237,7 @@ func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) 
 		started:          time.Now(),
 	}
 
+	d.stripeIn = d.newStripeIn()
 	stats.attachDispatcher(d)
 	d.wg.Add(2)
 	go d.readLoop()
@@ -236,6 +262,7 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 		started:          time.Now(),
 	}
 
+	d.stripeIn = d.newStripeIn()
 	stats.attachDispatcher(d)
 	d.wg.Add(2)
 	go d.readLoop()
@@ -261,6 +288,7 @@ func (d *Dispatcher) AttachTUN(f packetDevice) {
 
 func (d *Dispatcher) Shutdown() {
 	d.cancel()
+	d.stripeIn.close()
 	d.mu.Lock()
 	tunFile := d.tunFile
 	d.mu.Unlock()
@@ -295,6 +323,7 @@ func (d *Dispatcher) Register(w *WorkerSlot) {
 }
 
 func (d *Dispatcher) Unregister(slot *WorkerSlot) {
+	d.stripeRTT.forget(&slot.stripe)
 	d.mu.Lock()
 	for i, w := range d.workers {
 		if w == slot {
@@ -374,6 +403,14 @@ func (d *Dispatcher) readLoop() {
 		if d.tunFile != nil && n > 0 && IsDNS(buf[:n]) {
 			if d.handleSiteDNS(buf[:n]) {
 				continue
+			}
+			if phishing.enabled.Load() && phishing.check(extractDNSQueryDomain(buf[:n])) {
+				if reply := buildDNSStatusReply(buf[28:n], 3); reply != nil {
+					for _, p := range d.wrapDNSReplyPackets(buf[:n], reply) {
+						_, _ = d.tunFile.Write(p)
+					}
+					continue
+				}
 			}
 			if filter := adFilter; filter != nil && !filter.perApp {
 				if replyLen, ok := filter.Reply(buf[:n]); ok {
@@ -477,6 +514,16 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 	// TCP congestion window и снижает скорость загрузок и видео.
 	dispatch := udpUndecided
 	if d.tunFile != nil {
+		if sent, handled := d.pinner.stripe(d.workers, pkt, now); handled {
+			putPktBuf(pkt)
+			if sent {
+				d.tunSentCount.Add(1)
+			} else {
+				d.tunDroppedCount.Add(1)
+			}
+			d.mu.Unlock()
+			return
+		}
 		var orderedWorker *WorkerSlot
 		dispatch, orderedWorker = d.pinner.route(d.workers, pkt, now)
 		if dispatch == udpOrdered {

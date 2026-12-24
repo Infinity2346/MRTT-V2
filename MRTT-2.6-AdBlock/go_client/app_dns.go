@@ -142,6 +142,10 @@ func (d *Dispatcher) getAppDNSChain(arg string) *dnsChain {
 			allDirect = false
 		}
 	}
+	// Прямой DNS зависит от сети телефона: после её смены старый адрес может
+	// не подойти, поэтому там ждём новый ответ.
+	chain.serveStale = !anyDirect
+	chain.baseCtx = d.ctx
 	routeDesc := "через туннель"
 	if allDirect {
 		routeDesc = "напрямую"

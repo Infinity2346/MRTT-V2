@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,11 +60,22 @@ func (u dnsUpstream) String() string {
 // экземпляр dnsChain, поэтому кэш изолирован по построению — ответ одного
 // индивидуального DNS никогда не попадает в запросы другого приложения.
 // Кэшируются только успешные ответы (rcode 0/NXDOMAIN) с уважением TTL.
-const dnsChainCacheMax = 256
+const (
+	dnsChainCacheMax = 1024
+	// Прошлый адрес сайта выдаётся сразу и после своего срока, пока новый
+	// запрашивается в фоне. Дольше суток он не живёт.
+	dnsStaleMax   = 24 * time.Hour
+	dnsStaleTTL   = 5 // секунд: приложение быстро спросит снова и получит новый
+	dnsStaleRetry = 10 * time.Second
+	dnsStaleFetch = 6 * time.Second
+)
 
 type dnsChainCacheEntry struct {
 	resp  []byte
-	until time.Time
+	until time.Time // срок, заданный DNS
+	stale time.Time // до этого времени адрес можно отдать, пока идёт новый запрос
+	used  time.Time
+	tried time.Time // последний фоновый запрос
 }
 
 type dnsChain struct {
@@ -78,7 +90,11 @@ type dnsChain struct {
 
 	// Кэш ответов защищён тем же mu: записи короткие, критическая секция
 	// не удерживается во время сетевого обмена.
-	cache map[string]dnsChainCacheEntry
+	cache map[string]*dnsChainCacheEntry
+	// serveStale включён только для DNS приложений через туннель.
+	serveStale bool
+	refreshing map[string]bool
+	baseCtx    context.Context
 
 	// exchangeFn подменяется в тестах.
 	exchangeFn func(ctx context.Context, u dnsUpstream, query []byte) ([]byte, error)
@@ -90,7 +106,8 @@ func newDNSChain(label string, upstreams []dnsUpstream) *dnsChain {
 		upstreams:   upstreams,
 		failedUntil: map[int]time.Time{},
 		announced:   map[int]bool{},
-		cache:       map[string]dnsChainCacheEntry{},
+		cache:       map[string]*dnsChainCacheEntry{},
+		refreshing:  map[string]bool{},
 	}
 	c.exchangeFn = c.exchange
 	return c
@@ -161,48 +178,106 @@ func dnsChainCacheTTL(resp []byte) time.Duration {
 }
 
 // cacheGet выдаёт копию ответа с ID, подставленным из свежего запроса.
-func (c *dnsChain) cacheGet(key string, query []byte) []byte {
+// expired — срок вышел, ответ нужно обновить в фоне.
+func (c *dnsChain) cacheGet(key string, query []byte) (out []byte, expired bool) {
 	if key == "" || len(query) < 2 {
-		return nil
+		return nil, false
 	}
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.cache[key]
 	if !ok {
-		return nil
+		return nil, false
 	}
-	if !time.Now().Before(e.until) {
+	expired = !now.Before(e.until)
+	if expired && !(c.serveStale && now.Before(e.stale)) {
 		delete(c.cache, key)
-		return nil
+		return nil, false
 	}
-	out := make([]byte, len(e.resp))
-	copy(out, e.resp)
+	e.used = now
+	out = append([]byte(nil), e.resp...)
 	out[0], out[1] = query[0], query[1]
-	return out
+	if expired {
+		clampDNSTTLs(out, dnsStaleTTL)
+	}
+	return out, expired
 }
 
 func (c *dnsChain) cachePut(key string, resp []byte, ttl time.Duration) {
-	if key == "" || ttl <= 0 || len(resp) < 12 {
+	if key == "" || len(resp) < 12 {
 		return
 	}
-	stored := make([]byte, len(resp))
-	copy(stored, resp)
-	until := time.Now().Add(ttl)
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.cache) >= dnsChainCacheMax {
-		for k, e := range c.cache {
-			if !time.Now().Before(e.until) {
-				delete(c.cache, k)
-			}
-		}
-		if len(c.cache) >= dnsChainCacheMax {
-			// Переполнение — безопаснее сбросить весь кэш, чем вытеснять
-			// по времени (LRU здесь не критичен).
-			c.cache = map[string]dnsChainCacheEntry{}
+	if ttl <= 0 {
+		// Новый ответ хранить нельзя, но прошлый адрес он уже отменил.
+		delete(c.cache, key)
+		return
+	}
+	e := &dnsChainCacheEntry{resp: append([]byte(nil), resp...), until: now.Add(ttl), used: now}
+	e.stale = e.until
+	// Отказ «такого сайта нет» и заглушки после срока не выдаём.
+	if isUsableDNSResponse(resp) && binary.BigEndian.Uint16(resp[6:8]) > 0 {
+		e.stale = now.Add(dnsStaleMax)
+	}
+	if _, known := c.cache[key]; !known && len(c.cache) >= dnsChainCacheMax {
+		c.evictLocked()
+	}
+	c.cache[key] = e
+}
+
+// evictLocked освобождает восьмую часть кэша: сначала то, чем дольше всего не
+// пользовались. Остальные сайты остаются в памяти.
+func (c *dnsChain) evictLocked() {
+	keys := make([]string, 0, len(c.cache))
+	for k := range c.cache {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return c.cache[keys[i]].used.Before(c.cache[keys[j]].used) })
+	for _, k := range keys[:max(1, len(keys)/8)] {
+		delete(c.cache, k)
+	}
+}
+
+// forget убирает адреса сайта: с ними он не открылся.
+func (c *dnsChain) forget(host string) {
+	prefix := strings.ToLower(strings.TrimSuffix(host, ".")) + ".|"
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.cache {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.cache, k)
 		}
 	}
-	c.cache[key] = dnsChainCacheEntry{resp: stored, until: until}
+}
+
+// refresh обновляет ответ в фоне. На один вопрос одновременно идёт один запрос.
+func (c *dnsChain) refresh(key string, query []byte) {
+	now := time.Now()
+	c.mu.Lock()
+	e := c.cache[key]
+	if e == nil || c.refreshing[key] || now.Sub(e.tried) < dnsStaleRetry {
+		c.mu.Unlock()
+		return
+	}
+	e.tried = now
+	c.refreshing[key] = true
+	parent := c.baseCtx
+	c.mu.Unlock()
+	if parent == nil {
+		parent = context.Background()
+	}
+	query = append([]byte(nil), query...)
+	go func() {
+		ctx, cancel := context.WithTimeout(parent, dnsStaleFetch)
+		defer cancel()
+		_, _ = c.fetch(ctx, key, query)
+		c.mu.Lock()
+		delete(c.refreshing, key)
+		c.mu.Unlock()
+	}()
 }
 
 // order — индексы серверов в порядке попыток: живые по приоритету, затем
@@ -254,9 +329,17 @@ func (c *dnsChain) resolve(ctx context.Context, query []byte) ([]byte, error) {
 		return nil, errors.New("dns: нет серверов")
 	}
 	cacheKey := dnsChainCacheKey(query)
-	if cached := c.cacheGet(cacheKey, query); cached != nil {
+	if cached, expired := c.cacheGet(cacheKey, query); cached != nil {
+		if expired {
+			c.refresh(cacheKey, query)
+		}
 		return cached, nil
 	}
+	return c.fetch(ctx, cacheKey, query)
+}
+
+// fetch спрашивает серверы, минуя память, и запоминает ответ.
+func (c *dnsChain) fetch(ctx context.Context, cacheKey string, query []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

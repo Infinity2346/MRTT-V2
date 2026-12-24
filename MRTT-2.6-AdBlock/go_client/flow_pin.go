@@ -1,5 +1,10 @@
 package main
 
+import (
+	"math/rand/v2"
+	"time"
+)
+
 // Закрепление TCP/QUIC и мелких UDP-потоков за одним worker (только -mode
 // rawtun: только там диспетчер видит сырые IP-пакеты; в VPN-режиме весь
 // трафик — один зашифрованный UDP-поток локального WireGuard).
@@ -47,6 +52,7 @@ type pinnedFlow struct {
 	lastSeen int64
 	backlog  int64
 	bulk     bool
+	stripe   stripeFlow // только TCP/QUIC
 }
 
 type udpDispatch int
@@ -65,6 +71,10 @@ type flowPinner struct {
 	orderedFlows map[flowKey]*pinnedFlow
 	lastSweep    int64
 	rr           int
+	stripeRR     int
+	stripeID     uint32
+	stripeLast   *WorkerSlot
+	stripeRun    int
 }
 
 // flowKeyFromL4 заполняет protocol + 4-tuple для TCP или UDP. offset указывает
@@ -222,6 +232,86 @@ func (p *flowPinner) orderedWorker(workers []*WorkerSlot, key flowKey, now int64
 	}
 	f.lastSeen = now
 	return f.worker
+}
+
+// stripe раздаёт большой TCP/QUIC-поток по всем воркерам, которые это умеют
+// (stripe.go). false — поток маленький или раздавать некуда, пакет идёт
+// прежним путём.
+func (p *flowPinner) stripe(workers []*WorkerSlot, pkt []byte, now int64) (sent, handled bool) {
+	key, ok := parseFlowKey(pkt)
+	if !ok || key.proto != 6 && key.dport != 443 {
+		return false, false
+	}
+	f := p.orderedFlows[key]
+	if f == nil || !f.stripe.wants(len(pkt), now) {
+		return false, false
+	}
+	best := p.pickStripe(workers, f.stripe.on)
+	if best == nil {
+		if f.stripe.on {
+			f.stripe = stripeFlow{last: now}
+		}
+		return false, false
+	}
+	if !f.stripe.on {
+		if p.stripeID == 0 {
+			p.stripeID = rand.Uint32()
+		}
+		p.stripeID++
+		f.stripe.on, f.stripe.id, f.stripe.seq = true, p.stripeID, 0
+		// Первый кадр идёт вслед за обычными пакетами потока, чтобы остальные
+		// их не обогнали: получатель придержит раздачу до него.
+		if containsWorker(workers, f.worker) && !f.worker.suspect.Load() {
+			best = f.worker
+		}
+	}
+	f.lastSeen = now
+	frame := getPktBuf(stripeHdrLen + len(pkt))
+	f.stripe.header(frame)
+	copy(frame[stripeHdrLen:], pkt)
+	queue := best.SendCh
+	if f.stripe.seq == 0 {
+		queue = best.OrderedCh
+	}
+	select {
+	case queue <- frame:
+		f.stripe.seq++
+		return true, true
+	default:
+		putPktBuf(frame)
+		return false, true
+	}
+}
+
+// pickStripe выбирает самый свободный воркер раздачи; nil — их меньше двух.
+func (p *flowPinner) pickStripe(workers []*WorkerSlot, running bool) *WorkerSlot {
+	now := time.Now().UnixMilli()
+	if w := p.stripeLast; running && p.stripeRun < stripeBurst && containsWorker(workers, w) &&
+		!w.suspect.Load() && w.stripe.usable(now) && w.load() < stripeBurst {
+		p.stripeRun++
+		return w
+	}
+	var best *WorkerSlot
+	usable, bestLoad, start := 0, 0, p.stripeRR
+	for i := range workers {
+		w := workers[(start+i)%len(workers)]
+		if w.suspect.Load() || !w.stripe.usable(now) {
+			continue
+		}
+		usable++
+		if load := w.load(); best == nil || load < bestLoad {
+			best, bestLoad = w, load
+			p.stripeRR = (start + i + 1) % len(workers)
+		}
+		if usable > 1 && bestLoad == 0 {
+			break
+		}
+	}
+	if usable < 2 {
+		return nil
+	}
+	p.stripeLast, p.stripeRun = best, 1
+	return best
 }
 
 // sendUDP обрабатывает только обычный UDP, который не является QUIC. QUIC и

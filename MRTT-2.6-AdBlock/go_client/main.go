@@ -143,7 +143,7 @@ func main() {
 			if !strings.Contains(line, "error:tunnel stopped") && !strings.HasPrefix(line, "HTTP_PING|") &&
 				!strings.HasPrefix(line, "DNS_OWNER_ANSWER|") && !strings.HasPrefix(line, "FLOW_OWNER_ANSWER|") &&
 				!strings.HasPrefix(line, "TURN_CREDS|") && !strings.HasPrefix(line, "CAPTCHA_RESULT|") &&
-				!strings.HasPrefix(line, "SITE_REGION|") && !strings.HasPrefix(line, "SITE_ROUTE|") {
+				!strings.HasPrefix(line, "SITE_REGION|") && !strings.HasPrefix(line, "SITE_ROUTE|") && !strings.HasPrefix(line, "PHISH|") {
 				log.Printf("[STDIN] %s", line)
 			}
 			switch {
@@ -171,6 +171,8 @@ func main() {
 				smartAISetEnabled(false)
 			case strings.HasPrefix(line, "SITE_REGION|"):
 				siteDNS.setRegion(strings.TrimPrefix(line, "SITE_REGION|"))
+			case strings.HasPrefix(line, "PHISH|"):
+				phishing.command(strings.TrimPrefix(line, "PHISH|"))
 			case strings.HasPrefix(line, "VIDEO_ADS_ON|"):
 				videoAds.turnOn(strings.TrimPrefix(line, "VIDEO_ADS_ON|"))
 			case line == "VIDEO_ADS_OFF":

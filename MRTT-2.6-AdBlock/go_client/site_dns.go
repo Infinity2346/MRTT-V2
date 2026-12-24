@@ -212,6 +212,13 @@ func (r *siteResolver) markBad(host, provider string) {
 	}
 }
 
+// forget убирает из памяти DNS адрес, с которым сайт не открылся.
+func (r *siteResolver) forget(d *Dispatcher, host, provider string) {
+	if chain := d.getAppDNSChain(provider); chain != nil {
+		chain.forget(host)
+	}
+}
+
 // choice — запомненный DNS: сначала для самого домена, потом для сайта.
 func (r *siteResolver) choice(host string) (provider string, recheck bool) {
 	now := time.Now()
@@ -631,8 +638,12 @@ func (r *siteResolver) recheck(d *Dispatcher, host, provider string, query []byt
 	}
 	ctx, cancel := context.WithTimeout(d.ctx, siteRaceTimeout)
 	defer cancel()
-	resp, err := r.ask(ctx, d, provider, query)
-	if err == nil {
+	var err error
+	for range 2 {
+		var resp []byte
+		if resp, err = r.ask(ctx, d, provider, query); err != nil {
+			break
+		}
 		if ips := dnsIPv4Answers(resp); len(ips) > 0 {
 			if _, err = r.open(ctx, d, host, ips[0]); err == nil {
 				r.remember(host, provider, true)
@@ -641,6 +652,8 @@ func (r *siteResolver) recheck(d *Dispatcher, host, provider string, query []byt
 		} else {
 			err = errors.New("нет адреса")
 		}
+		// Адрес мог быть прошлым: спрашиваем DNS заново, прежде чем его менять.
+		r.forget(d, host, provider)
 	}
 	if d.ctx.Err() != nil {
 		return
@@ -735,6 +748,7 @@ func (r *siteResolver) noteSYN(d *Dispatcher, pkt []byte, ihl int) {
 	host, provider := a.host, a.provider
 	r.mu.Unlock()
 	r.markBad(host, provider)
+	r.forget(d, host, provider)
 	log.Printf("[DNS] %s: адрес от %s не отвечает, подбираю другой DNS", host, goDNSLabel(provider))
 	if query := buildDNSQuery(host, 1); query != nil {
 		r.race(d, host, query)
@@ -1000,6 +1014,9 @@ func (d *Dispatcher) answerSiteDNS(pkt []byte) []byte {
 	filtering := filter != nil && filter.refresh()
 	wants := func() bool { return !filter.perApp || filter.ownerWantsFilter(d.ctx, pkt) }
 
+	if phishing.check(host) {
+		return buildDNSStatusReply(query, 3)
+	}
 	reason := ""
 	if filtering {
 		reason = adWatch.reason(filter, host)

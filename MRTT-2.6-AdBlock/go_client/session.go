@@ -568,7 +568,7 @@ func RunSession(
 	if tp.RawMode {
 		// Сервер прежних сборок этот кадр пропускает: он не похож на IPv4-пакет.
 		frames := []string{fmt.Sprintf("WORKERINFO:%d|%s|%d", sessionID, creds.Service, creds.CallSlot)}
-		frames = append(frames, frames[0])
+		frames = append(frames, frames[0], stripeHello)
 		if deviceInfo != "" {
 			frames = append(frames, "DEVICEINFO:"+deviceInfo)
 		}
@@ -597,6 +597,26 @@ func RunSession(
 	// slot.PrioCh неблокирующе и уходит через единственную writer-горутину.
 	// Ordered TCP/QUIC-пакеты идут отдельным FIFO OrderedCh.
 	liveness := newSessionLiveness(time.Now())
+	var keepaliveSent atomic.Int64 // unix ms keepalive, на который ещё нет ответа
+	control := func(frame string) {
+		pkt := getPktBuf(len(frame))
+		copy(pkt, frame)
+		select {
+		case slot.PrioCh <- pkt:
+		default:
+			putPktBuf(pkt)
+		}
+	}
+	// askSlow просит сервер не раздавать скачивание через этот воркер.
+	askSlow := func() { control(stripeSlow) }
+	noteRTT := func() {
+		sent := keepaliveSent.Swap(0)
+		if sent > 0 && tp.RawMode && d.stripeRTT.note(&slot.stripe, time.Since(time.UnixMilli(sent))) {
+			slot.stripe.noteSlow()
+			askSlow()
+		}
+	}
+	keepaliveSent.Store(time.Now().UnixMilli()) // stripeHello уже в очереди
 	go func() {
 		defer proxyWg.Done()
 		t := time.NewTicker(livenessTick)
@@ -605,6 +625,8 @@ func RunSession(
 		didBytes := make([]byte, 16)
 		copy(didBytes, deviceID)
 		planner := newLivenessPlanner(liveness, time.Now())
+		// Приветствие раздачи могло потеряться: повторяем вместе с keepalive.
+		stripeHellos := 3
 
 		for {
 			select {
@@ -625,6 +647,10 @@ func RunSession(
 				if !st.sendKeepalive {
 					continue
 				}
+				if tp.RawMode && stripeHellos > 0 && !slot.stripe.ready.Load() {
+					stripeHellos--
+					control(stripeHello)
+				}
 				size := keepaliveMinSize + rand.Intn(keepaliveMaxSize)
 				pkt := getPktBuf(size)
 				pkt[0] = keepaliveByte
@@ -632,6 +658,7 @@ func RunSession(
 				for i := 17; i < size; i++ {
 					pkt[i] = keepaliveByte
 				}
+				keepaliveSent.Store(now.UnixMilli())
 				select {
 				case slot.PrioCh <- pkt:
 				default:
@@ -724,6 +751,7 @@ func RunSession(
 		defer proxyWg.Done()
 		defer sessCancel()
 		var lastReadDeadline time.Time
+		var stripeIn stripeMeter
 		for {
 			if sessCtx.Err() != nil {
 				return
@@ -766,10 +794,27 @@ func RunSession(
 			if n == 1 && pkt[0] == keepaliveByte {
 				putPktBuf(pkt)
 				liveness.notePong(time.Now())
+				noteRTT()
 				slot.suspect.Store(false)
 				continue
 			}
+			if tp.RawMode && n >= stripeHdrLen+20 && pkt[0] == stripeMagic && pkt[stripeHdrLen]>>4 == 4 {
+				liveness.noteRx(time.Now())
+				slot.suspect.Store(false)
+				if stripeIn.note(d.receiveStriped(pkt)) {
+					askSlow()
+				}
+				putPktBuf(pkt)
+				continue
+			}
 			if tp.RawMode && (n < 20 || pkt[0]>>4 != 4) {
+				switch string(pkt[:min(n, 32)]) {
+				case stripeHello:
+					slot.stripe.ready.Store(true)
+					noteRTT()
+				case stripeSlow:
+					slot.stripe.noteSlow()
+				}
 				if state, ok := strings.CutPrefix(string(pkt[:min(n, 128)]), providerPushPrefix); ok && activeTurnBinding != nil {
 					activeTurnBinding.applyProviderPush(state)
 				}

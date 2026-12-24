@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -95,6 +96,7 @@ type downlinkWorker struct {
 	failed    atomic.Bool
 	lastRx    atomic.Int64 // unix ms последнего пакета от клиента (данные или keepalive)
 	sentBytes atomic.Int64 // байт отправлено клиенту через этот поток
+	stripe    stripePeer   // телефон на этом потоке умеет собирать раздачу (stripe.go)
 }
 
 // downlinkStaleAfter — сколько поток может молчать, прежде чем downlink
@@ -254,6 +256,15 @@ func (w *downlinkWorker) enqueueOrdered(pkt []byte) bool {
 	}
 }
 
+// control ставит служебный кадр в приоритетную очередь.
+func (w *downlinkWorker) control(frame string) {
+	pkt := getBufForSize(len(frame))
+	copy(pkt, frame)
+	if !w.tryEnqueue(pkt, true) {
+		putBuf2048(pkt)
+	}
+}
+
 // enqueue кладёт пакет в очередь на отправку. Неблокирующе: если воркер
 // отстаёт и канал переполнен, пакет возвращается в пул и дропается.
 func (w *downlinkWorker) enqueue(pkt []byte) bool {
@@ -286,6 +297,7 @@ type downlinkPinnedFlow struct {
 	lastSeen int64
 	backlog  int64
 	bulk     bool
+	stripe   stripeFlow // только TCP/QUIC
 }
 
 type rawClientSessions struct {
@@ -305,6 +317,105 @@ type rawClientSessions struct {
 	stripeBurst      int
 	orderedFlows     map[downlinkUDPKey]*downlinkPinnedFlow
 	orderedLastSweep int64
+	stripeID         uint32
+	stripeLast       *downlinkWorker
+	stripeRun        int
+	stripeIn         *stripeAssembler // раздача от телефона
+}
+
+// enqueueStriped раздаёт большой TCP/QUIC-поток по всем живым воркерам,
+// которые это умеют. handled=false — пакет идёт прежним путём.
+func enqueueStriped(cs *rawClientSessions, key downlinkUDPKey, now int64, pkt []byte) (sent, handled bool) {
+	f := cs.orderedFlows[key]
+	if f == nil || !f.stripe.wants(len(pkt), now) {
+		return false, false
+	}
+	best := pickStriped(cs, now, f.stripe.on)
+	if best == nil {
+		if f.stripe.on {
+			f.stripe = stripeFlow{last: now}
+		}
+		return false, false
+	}
+	if !f.stripe.on {
+		if cs.stripeID == 0 {
+			cs.stripeID = rand.Uint32()
+		}
+		cs.stripeID++
+		f.stripe.on, f.stripe.id, f.stripe.seq = true, cs.stripeID, 0
+		// Первый кадр идёт вслед за обычными пакетами потока, чтобы остальные
+		// их не обогнали: получатель придержит раздачу до него.
+		if downlinkWorkerIndex(cs.workers, f.worker) >= 0 && !f.worker.failed.Load() && !f.worker.stale(now) {
+			best = f.worker
+		}
+	}
+	f.lastSeen = now
+	frame := getBufForSize(stripeHdrLen + len(pkt))
+	f.stripe.header(frame)
+	copy(frame[stripeHdrLen:], pkt)
+	sentOK := false
+	if f.stripe.seq == 0 {
+		sentOK = best.enqueueOrdered(frame)
+	} else {
+		sentOK = best.tryEnqueue(frame, false)
+	}
+	if !sentOK {
+		putBuf2048(frame)
+		return false, true
+	}
+	f.stripe.seq++
+	putBuf2048(pkt)
+	return true, true
+}
+
+// pickStriped выбирает самый свободный воркер раздачи; nil — их меньше двух.
+func pickStriped(cs *rawClientSessions, now int64, running bool) *downlinkWorker {
+	load := func(w *downlinkWorker) int { return len(w.sendCh) + len(w.prioCh) + len(w.orderedCh) }
+	usableNow := func(w *downlinkWorker) bool { return !w.failed.Load() && !w.stale(now) && w.stripe.usable(now) }
+	if w := cs.stripeLast; running && cs.stripeRun < stripeBurst && downlinkWorkerIndex(cs.workers, w) >= 0 &&
+		usableNow(w) && load(w) < stripeBurst {
+		cs.stripeRun++
+		return w
+	}
+	var best *downlinkWorker
+	usable, bestLoad, start := 0, 0, cs.stripeRR
+	for i := range cs.workers {
+		w := cs.workers[(start+i)%len(cs.workers)]
+		if !usableNow(w) {
+			continue
+		}
+		usable++
+		if l := load(w); best == nil || l < bestLoad {
+			best, bestLoad = w, l
+			cs.stripeRR = (start + i + 1) % len(cs.workers)
+		}
+		if usable > 1 && bestLoad == 0 {
+			break
+		}
+	}
+	if usable < 2 {
+		return nil
+	}
+	cs.stripeLast, cs.stripeRun = best, 1
+	return best
+}
+
+// stripeInput — сборщик раздачи этого телефона, общий для всех его воркеров.
+func (r *rawRouter) stripeInput(ip string, emit func([]byte)) *stripeAssembler {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cs := r.sessions[ip]
+	if cs == nil {
+		return nil
+	}
+	if cs.stripeIn == nil {
+		cs.stripeIn = newStripeAssembler(emit, func(b []byte) []byte {
+			p := getBufForSize(len(b))
+			copy(p, b)
+			return p
+		}, putBuf2048)
+	}
+	return cs.stripeIn
 }
 
 var allowPrivateRaw bool
@@ -695,6 +806,10 @@ func (r *rawRouter) enqueueDownlink(dst string, pkt []byte) bool {
 			r.mu.Unlock()
 			return false
 		}
+		if sent, handled := enqueueStriped(cs, key, now, pkt); handled {
+			r.mu.Unlock()
+			return sent
+		}
 		worker := orderedDownlinkWorker(cs, key, now, len(pkt))
 		if worker != nil && worker.enqueueOrdered(pkt) {
 			r.mu.Unlock()
@@ -885,6 +1000,9 @@ func (r *rawRouter) unregister(ip string, w *downlinkWorker) {
 		cs.rrCount = 0
 		cs.chunkTarget = 0
 		if len(cs.workers) == 0 {
+			if cs.stripeIn != nil {
+				defer cs.stripeIn.close()
+			}
 			delete(r.sessions, ip)
 		}
 	}
@@ -1160,6 +1278,28 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		readTimeout         = 20 * time.Second
 		readDeadlineRefresh = 5 * time.Second
 	)
+	// acceptable: пакет телефона с его собственным адресом и разрешённой целью.
+	acceptable := func(pkt []byte) bool {
+		return len(pkt) >= 20 && pkt[0]>>4 == 4 && assignedAddr != nil && bytes.Equal(pkt[12:16], assignedAddr) &&
+			(!isolate || rawPublicDestination(netip.AddrFrom4([4]byte(pkt[16:20]))))
+	}
+	forward := func(pkt []byte) {
+		written, wErr := router.writeRoutedUplink(pkt, address, owner)
+		if !written {
+			return
+		}
+		atomic.AddInt64(&totalBytesFromClient, int64(len(pkt)))
+		addRawUplinkBytes(deviceID, int64(len(pkt)))
+		if wErr != nil {
+			if atomic.CompareAndSwapUint32(&router.uplinkErrLogged, 0, 1) {
+				log.Printf("[RAW] Ошибка записи в TUN (ip=%s): %v", assignedIP, wErr)
+			}
+		} else if atomic.CompareAndSwapUint32(&router.firstUplink, 0, 1) {
+			log.Printf("[RAW] Первый uplink-пакет от %s записан в TUN (%d байт)", assignedIP, len(pkt))
+		}
+	}
+	var stripeIn *stripeAssembler
+	var stripeSeen stripeMeter
 	lastActivity := time.Now()
 	var readDeadlineSetAt time.Time
 	// Клиент повторяет запрос до шести раз за пару секунд; с запасом на копии
@@ -1249,26 +1389,32 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			_, _ = clientConn.Write([]byte("RAW_DISCONNECTED"))
 			return
 		}
-		if nn < 20 || (*b)[0]>>4 != 4 || assignedAddr == nil || !bytes.Equal((*b)[12:16], assignedAddr) {
+		if string((*b)[:min(nn, 32)]) == stripeHello {
+			dlWorker.stripe.ready.Store(true)
+			dlWorker.control(stripeHello)
 			continue
 		}
-		if isolate && !rawPublicDestination(netip.AddrFrom4([4]byte((*b)[16:20]))) {
+		if string((*b)[:min(nn, 32)]) == stripeSlow {
+			dlWorker.stripe.noteSlow()
 			continue
 		}
-		written, wErr := router.writeRoutedUplink((*b)[:nn], address, owner)
-		if !written {
-			continue
-		}
-		atomic.AddInt64(&totalBytesFromClient, int64(nn))
-		addRawUplinkBytes(deviceID, int64(nn))
-		session.up.Add(int64(nn))
-		if wErr != nil {
-			if atomic.CompareAndSwapUint32(&router.uplinkErrLogged, 0, 1) {
-				log.Printf("[RAW] Ошибка записи в TUN (ip=%s): %v", assignedIP, wErr)
+		if nn >= stripeHdrLen+20 && (*b)[0] == stripeMagic {
+			if stripeIn == nil {
+				stripeIn = router.stripeInput(assignedIP, forward)
 			}
-		} else if atomic.CompareAndSwapUint32(&router.firstUplink, 0, 1) {
-			log.Printf("[RAW] Первый uplink-пакет от %s записан в TUN (%d байт)", assignedIP, nn)
+			if stripeIn != nil && acceptable((*b)[stripeHdrLen:nn]) {
+				session.up.Add(int64(nn - stripeHdrLen))
+				if stripeSeen.note(stripeIn.push((*b)[:nn])) {
+					dlWorker.control(stripeSlow)
+				}
+			}
+			continue
 		}
+		if !acceptable((*b)[:nn]) {
+			continue
+		}
+		session.up.Add(int64(nn))
+		forward((*b)[:nn])
 	}
 }
 
