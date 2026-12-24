@@ -264,7 +264,9 @@ internal fun AdBlockContent(filter: AdBlock) {
 
         TabRow(selectedTabIndex = tab, containerColor = androidx.compose.ui.graphics.Color.Transparent) {
             listOf("Списки", "Домены", "Настройки").forEachIndexed { index, title ->
-                Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
+                Tab(selected = tab == index, onClick = { tab = index }) {
+                    Text(title, Modifier.padding(vertical = 14.dp), style = MaterialTheme.typography.titleSmall, maxLines = 1, softWrap = false)
+                }
             }
         }
 

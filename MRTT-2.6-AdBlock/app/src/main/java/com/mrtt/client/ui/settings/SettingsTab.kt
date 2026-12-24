@@ -395,10 +395,8 @@ internal fun MrttChoice(
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-        Box(Modifier.weight(1f)) {
+    val choice: @Composable (Modifier) -> Unit = { modifier ->
+        Box(modifier) {
             OutlinedButton(onClick = { expanded = true }, enabled = enabled, shape = CircleShape,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
                 Column(Modifier.weight(1f).padding(start = 5.dp)) {
@@ -415,6 +413,19 @@ internal fun MrttChoice(
                 }
             }
         }
+    }
+    val label: @Composable (Modifier) -> Unit = {
+        Text(title, it, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+    }
+    // С крупным шрифтом название и выбор рядом не помещаются.
+    if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f) Column(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        label(Modifier)
+        choice(Modifier.fillMaxWidth())
+    } else Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        label(Modifier.weight(1f))
+        choice(Modifier.weight(1f))
     }
 }
 

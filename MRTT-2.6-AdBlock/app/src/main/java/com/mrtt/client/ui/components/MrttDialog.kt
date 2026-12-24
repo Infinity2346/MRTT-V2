@@ -9,16 +9,15 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -41,6 +40,22 @@ internal fun MrttMenu(
     )
 }
 
+/** Esc на подключённой клавиатуре закрывает окно, даже когда в нём ничего не выбрано. */
+@Composable
+internal fun CloseOnEscape(onClose: () -> Unit) {
+    val view = LocalView.current
+    val close by rememberUpdatedState(onClose)
+    DisposableEffect(view) {
+        val listener = android.view.View.OnUnhandledKeyEventListener { _, event ->
+            if (event.keyCode != android.view.KeyEvent.KEYCODE_ESCAPE) return@OnUnhandledKeyEventListener false
+            if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled) close()
+            true
+        }
+        view.addOnUnhandledKeyEventListener(listener)
+        onDispose { view.removeOnUnhandledKeyEventListener(listener) }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MrttDialog(
@@ -58,12 +73,9 @@ internal fun MrttDialog(
         else listOf(Color.White.copy(alpha = 0.90f), theme.outlineVariant.copy(alpha = 0.55f))
     )
     Dialog(onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CloseOnEscape(onDismissRequest)
         Surface(
-            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(.92f).heightIn(max = maxHeight).onKeyEvent {
-                if (it.key != Key.Escape) return@onKeyEvent false
-                if (it.type == KeyEventType.KeyUp) onDismissRequest()
-                true
-            },
+            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(.92f).heightIn(max = maxHeight),
             shape = MaterialTheme.shapes.extraLarge,
             color = theme.surfaceContainer.copy(alpha = if (isDark) 0.95f else 0.97f),
             contentColor = theme.onSurface,

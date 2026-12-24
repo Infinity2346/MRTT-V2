@@ -142,8 +142,9 @@ internal data class RailItem(val label: String, val icon: ImageVector, val selec
 internal fun NavigationSideRail(items: List<RailItem>, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(26.dp)
-    BoxWithConstraints(modifier.width(AppWindowLayout.RAIL_WIDTH).fillMaxHeight().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-        val cell = ((maxHeight - 8.dp) / items.size.coerceAtLeast(1)).coerceIn(48.dp, 66.dp)
+    BoxWithConstraints(modifier.width(AppWindowLayout.RAIL_WIDTH).fillMaxHeight().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+        val cell = ((maxHeight - 8.dp) / items.size.coerceAtLeast(1)).coerceIn(38.dp, 66.dp)
+        // На низком экране строки чуть ниже, зато видны все разделы: спрятанный за прокруткой никто не найдёт.
         val labels = cell >= 54.dp
         Column(Modifier.width(72.dp).mrttGlass(shape).clip(shape).verticalScroll(rememberScrollState()).padding(4.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {

@@ -68,6 +68,7 @@ internal fun AppUpdateDialog(
             dismissOnClickOutside = false
         )
     ) {
+        CloseOnEscape(onClose)
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = MaterialTheme.colorScheme.surface,

@@ -50,6 +50,15 @@ val MRTTTypography = Typography(
     labelSmall = TextStyle(fontFamily = AppFontFamily, fontWeight = FontWeight.Medium, fontSize = 11.sp, lineHeight = 16.sp, letterSpacing = 0.5.sp),
 )
 
+/** С крупным шрифтом длинные слова переносятся по слогам с дефисом, а не рвутся где попало. */
+private val LargeTypography = MRTTTypography.run {
+    fun TextStyle.hyphenated() = copy(hyphens = androidx.compose.ui.text.style.Hyphens.Auto,
+        lineBreak = androidx.compose.ui.text.style.LineBreak.Paragraph, localeList = androidx.compose.ui.text.intl.LocaleList("ru"))
+    copy(headlineSmall = headlineSmall.hyphenated(), titleLarge = titleLarge.hyphenated(), titleMedium = titleMedium.hyphenated(),
+        titleSmall = titleSmall.hyphenated(), bodyLarge = bodyLarge.hyphenated(), bodyMedium = bodyMedium.hyphenated(),
+        bodySmall = bodySmall.hyphenated(), labelLarge = labelLarge.hyphenated())
+}
+
 // ═══ Светлая палитра — «Раф на кокосовом молоке» ═══
 private val LightColorScheme = lightColorScheme(
     primary = Color(0xFF6D4C41),
@@ -296,7 +305,7 @@ fun MRTTTheme(
 
     MaterialTheme(
         colorScheme = colorScheme,
-        typography = MRTTTypography,
+        typography = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.3f) LargeTypography else MRTTTypography,
         shapes = androidx.compose.material3.Shapes(
             extraSmall = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
             small = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
