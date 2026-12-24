@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.AdminApiClient
 import com.mrtt.client.PROVIDER_ALL
 import com.mrtt.client.TRANSPORT_SERVICES
@@ -646,7 +647,9 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { loadError = e.message ?: "Не удалось загрузить профили подписки" }
         }
-        val link = remember(fragments, providers, nodeBindings) {
+        val ownProfiles by remember(context) { com.mrtt.client.ProfilesStore(context).profiles }
+            .collectAsStateWithLifecycle(initialValue = emptyList())
+        val link = remember(fragments, providers, nodeBindings, ownProfiles) {
             val links = fragments.orEmpty().flatMap { (node, part) ->
                 val port = if (node.manualPortsEnabled) node.dtlsPort else 56000
                 val knownNodeBindings = nodeBindings[node.id].orEmpty()
@@ -662,7 +665,8 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                             ?: part.provider.takeIf(validBoundProvider)
                             ?: bound?.firstOrNull()
                     } else null
-                    member.label to accessProfileLink(member, node.ip, port, serverAccessJson(node, provider, bound, stableLink = true))
+                    member.label to accessProfileLink(member, node.ip, port, serverAccessJson(node, provider, bound, stableLink = true,
+                        exitCountry = com.mrtt.client.ProfileCountries.exitOf(context, ownProfiles, member.password, node.ip)))
                 }
             }
             if (links.isEmpty()) null else runCatching { LegacyMrttLink.shareSubscription(subscription.name, links) }.getOrNull()

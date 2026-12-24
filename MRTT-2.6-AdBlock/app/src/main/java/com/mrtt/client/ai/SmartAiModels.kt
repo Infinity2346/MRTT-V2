@@ -355,6 +355,9 @@ enum class AiProposalKind {
     ADBLOCK_TOGGLE,
     BOOST_TUNNEL,
     ROLLBACK,
+    RECONNECT,
+    /** Отправить выжимку журнала в ИИ через API. */
+    SEND_JOURNAL,
 }
 
 enum class AiProposalState {
@@ -376,6 +379,8 @@ data class AiProposedAction(
     val extraBlockDomains: List<String> = emptyList(),
     val intParam: Int = 0,
     val boolParam: Boolean = false,
+    /** Текст, который уйдёт в API после согласия. */
+    val payload: String = "",
 )
 
 /** Сообщение во встроенном чате с MRTT Smart AI. */

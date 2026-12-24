@@ -4,7 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -22,8 +22,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.flowOn
@@ -31,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import com.mrtt.client.DownloadState
 import com.mrtt.client.downloadUpdate
 import com.mrtt.client.installApk
+import com.mrtt.client.installedReleaseTag
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -39,32 +42,24 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mrtt.client.AppReleaseInfo
-import com.mrtt.client.RemoteVersionSource
+import com.mrtt.client.releaseTitle
 
 @Composable
 internal fun AppUpdateDialog(
     release: AppReleaseInfo,
     onClose: () -> Unit,
     onPostpone: () -> Unit,
+    onSkip: () -> Unit,
     onUpdate: () -> Unit
 ) {
-    val isTagOnly = release.source == RemoteVersionSource.Tag
-    val title = if (isTagOnly) "Найден новый tag" else "Доступно обновление"
-    
     val downloads by DownloadTasks.entries.collectAsStateWithLifecycle()
-    val updateTitle = "Обновление ${release.versionTag}"
+    val updateTitle = "Обновление: ${releaseTitle(release.versionTag)}"
     val currentDownload = downloads[DownloadTasks.UPDATE]
     val downloadState = currentDownload?.takeIf {
         it.title == updateTitle || it.state is DownloadState.Downloading || it.state == DownloadState.Cancelling
     }?.state ?: DownloadState.Idle
     val context = LocalContext.current
     
-    val description = if (isTagOnly) {
-        "На GitHub обнаружен более новый tag ${release.versionTag}. Похоже, опубликованный release ещё не догнал его."
-    } else {
-        "Вышла новая версия приложения ${release.versionTag}. Можно скачать и установить обновление автоматически."
-    }
-
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(
@@ -78,7 +73,8 @@ internal fun AppUpdateDialog(
             color = MaterialTheme.colorScheme.surface,
             contentColor = MaterialTheme.colorScheme.onSurface,
             tonalElevation = 8.dp,
-            modifier = Modifier.fillMaxWidth(0.92f)
+            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(0.92f)
+                .heightIn(max = (LocalConfiguration.current.screenHeightDp - 40).coerceAtLeast(160).dp)
         ) {
             Column(
                 modifier = Modifier
@@ -95,13 +91,13 @@ internal fun AppUpdateDialog(
                     )
                     Column(Modifier.weight(1f).padding(start = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = title,
+                            text = "Есть ${releaseTitle(release.versionTag)}",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = release.versionTag,
+                            text = "Установлена ${releaseTitle(installedReleaseTag)}",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -110,23 +106,17 @@ internal fun AppUpdateDialog(
                     IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Закрыть окно") }
                 }
 
-                Text(
-                    text = description,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    lineHeight = 20.sp
-                )
-
-                if (release.releaseNotes.isNotBlank()) {
-                    Text(
+                Column(Modifier.weight(1f, fill = false).heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (release.serverUpdate) Text(
+                        "Обновите и сервер: без этого часть нового не заработает.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    if (release.releaseNotes.isNotBlank()) Text(
                         text = release.releaseNotes,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
                         lineHeight = 18.sp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 180.dp)
-                            .verticalScroll(rememberScrollState()),
                     )
                 }
 
@@ -146,6 +136,7 @@ internal fun AppUpdateDialog(
                         if (state is DownloadState.Error) {
                             Text("Ошибка загрузки: ${state.message}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         }
+                        TextButton(onClick = onSkip, modifier = Modifier.fillMaxWidth()) { Text("Пропустить эту") }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -154,7 +145,7 @@ internal fun AppUpdateDialog(
                                 onClick = onPostpone,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(50.dp),
+                                    .heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(22.dp)
                             ) {
                                 Text("Позже", fontWeight = FontWeight.SemiBold)
@@ -162,10 +153,10 @@ internal fun AppUpdateDialog(
         
                             Button(
                                 onClick = {
-                                    if (release.downloadUrl != null && !isTagOnly) {
+                                    if (release.downloadUrl != null) {
                                         DownloadTasks.start(DownloadTasks.UPDATE, updateTitle) { progress ->
                                             var file: java.io.File? = null
-                                            downloadUpdate(context.applicationContext, release.downloadUrl, release.versionTag)
+                                            downloadUpdate(context.applicationContext, release)
                                                 .flowOn(Dispatchers.IO).collect { result ->
                                                     when (result) {
                                                         is DownloadState.Downloading -> progress(result.progress)
@@ -182,10 +173,10 @@ internal fun AppUpdateDialog(
                                 },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(50.dp),
+                                    .heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(22.dp)
                             ) {
-                                Text(if (release.downloadUrl != null && !isTagOnly) "Скачать" else "В браузере", fontWeight = FontWeight.Bold)
+                                Text(if (release.downloadUrl != null) "Обновить" else "В браузере", fontWeight = FontWeight.Bold)
                             }
                         }
                     }

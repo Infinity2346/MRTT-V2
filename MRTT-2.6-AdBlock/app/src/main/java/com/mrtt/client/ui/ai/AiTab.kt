@@ -13,13 +13,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
@@ -57,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -66,6 +71,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,6 +82,7 @@ import com.mrtt.client.AiDecisionRecord
 import com.mrtt.client.AiDomainMemory
 import com.mrtt.client.AiLogCategory
 import com.mrtt.client.AiModelPhase
+import com.mrtt.client.AiProposalKind
 import com.mrtt.client.AiProposalState
 import com.mrtt.client.AiRegion
 import com.mrtt.client.AiResourceMonitor
@@ -88,6 +95,8 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private val fixKinds = setOf(AiProposalKind.RECONNECT, AiProposalKind.SEND_JOURNAL)
 
 @Composable
 fun AiTab() {
@@ -140,9 +149,32 @@ fun AiTab() {
         }
     }
 
+    val listState = rememberLazyListState()
+    // Следим за последним сообщением, пока пользователь сам не отлистал вверх.
+    var follow by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }.collect { (moving, more) -> if (moving) follow = !more }
+    }
+    LaunchedEffect(section, listState) {
+        if (section == 4) snapshotFlow { Triple(listState.layoutInfo.viewportSize.height, chatMessages.size, chatMessages.lastOrNull()?.text?.length) }
+            .collect {
+                val count = listState.layoutInfo.totalItemsCount
+                if (follow && chatMessages.isNotEmpty() && count > 0) listState.scrollToItem(count - 1, 100_000)
+            }
+    }
+    fun send() {
+        val message = chatInput.trim()
+        if (message.isEmpty() || busy) return
+        chatInput = ""
+        follow = true
+        scope.launch { SmartAiEngine.sendChatMessage(context, message) }
+    }
+
+    Column(Modifier.fillMaxSize()) {
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomReserve + 16.dp),
+        state = listState,
+        modifier = Modifier.weight(1f).fillMaxWidth(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = if (section == 4) 8.dp else bottomReserve + 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // 1. Главный переключатель AI
@@ -706,6 +738,7 @@ fun AiTab() {
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             listOf(
+                                "Почему не подключается?",
                                 "Проверь сервер VPS",
                                 "Зайди на Яндекс Диск",
                                 "Зайди на сайт Gemini",
@@ -758,7 +791,7 @@ fun AiTab() {
                             msg.proposal?.let { prop ->
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                 Text(
-                                    "Предлагаемое правило: ${prop.summary}",
+                                    if (prop.kind in fixKinds) "Можно ${prop.summary}" else "Предлагаемое правило: ${prop.summary}",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -777,7 +810,11 @@ fun AiTab() {
                                                     }
                                                 },
                                             ) {
-                                                Text("Добавить это правило")
+                                                Text(when (prop.kind) {
+                                                    AiProposalKind.SEND_JOURNAL -> "Отправить"
+                                                    AiProposalKind.RECONNECT -> "Исправить"
+                                                    else -> if (msg.siteSummary.startsWith("Строка журнала")) "Исправить" else "Добавить это правило"
+                                                })
                                             }
                                             OutlinedButton(
                                                 onClick = {
@@ -793,7 +830,7 @@ fun AiTab() {
                                     }
                                     AiProposalState.APPLIED -> {
                                         Text(
-                                            "Правило добавлено и применено ✓",
+                                            if (prop.kind in fixKinds) "Сделано ✓" else "Правило добавлено и применено ✓",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                             fontWeight = FontWeight.SemiBold,
@@ -801,48 +838,11 @@ fun AiTab() {
                                     }
                                     AiProposalState.DISMISSED -> {
                                         Text(
-                                            "Правило отклонено",
+                                            if (prop.kind in fixKinds) "Отклонено" else "Правило отклонено",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Поле ввода внизу чата (чат растёт вниз)
-                item(key = "chat_input_bottom") {
-                    AppSectionCard(
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = chatInput,
-                                onValueChange = { chatInput = it },
-                                modifier = Modifier.weight(1f),
-                                singleLine = true,
-                                placeholder = { Text("Напишите сообщение или сайт…") },
-                                shape = RoundedCornerShape(14.dp),
-                            )
-                            Button(
-                                enabled = chatInput.isNotBlank() && !busy,
-                                onClick = {
-                                    val msg = chatInput.trim()
-                                    chatInput = ""
-                                    scope.launch { SmartAiEngine.sendChatMessage(context, msg) }
-                                },
-                            ) {
-                                if (busy) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                } else {
-                                    Icon(Icons.Filled.Send, contentDescription = "Отправить", modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -1208,6 +1208,28 @@ fun AiTab() {
                 }
             }
         }
+    }
+    // Поле ввода закреплено: с клавиатурой оно стоит прямо над ней, без неё — над меню.
+    if (section == 4) Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = bottomReserve + 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        OutlinedTextField(
+            value = chatInput,
+            onValueChange = { chatInput = it },
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            placeholder = { Text("Напишите сообщение или сайт…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            shape = RoundedCornerShape(14.dp),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { send() }),
+        )
+        Button(modifier = Modifier.heightIn(min = 48.dp), enabled = chatInput.isNotBlank() && !busy, onClick = { send() }) {
+            if (busy) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            else Icon(Icons.Filled.Send, contentDescription = "Отправить", modifier = Modifier.size(18.dp))
+        }
+    }
     }
 
     // 11. Диалог просмотра причин решения AI

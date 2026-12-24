@@ -4,6 +4,8 @@
     android:minHeight="70dp"
     android:updatePeriodMillis="0"
     android:initialLayout="@layout/tunnel_widget"
-    android:resizeMode="horizontal"
+    android:resizeMode="horizontal|vertical"
+    android:minResizeWidth="110dp"
+    android:minResizeHeight="50dp"
     android:widgetCategory="home_screen">
 </appwidget-provider>

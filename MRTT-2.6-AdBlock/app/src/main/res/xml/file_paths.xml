@@ -2,4 +2,5 @@
 <paths>
     <cache-path name="apk_updates" path="updates/" />
     <cache-path name="logs" path="logs/" />
+    <cache-path name="look" path="look/" />
 </paths>

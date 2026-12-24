@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
@@ -70,6 +71,13 @@ class QuickToggleTileService : TileService() {
         }
     }
 
+    /** В праздник у плитки другой рисунок. Цвет задаёт Android по состоянию. */
+    private fun showIcon() {
+        val look = LookStore.get(this)
+        val art = (if (look.holidayWidget) look.holidayOn()?.art else null) ?: R.drawable.ic_tile_custom
+        qsTile?.icon = Icon.createWithResource(this, art)
+    }
+
     private fun updateTileState() {
         if (TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value) {
             updateTileConnecting()
@@ -80,6 +88,7 @@ class QuickToggleTileService : TileService() {
 
     private fun updateTileConnecting() {
         val tile = qsTile ?: return
+        showIcon()
         tile.state = Tile.STATE_UNAVAILABLE
         tile.label = "MRTT"
         if (Build.VERSION.SDK_INT >= 29) {
@@ -90,6 +99,7 @@ class QuickToggleTileService : TileService() {
 
     private fun updateTile(running: Boolean) {
         val tile = qsTile ?: return
+        showIcon()
         if (running) {
             tile.state = Tile.STATE_ACTIVE
             tile.label = "MRTT: Вкл"

@@ -113,27 +113,40 @@ internal fun ServersTab(serversStore: ServersStore, servers: List<ManagedServer>
         is ServersTabScreen.ServerOverview -> "overview:${current.serverId}"
         is ServersTabScreen.AccessList -> "access:${current.serverId}"
     }
-    screenStateHolder.SaveableStateProvider(screenKey) {
-        when (val s = screen) {
-            is ServersTabScreen.ServerList -> ServerListScreen(
-                loadedServers = servers,
-                onOpenServer = { id -> screen = ServersTabScreen.ServerOverview(id) },
-                onAddServer = { editing = "" },
-            )
-            is ServersTabScreen.ServerOverview -> ServerOverviewHost(
-                serversStore = serversStore,
-                servers = servers,
-                serverId = s.serverId,
-                onOpenAccess = { screen = ServersTabScreen.AccessList(s.serverId) },
-                onOpenDeploy = { editing = s.serverId },
-                onBack = { screen = ServersTabScreen.ServerList },
-            )
-            is ServersTabScreen.AccessList -> AccessListHost(
-                servers = servers,
-                serverId = s.serverId,
-                onBack = { screen = ServersTabScreen.ServerOverview(s.serverId) },
-            )
+    val list: @Composable () -> Unit = {
+        ServerListScreen(
+            loadedServers = servers,
+            onOpenServer = { id -> screen = ServersTabScreen.ServerOverview(id) },
+            onAddServer = { editing = "" },
+        )
+    }
+    // На широком экране список остаётся слева, а открытый сервер стоит справа.
+    val twoPanes = rememberAppWindowLayout().twoPanes
+    val detail: @Composable () -> Unit = {
+        screenStateHolder.SaveableStateProvider(screenKey) {
+            when (val s = screen) {
+                is ServersTabScreen.ServerList -> if (!twoPanes) list() else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("Выберите сервер слева", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                is ServersTabScreen.ServerOverview -> ServerOverviewHost(
+                    serversStore = serversStore,
+                    servers = servers,
+                    serverId = s.serverId,
+                    onOpenAccess = { screen = ServersTabScreen.AccessList(s.serverId) },
+                    onOpenDeploy = { editing = s.serverId },
+                    onBack = { screen = ServersTabScreen.ServerList },
+                )
+                is ServersTabScreen.AccessList -> AccessListHost(
+                    servers = servers,
+                    serverId = s.serverId,
+                    onBack = { screen = ServersTabScreen.ServerOverview(s.serverId) },
+                )
+            }
         }
+    }
+    Row(Modifier.fillMaxSize()) {
+        if (twoPanes) Box(Modifier.weight(.8f)) { list() }
+        Box(Modifier.weight(1f)) { detail() }
     }
     editing?.let { id ->
         ServerForm(id.ifEmpty { null }, onSave = { savedId ->

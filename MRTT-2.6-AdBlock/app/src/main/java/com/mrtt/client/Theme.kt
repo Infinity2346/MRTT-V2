@@ -224,7 +224,7 @@ private val MrttLightColorScheme = lightColorScheme(
     surfaceTint = Color.Transparent,
 )
 
-private fun getAppColorScheme(palette: String, isDark: Boolean): androidx.compose.material3.ColorScheme {
+internal fun getAppColorScheme(palette: String, isDark: Boolean): androidx.compose.material3.ColorScheme {
     return when (palette) {
         "mrtt" -> if (isDark) MrttDarkColorScheme else MrttLightColorScheme
         "espresso" -> if (isDark) DarkColorScheme else LightColorScheme

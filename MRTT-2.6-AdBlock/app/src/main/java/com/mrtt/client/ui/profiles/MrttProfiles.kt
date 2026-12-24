@@ -67,6 +67,8 @@ internal fun MrttProfiles(
     hideAddress: Boolean,
     scanQr: () -> Unit,
     link: String?, onLinkHandled: () -> Unit,
+    /** Ссылка с NFC-метки: сначала показать название и спросить. */
+    confirmLink: Boolean = false,
     file: Uri?, onFileHandled: () -> Unit, requestImport: Boolean, onImportHandled: () -> Unit) {
     val context = LocalContext.current
     if (state == null) {
@@ -147,6 +149,12 @@ internal fun MrttProfiles(
     suspend fun importText(raw: String) {
         val text = raw.trim()
         if (saving || text.isEmpty()) return
+        if (text.startsWith(LookShare.SCHEME, true)) {
+            input = ""
+            adding = false
+            AppActivity.pendingLook.value = Uri.parse(text)
+            return
+        }
         saving = true
         try {
             if (SubscriptionImport.isRemoteURL(text)) {
@@ -185,6 +193,10 @@ internal fun MrttProfiles(
     }
 
     suspend fun importFile(uri: Uri) {
+        if (withContext(Dispatchers.IO) { LookShare.looksLikeFile(context, uri) }) {
+            AppActivity.pendingLook.value = uri
+            return
+        }
         val text = withContext(Dispatchers.IO) {
             runCatching {
                 context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
@@ -210,8 +222,9 @@ internal fun MrttProfiles(
         when {
             link != null -> {
                 input = link
+                val ask = confirmLink
                 onLinkHandled()
-                scope.launch { importText(link) }
+                if (ask) { error = ""; adding = true } else scope.launch { importText(link) }
             }
             file != null -> {
                 onFileHandled()
@@ -397,6 +410,11 @@ internal fun MrttProfiles(
                 OutlinedTextField(input, { input = it.take(512_000); error = "" }, Modifier.fillMaxWidth(),
                     label = { Text("Конфиг или ссылка на подписку", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     minLines = 2, maxLines = 5, shape = MaterialTheme.shapes.small)
+                val found = remember(input) { LegacyMrttLink.importProfile(input) }
+                if (found != null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ProfileFlag(found)
+                    Text(found.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 if (error.isNotBlank()) Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }, confirmButton = {
@@ -558,6 +576,7 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, boundPro
                     if (boundProviders.isNotEmpty()) {
                         ProviderIcons(boundProviders, size = 16.dp)
                     }
+                    ProfileFlag(profile)
                     Text(
                         profile.name,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,

@@ -48,3 +48,10 @@ internal fun transportProviderTitle(provider: String, bound: Collection<String> 
     PROVIDER_BOTH, PROVIDER_ALL -> providerServices(provider, bound).joinToString(" + ") { transportProviderTitle(it) }
     else -> provider.uppercase()
 }
+
+/** «vk:4,max:3» из статистики клиента. */
+internal fun parseServiceWorkers(text: String): Map<String, Int> = text.split(',').mapNotNull { part ->
+    val service = part.substringBefore(':').trim()
+    val count = part.substringAfter(':', "").trim().toIntOrNull() ?: return@mapNotNull null
+    if (service in TRANSPORT_SERVICES && count > 0) service to count else null
+}.toMap()

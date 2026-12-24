@@ -33,12 +33,12 @@ const (
 	// не очищается принудительно: сброс перенёс бы TCP/QUIC на другой relay.
 	pinnedFlowMax = 4096
 	// pinnedSweepEveryMS — как часто чистить устаревшие потоки.
-	pinnedSweepEveryMS = 5_000
-	pinnedBurstBytes         = 32 * 1024
-	pinnedRefillPerMS        = 128
-	orderedRotateTCPBytes    = 256 * 1024
-	orderedRotateQUICBytes   = 128 * 1024
-	orderedCongestQueue      = 16
+	pinnedSweepEveryMS     = 5_000
+	pinnedBurstBytes       = 32 * 1024
+	pinnedRefillPerMS      = 128
+	orderedRotateTCPBytes  = 256 * 1024
+	orderedRotateQUICBytes = 128 * 1024
+	orderedCongestQueue    = 16
 )
 
 type flowKey struct {

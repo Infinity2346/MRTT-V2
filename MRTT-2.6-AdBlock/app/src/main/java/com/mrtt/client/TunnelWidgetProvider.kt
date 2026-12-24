@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.view.View
 import android.widget.RemoteViews
 import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
@@ -18,9 +19,7 @@ import kotlinx.coroutines.withContext
 class TunnelWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        for (appWidgetId in appWidgetIds) {
-            updateAppWidget(context, appWidgetManager, appWidgetId)
-        }
+        refresh(context)
     }
 
     companion object {
@@ -59,53 +58,24 @@ class TunnelWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        fun refresh(context: Context) =
+            updateWidgetState(context, TunnelManager.running.value, TunnelManager.stats.value)
+
         fun updateWidgetState(context: Context, running: Boolean, statsText: String?) {
             val appWidgetManager = AppWidgetManager.getInstance(context)
-            val thisWidget = ComponentName(context, TunnelWidgetProvider::class.java)
-            val allWidgetIds = appWidgetManager.getAppWidgetIds(thisWidget)
-            
-            for (widgetId in allWidgetIds) {
-                val views = RemoteViews(context.packageName, R.layout.tunnel_widget)
-                
-                // Update status dot and title
-                if (running) {
-                    views.setImageViewResource(R.id.widget_status_dot, R.drawable.widget_dot_green)
-                    views.setTextViewText(R.id.widget_status_title, "MRTT: Активен")
-                    views.setTextViewText(R.id.widget_stats_text, statsText ?: "Туннель запущен")
-                    views.setImageViewResource(R.id.widget_toggle_button, android.R.drawable.ic_media_pause)
-                    views.setInt(R.id.widget_toggle_button, "setColorFilter", android.graphics.Color.parseColor("#FF5252")) // Red pause button
-                } else {
-                    views.setImageViewResource(R.id.widget_status_dot, R.drawable.widget_dot_gray)
-                    views.setTextViewText(R.id.widget_status_title, "MRTT: Отключён")
-                    views.setTextViewText(R.id.widget_stats_text, "Нажмите для подключения")
-                    views.setImageViewResource(R.id.widget_toggle_button, android.R.drawable.ic_media_play)
-                    views.setInt(R.id.widget_toggle_button, "setColorFilter", android.graphics.Color.parseColor("#3DDC84")) // Green play button
-                }
-                
-                // Set click listener (targets non-exported receiver so third-party apps cannot toggle VPN)
-                val intent = Intent(context, TunnelWidgetToggleReceiver::class.java).apply {
-                    action = ACTION_TOGGLE
-                }
-                val pendingIntent = PendingIntent.getBroadcast(
-                    context, 0, intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                views.setOnClickPendingIntent(R.id.widget_toggle_button, pendingIntent)
-                
-                appWidgetManager.updateAppWidget(widgetId, views)
-            }
-        }
-
-        private fun updateAppWidget(context: Context, appWidgetManager: AppWidgetManager, appWidgetId: Int) {
+            val ids = appWidgetManager.getAppWidgetIds(ComponentName(context, TunnelWidgetProvider::class.java))
+            if (ids.isEmpty()) return
+            val look = LookStore.get(context)
+            val holiday = if (look.holidayWidget) look.holidayOn() else null
             val views = RemoteViews(context.packageName, R.layout.tunnel_widget)
-            val running = TunnelManager.running.value
-            val stats = TunnelManager.stats.value
-            
-            // Set initial state
+            views.setInt(R.id.widget_root, "setBackgroundResource",
+                holiday?.widgetBackground ?: R.drawable.tunnel_widget_background)
+            views.setViewVisibility(R.id.widget_holiday, if (holiday != null) View.VISIBLE else View.GONE)
+            if (holiday != null) views.setImageViewResource(R.id.widget_holiday, holiday.art)
             if (running) {
                 views.setImageViewResource(R.id.widget_status_dot, R.drawable.widget_dot_green)
                 views.setTextViewText(R.id.widget_status_title, "MRTT: Активен")
-                views.setTextViewText(R.id.widget_stats_text, stats)
+                views.setTextViewText(R.id.widget_stats_text, statsText ?: "Туннель запущен")
                 views.setImageViewResource(R.id.widget_toggle_button, android.R.drawable.ic_media_pause)
                 views.setInt(R.id.widget_toggle_button, "setColorFilter", android.graphics.Color.parseColor("#FF5252"))
             } else {
@@ -115,17 +85,11 @@ class TunnelWidgetProvider : AppWidgetProvider() {
                 views.setImageViewResource(R.id.widget_toggle_button, android.R.drawable.ic_media_play)
                 views.setInt(R.id.widget_toggle_button, "setColorFilter", android.graphics.Color.parseColor("#3DDC84"))
             }
-            
-            val intent = Intent(context, TunnelWidgetToggleReceiver::class.java).apply {
-                action = ACTION_TOGGLE
-            }
-            val pendingIntent = PendingIntent.getBroadcast(
-                context, 0, intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            views.setOnClickPendingIntent(R.id.widget_toggle_button, pendingIntent)
-            
-            appWidgetManager.updateAppWidget(appWidgetId, views)
+            // Получатель не экспортирован: чужие приложения не могут переключить VPN.
+            val intent = Intent(context, TunnelWidgetToggleReceiver::class.java).apply { action = ACTION_TOGGLE }
+            views.setOnClickPendingIntent(R.id.widget_toggle_button, PendingIntent.getBroadcast(
+                context, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+            appWidgetManager.updateAppWidget(ids, views)
         }
 
         private fun openVpnPermissionActivity(context: Context) {

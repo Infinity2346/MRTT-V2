@@ -331,7 +331,7 @@ object VkAuthWebViewManager {
             pendingIntentToStart = intent
             showAuthNotification(context, VkAuthScreenMode.LOGIN, null)
 
-            if (MainActivity.isForeground) {
+            if (AppActivity.isForeground) {
                 context.startActivity(intent)
             }
 
@@ -370,7 +370,7 @@ object VkAuthWebViewManager {
             pendingIntentToStart = intent
             showAuthNotification(context, VkAuthScreenMode.LOGIN, null)
 
-            if (MainActivity.isForeground) {
+            if (AppActivity.isForeground) {
                 context.startActivity(intent)
             }
 
@@ -443,7 +443,7 @@ object VkAuthWebViewManager {
             pendingIntentToStart = intent
             showAuthNotification(context, VkAuthScreenMode.JOIN_CALL, cleanHash)
 
-            if (MainActivity.isForeground) {
+            if (AppActivity.isForeground) {
                 try {
                     context.startActivity(intent)
                 } catch (e: Exception) {
@@ -638,7 +638,7 @@ object VkAuthWebViewManager {
                     }
                     webChromeClient = WebChromeClient()
                     // Без attach к иерархии со 2-го раза Chromium часто не дорисовывает SPA-кнопки.
-                    val host = MainActivity.currentActivity
+                    val host = AppActivity.currentActivity
                         ?.findViewById<ViewGroup>(android.R.id.content)
                     if (host != null) {
                         val lp = FrameLayout.LayoutParams(360, 640)
@@ -821,7 +821,7 @@ object VkAuthWebViewManager {
             pendingIntentToStart = intent
             showAuthNotification(context, VkAuthScreenMode.TOKEN, null)
 
-            if (MainActivity.isForeground) {
+            if (AppActivity.isForeground) {
                 context.startActivity(intent)
             }
 
@@ -961,7 +961,7 @@ object VkAuthWebViewManager {
     """
 
     private fun showAuthNotification(context: Context, mode: VkAuthScreenMode, hash: String?) {
-        if (MainActivity.isForeground) return
+        if (AppActivity.isForeground) return
         if (!NotificationHelper.areNotificationsEnabled(context)) return
         NotificationHelper.ensureAuxChannel(
             context,

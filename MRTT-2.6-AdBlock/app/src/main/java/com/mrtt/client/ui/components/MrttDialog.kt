@@ -13,6 +13,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -36,6 +41,7 @@ internal fun MrttMenu(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MrttDialog(
     onDismissRequest: () -> Unit,
@@ -53,7 +59,11 @@ internal fun MrttDialog(
     )
     Dialog(onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
-            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(.92f).heightIn(max = maxHeight),
+            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(.92f).heightIn(max = maxHeight).onKeyEvent {
+                if (it.key != Key.Escape) return@onKeyEvent false
+                if (it.type == KeyEventType.KeyUp) onDismissRequest()
+                true
+            },
             shape = MaterialTheme.shapes.extraLarge,
             color = theme.surfaceContainer.copy(alpha = if (isDark) 0.95f else 0.97f),
             contentColor = theme.onSurface,
@@ -64,7 +74,8 @@ internal fun MrttDialog(
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                     ProvideTextStyle(MaterialTheme.typography.bodyMedium) { text() }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End)) {
+                // С крупным шрифтом кнопки переходят на вторую строку, а не обрезаются.
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End)) {
                     dismissButton()
                     confirmButton()
                 }

@@ -71,6 +71,9 @@ func TestDNSServesPreviousAddressWhileRefreshing(t *testing.T) {
 			t.Fatalf("срок прошлого адреса %v", ttl)
 		}
 	}
+	for i := 0; i < 200 && calls.Load() < 2; i++ {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if calls.Load() != 2 {
 		t.Fatalf("запросов %d, нужен один фоновый", calls.Load())
 	}

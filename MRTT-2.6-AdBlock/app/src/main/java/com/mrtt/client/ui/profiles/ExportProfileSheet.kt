@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -75,6 +76,10 @@ fun ExportProfileSheet(
         }
     }
 
+    val hasNfc = remember(context) { com.mrtt.client.NfcShare.adapter(context) != null }
+    var nfc by remember { mutableStateOf(false) }
+    if (nfc && link != null) NfcDialog(link) { nfc = false }
+
     ModalBottomSheet(onDismissRequest = onDismissRequest, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             modifier = Modifier
@@ -90,6 +95,11 @@ fun ExportProfileSheet(
                 Toast.makeText(context, "Ссылка скопирована", Toast.LENGTH_SHORT).show()
             }
             if (link != null) {
+                if (hasNfc) TextButton(onClick = { nfc = true }, modifier = Modifier.align(Alignment.End)) {
+                    Icon(Icons.Default.Nfc, null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Записать на NFC")
+                }
                 TextButton(
                     onClick = { createDocumentLauncher.launch("${profile.name}.conf") },
                     modifier = Modifier.align(Alignment.End),

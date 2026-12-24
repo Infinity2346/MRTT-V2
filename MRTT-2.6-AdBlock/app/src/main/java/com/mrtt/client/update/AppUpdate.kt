@@ -16,22 +16,28 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import androidx.core.content.FileProvider
+import java.security.MessageDigest
 
 const val UPDATE_CHECK_NEVER = -1
 const val DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12
 
 private const val UPDATE_LOG_TAG = "MRTT"
-private const val GITHUB_RELEASES_URL = "https://api.github.com/repos/ttrroyy/MRTT/releases?per_page=30"
-private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/ttrroyy/MRTT/releases/latest"
-private const val GITHUB_LATEST_RELEASE_WEB_URL = "https://github.com/ttrroyy/MRTT/releases/latest"
-private const val GITHUB_RELEASE_TAG_URL_PREFIX = "https://github.com/ttrroyy/MRTT/releases/tag/"
-private const val GITHUB_RELEASE_BY_TAG_URL_PREFIX = "https://api.github.com/repos/ttrroyy/MRTT/releases/tags/"
-private const val GITHUB_TAGS_URL = "https://api.github.com/repos/ttrroyy/MRTT/tags?per_page=100"
-private const val GITHUB_TAG_TREE_URL_PREFIX = "https://github.com/ttrroyy/MRTT/tree/"
+internal const val PROJECT_URL = "https://github.com/Infinity2346/MRTT-V2"
+private const val GITHUB_API = "https://api.github.com/repos/Infinity2346/MRTT-V2"
+private const val GITHUB_RELEASES_URL = "$GITHUB_API/releases?per_page=30"
+private const val GITHUB_LATEST_RELEASE_URL = "$GITHUB_API/releases/latest"
+private const val GITHUB_LATEST_RELEASE_WEB_URL = "$PROJECT_URL/releases/latest"
+private const val GITHUB_RELEASE_TAG_URL_PREFIX = "$PROJECT_URL/releases/tag/"
+private const val GITHUB_RELEASE_BY_TAG_URL_PREFIX = "$GITHUB_API/releases/tags/"
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = 30L * 60L * 1000L
 private const val MAX_UPDATE_BYTES = 128L * 1024L * 1024L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
+/** Имя выпуска этого проекта: mrtt-<версия>-<номер сборки>. */
+private val BUILD_TAG_REGEX = Regex("mrtt-(\\d+(?:\\.\\d+)*)-(\\d+)", RegexOption.IGNORE_CASE)
+private val SERVER_UPDATE_REGEX = Regex("обновите и сервер", RegexOption.IGNORE_CASE)
 
 @Volatile
 private var githubApiCooldownUntilMs = 0L
@@ -41,19 +47,27 @@ fun updateIntervalHoursToMillis(hours: Int): Long? = when {
     else -> hours * 60L * 60L * 1000L
 }
 
+/** Установленная сборка в том же виде, что и имя выпуска. */
+internal val installedReleaseTag: String
+    get() = if (BuildConfig.BUILD_NUMBER == "0") "v${BuildConfig.VERSION_NAME.removePrefix("v")}"
+    else "mrtt-${BuildConfig.VERSION_NAME}-${BuildConfig.BUILD_NUMBER}"
+
+/** «сборка 123», а для чужих имён — само имя. */
+internal fun releaseTitle(tag: String): String {
+    val build = parseVersionTag(tag).build ?: return tag
+    return "сборка $build"
+}
+
 data class AppReleaseInfo(
     val versionTag: String,
     val releaseUrl: String,
-    val source: RemoteVersionSource,
     val downloadUrl: String? = null,
+    val checksumUrl: String? = null,
     val releaseNotes: String = "",
     val isPrerelease: Boolean = false,
+    /** Одна из пропущенных сборок просит обновить и сервер. */
+    val serverUpdate: Boolean = false,
 )
-
-enum class RemoteVersionSource {
-    Release,
-    Tag
-}
 
 internal suspend fun checkPublishedMRTTRelease(includePrerelease: Boolean): AppReleaseInfo? =
     withContext(Dispatchers.IO) { fetchLatestReleaseFromList(includePrerelease) }
@@ -67,10 +81,7 @@ suspend fun fetchLatestReleaseInfo(
     val release = fetchLatestReleaseFromList(includePrerelease)
         ?: fetchReleaseFromLatestEndpoint(includePrerelease)
         ?: fetchReleaseFromLatestWebRedirect(includePrerelease)
-    if (release != null) {
-        return@withContext if (release.downloadUrl.isNullOrBlank()) enrichReleaseWithAssets(release) ?: release else release
-    }
-    if (includePrerelease) null else fetchLatestTagFromList()
+    if (release?.downloadUrl.isNullOrBlank() && release != null) enrichReleaseWithAssets(release) ?: release else release
 }
 
 fun isNewerVersion(local: String, remote: String, includePrerelease: Boolean = false): Boolean {
@@ -86,6 +97,8 @@ fun isNewerVersion(local: String, remote: String, includePrerelease: Boolean = f
         if (remotePart > localPart) return true
         if (remotePart < localPart) return false
     }
+    if (remoteParsed.build != null) return remoteParsed.build > (localParsed.build ?: 0)
+    if (localParsed.build != null) return false
 
     val localPre = localParsed.prerelease
     val remotePre = remoteParsed.prerelease
@@ -98,9 +111,13 @@ fun isNewerVersion(local: String, remote: String, includePrerelease: Boolean = f
 private data class ParsedVersionTag(
     val core: List<Int>,
     val prerelease: String?,
+    val build: Int? = null,
 )
 
 private fun parseVersionTag(version: String): ParsedVersionTag {
+    BUILD_TAG_REGEX.matchEntire(version.trim())?.let { match ->
+        return ParsedVersionTag(match.groupValues[1].split('.').mapNotNull(String::toIntOrNull), null, match.groupValues[2].toIntOrNull())
+    }
     val normalized = normalizeVersionTag(version).removePrefix("v").removePrefix("V")
     val coreMatch = VERSION_NUMBER_REGEX.find(normalized)?.value ?: return ParsedVersionTag(emptyList(), null)
     val core = coreMatch.split('.').mapNotNull { it.toIntOrNull() }
@@ -133,50 +150,29 @@ private fun fetchLatestReleaseFromList(includePrerelease: Boolean): AppReleaseIn
         return null
     }
 
-    return selectPublishedRelease(releases, includePrerelease, android.os.Build.SUPPORTED_ABIS)
+    return selectPublishedRelease(releases, includePrerelease, android.os.Build.SUPPORTED_ABIS, installedReleaseTag)
 }
 
-internal fun selectPublishedRelease(releases: JSONArray, includePrerelease: Boolean, abis: Array<String>): AppReleaseInfo? {
+internal fun selectPublishedRelease(releases: JSONArray, includePrerelease: Boolean, abis: Array<String>,
+    installed: String? = null): AppReleaseInfo? {
     var bestRelease: AppReleaseInfo? = null
+    var serverUpdate = false
     for (i in 0 until releases.length()) {
         val json = releases.optJSONObject(i) ?: continue
         if (json.optBoolean("draft")) continue
         if (!includePrerelease && json.optBoolean("prerelease")) continue
         val release = json.toAppReleaseInfo(abis) ?: continue
         if (release.versionTag.contains("-legacy", ignoreCase = true)) continue
+        // Сборки могли пропустить: сервер нужно обновить, если об этом просила любая из них.
+        if (release.serverUpdate && installed != null && isNewerVersion(installed, release.versionTag, includePrerelease)) {
+            serverUpdate = true
+        }
         val previous = bestRelease
         if (previous == null || isNewerVersion(previous.versionTag, release.versionTag, includePrerelease)) {
             bestRelease = release
         }
     }
-    return bestRelease
-}
-
-private fun fetchLatestTagFromList(): AppReleaseInfo? {
-    val response = fetchGitHubApi(GITHUB_TAGS_URL) ?: return null
-    val tags = try {
-        JSONArray(response)
-    } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse tags list", e)
-        return null
-    }
-
-    var bestTag: AppReleaseInfo? = null
-    for (i in 0 until tags.length()) {
-        val json = tags.optJSONObject(i) ?: continue
-        val tagName = normalizeVersionTag(json.optString("name"))
-        if (tagName.isBlank() || tagName.contains("-legacy", ignoreCase = true)) continue
-        val tag = AppReleaseInfo(
-            versionTag = tagName,
-            releaseUrl = "$GITHUB_TAG_TREE_URL_PREFIX$tagName",
-            source = RemoteVersionSource.Tag,
-            downloadUrl = null
-        )
-        if (bestTag == null || isNewerVersion(bestTag.versionTag, tag.versionTag)) {
-            bestTag = tag
-        }
-    }
-    return bestTag
+    return bestRelease?.copy(serverUpdate = serverUpdate || bestRelease.serverUpdate)
 }
 
 private fun fetchReleaseFromLatestEndpoint(includePrerelease: Boolean): AppReleaseInfo? {
@@ -194,7 +190,10 @@ private fun fetchReleaseFromLatestEndpoint(includePrerelease: Boolean): AppRelea
 private fun fetchReleaseFromLatestWebRedirect(includePrerelease: Boolean): AppReleaseInfo? {
     var conn: HttpURLConnection? = null
     return try {
-        conn = URL(GITHUB_LATEST_RELEASE_WEB_URL).openConnection() as HttpURLConnection
+        // Здесь нужен сам переход: в его адресе стоит номер сборки.
+        val address = URL(GITHUB_LATEST_RELEASE_WEB_URL)
+        conn = if (updatesThroughTunnel && TunnelManager.running.value) TunnelHttpConnection(address)
+            else address.openConnection() as HttpURLConnection
         applyNoCacheHeaders(conn)
         conn.instanceFollowRedirects = false
         conn.requestMethod = "GET"
@@ -210,7 +209,7 @@ private fun fetchReleaseFromLatestWebRedirect(includePrerelease: Boolean): AppRe
             val versionTag = extractTagFromReleaseUrl(releaseUrl)
             if (!versionTag.isNullOrBlank() && !versionTag.contains("-legacy", ignoreCase = true) &&
                 (includePrerelease || parseVersionTag(versionTag).prerelease == null)) {
-                return AppReleaseInfo(versionTag, releaseUrl, RemoteVersionSource.Release, null)
+                return AppReleaseInfo(versionTag, releaseUrl)
             }
         }
 
@@ -219,7 +218,7 @@ private fun fetchReleaseFromLatestWebRedirect(includePrerelease: Boolean): AppRe
             val versionTag = Regex("/releases/tag/([^\"?#<]+)").find(response)?.groupValues?.getOrNull(1)
             if (!versionTag.isNullOrBlank() && !versionTag.contains("-legacy", ignoreCase = true) &&
                 (includePrerelease || parseVersionTag(versionTag).prerelease == null)) {
-                return AppReleaseInfo(versionTag, "$GITHUB_RELEASE_TAG_URL_PREFIX$versionTag", RemoteVersionSource.Release, null)
+                return AppReleaseInfo(versionTag, "$GITHUB_RELEASE_TAG_URL_PREFIX$versionTag")
             }
         }
 
@@ -244,28 +243,54 @@ private fun fetchGitHubApi(url: String): String? {
     )
 }
 
-private fun fetchHttpText(
+/** GitHub напрямую не открылся — пробуем через VPN, если он включён. */
+@Volatile
+private var updatesThroughTunnel = false
+
+/** Готовый ответ. Через VPN переходы не выполняются сами, а файлы GitHub лежат на другом адресе. */
+private fun openUpdateConnection(address: String, limit: Int = 0, prepare: (HttpURLConnection) -> Unit): HttpURLConnection {
+    val tunnel = updatesThroughTunnel && TunnelManager.running.value
+    var url = URL(address)
+    repeat(6) {
+        val conn = if (tunnel) TunnelHttpConnection(url, limit = limit) else url.openConnection() as HttpURLConnection
+        prepare(conn)
+        if (!tunnel || conn.responseCode !in 300..399) return conn
+        val next = conn.getHeaderField("Location")
+        conn.disconnect()
+        url = URL(url, checkNotNull(next) { "Пустой переход" })
+        check(url.protocol == "https") { "Небезопасный переход" }
+    }
+    error("Слишком много переходов")
+}
+
+private fun fetchHttpText(url: String, sourceLabel: String, accept: String, isGitHubApi: Boolean = false): String? {
+    fetchHttpTextOnce(url, sourceLabel, accept, isGitHubApi)?.let { return it }
+    if (!TunnelManager.running.value || System.currentTimeMillis() < githubApiCooldownUntilMs && isGitHubApi) return null
+    updatesThroughTunnel = !updatesThroughTunnel
+    return fetchHttpTextOnce(url, sourceLabel, accept, isGitHubApi)
+}
+
+private fun fetchHttpTextOnce(
     url: String,
     sourceLabel: String,
     accept: String,
-    isGitHubApi: Boolean = false
+    isGitHubApi: Boolean,
 ): String? {
     var conn: HttpURLConnection? = null
     return try {
-        conn = URL(url).openConnection() as HttpURLConnection
-        applyNoCacheHeaders(conn)
-        conn.requestMethod = "GET"
-        conn.setRequestProperty("Accept", accept)
-        if (isGitHubApi) {
-            conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+        conn = openUpdateConnection(url) {
+            applyNoCacheHeaders(it)
+            it.requestMethod = "GET"
+            it.setRequestProperty("Accept", accept)
+            if (isGitHubApi) it.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            it.setRequestProperty("User-Agent", "MRTTAndroid/${BuildConfig.VERSION_NAME}")
+            it.connectTimeout = 8_000
+            it.readTimeout = 8_000
         }
-        conn.setRequestProperty("User-Agent", "MRTTAndroid/${BuildConfig.VERSION_NAME}")
-        conn.connectTimeout = 8_000
-        conn.readTimeout = 8_000
 
         val responseCode = conn.responseCode
-        val stream = if (responseCode in 200..299) conn.inputStream else conn.errorStream
-        val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        val response = (if (responseCode in 200..299 || conn is TunnelHttpConnection) conn.inputStream else conn.errorStream)
+            ?.bufferedReader()?.use { it.readText() }.orEmpty()
 
         if (responseCode in 200..299) {
             if (isGitHubApi) githubApiCooldownUntilMs = 0L
@@ -348,22 +373,35 @@ private fun JSONObject.toAppReleaseInfo(abis: Array<String> = android.os.Build.S
     if (versionTag.isBlank() || releaseUrl.isBlank()) return null
 
     val assets = optJSONArray("assets")
-    val downloadUrl = if (assets != null) pickApkAssetUrl(assets, abis) else null
-
+    val notes = optString("body")
     return AppReleaseInfo(
         versionTag,
         releaseUrl,
-        RemoteVersionSource.Release,
-        downloadUrl,
-        releaseNotes = optString("body").trim(),
+        downloadUrl = assets?.let { pickApkAssetUrl(it, abis) },
+        checksumUrl = assets?.let { list ->
+            (0 until list.length()).mapNotNull(list::optJSONObject).firstOrNull { it.optString("name") == "SHA256SUMS.txt" }
+                ?.optString("browser_download_url")?.trim()?.takeIf(String::isNotEmpty)
+        },
+        releaseNotes = releaseHighlights(notes),
         isPrerelease = optBoolean("prerelease"),
+        serverUpdate = SERVER_UPDATE_REGEX.containsMatchIn(notes.substringBefore("### История")),
     )
+}
+
+/** Из описания выпуска остаётся только «что изменено», без разметки и сведений о сборке. */
+internal fun releaseHighlights(body: String): String {
+    val text = body.replace("\r", "")
+    val section = text.substringAfter("### Что изменено", "").substringAfter('\n', "").substringBefore("\n### ").ifBlank { text }
+    return section.lineSequence().map { line ->
+        line.trim().removePrefix("- ").let { if (line.trim().startsWith("- ")) "• $it" else it }
+            .replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1").replace(Regex("[*`#]+"), "").trim()
+    }.filter { it.isNotEmpty() && !SERVER_UPDATE_REGEX.containsMatchIn(it) }.joinToString("\n").take(4000)
 }
 
 private fun normalizeVersionTag(version: String): String {
     val trimmed = version.trim()
     if (trimmed.isBlank()) return ""
-    return if (trimmed.startsWith("v", ignoreCase = true)) trimmed else "v$trimmed"
+    return if (trimmed.startsWith("v", ignoreCase = true) || BUILD_TAG_REGEX.matches(trimmed)) trimmed else "v$trimmed"
 }
 
 private fun extractTagFromReleaseUrl(releaseUrl: String): String? {
@@ -387,7 +425,9 @@ sealed class DownloadState {
     data class Error(val message: String) : DownloadState()
 }
 
-fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): Flow<DownloadState> = flow {
+fun downloadUpdate(context: Context, release: AppReleaseInfo): Flow<DownloadState> = flow {
+    val downloadUrl = checkNotNull(release.downloadUrl)
+    val versionTag = release.versionTag
     emit(DownloadState.Downloading(null))
     var conn: HttpURLConnection? = null
     var partial: File? = null
@@ -396,14 +436,18 @@ fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): F
         check(updatesDir.isDirectory || updatesDir.mkdirs()) { "Не удалось создать каталог обновлений" }
         val safeTag = versionTag.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
         val apkFile = File(updatesDir, "MRTT_$safeTag.apk")
+        val name = downloadUrl.substringAfterLast('/')
+        val expected = release.checksumUrl?.let { fetchHttpText(it, "SHA256SUMS", "text/plain") }?.let { checksumOf(it, name) }
+        check(expected != null) { "Не удалось получить контрольную сумму. Попробуйте позже." }
         
-        conn = URL(downloadUrl).openConnection() as HttpURLConnection
-        conn.requestMethod = "GET"
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 15_000
-        conn.setRequestProperty("User-Agent", "MRTTAndroid/${BuildConfig.VERSION_NAME}")
-        conn.setRequestProperty("Accept-Encoding", "identity")
-        conn.instanceFollowRedirects = true
+        conn = openUpdateConnection(downloadUrl, MAX_UPDATE_BYTES.toInt()) {
+            it.requestMethod = "GET"
+            it.connectTimeout = 15_000
+            it.readTimeout = 15_000
+            it.setRequestProperty("User-Agent", "MRTTAndroid/${BuildConfig.VERSION_NAME}")
+            it.setRequestProperty("Accept-Encoding", "identity")
+            it.instanceFollowRedirects = true
+        }
         
         val responseCode = conn.responseCode
         if (responseCode !in 200..299) {
@@ -415,6 +459,7 @@ fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): F
         check(totalBytes <= MAX_UPDATE_BYTES) { "Файл обновления слишком большой" }
         val temporary = File.createTempFile("MRTT_", ".apk.part", updatesDir)
         partial = temporary
+        val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(8192)
         var downloadedBytes = 0L
         var lastEmitTime = 0L
@@ -428,6 +473,7 @@ fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): F
                     check(downloadedBytes <= MAX_UPDATE_BYTES) { "Файл обновления слишком большой" }
                     check(totalBytes < 0 || downloadedBytes <= totalBytes) { "Размер файла обновления не совпадает с заявленным" }
                     output.write(buffer, 0, bytesRead)
+                    digest.update(buffer, 0, bytesRead)
                     val now = System.currentTimeMillis()
                     if (totalBytes > 0 && now - lastEmitTime > 100) {
                         lastEmitTime = now
@@ -438,17 +484,47 @@ fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): F
         }
         currentCoroutineContext().ensureActive()
         check(downloadedBytes > 0 && (totalBytes < 0 || totalBytes == downloadedBytes)) { "Файл обновления скачан не полностью" }
+        check(digest.digest().joinToString("") { "%02x".format(it) } == expected) {
+            "Контрольная сумма не совпала. Файл удалён."
+        }
+        apkProblem(context, temporary)?.let { error(it) }
         check(temporary.renameTo(apkFile)) { "Не удалось сохранить файл обновления" }
         updatesDir.listFiles()?.filter { it != apkFile && it.extension == "apk" }?.forEach { it.delete() }
         emit(DownloadState.Finished(apkFile))
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        emit(DownloadState.Error(e.message ?: "Unknown error"))
+        emit(DownloadState.Error(e.message ?: "Не удалось скачать файл"))
     } finally {
         conn?.disconnect()
         partial?.delete()
     }
+}
+
+/** Строка SHA256SUMS.txt: «<сумма>  <файл>». */
+internal fun checksumOf(sums: String, name: String): String? = sums.lineSequence()
+    .map { it.trim().split(Regex("\\s+"), limit = 2) }
+    .firstOrNull { it.size == 2 && it[1].removePrefix("*").removePrefix("./") == name && it[0].length == 64 }
+    ?.get(0)?.lowercase()
+
+/** Почему скачанный файл нельзя ставить поверх этого приложения; null — можно. */
+private fun apkProblem(context: Context, apk: File): String? {
+    fun signers(info: PackageInfo): Set<String> {
+        val signing = info.signingInfo ?: return emptySet()
+        val certificates = if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
+        return certificates.orEmpty().map { android.util.Base64.encodeToString(it.toByteArray(), android.util.Base64.NO_WRAP) }.toSet()
+    }
+    val packages = context.packageManager
+    val archive = packages.getPackageArchiveInfo(apk.path, PackageManager.GET_SIGNING_CERTIFICATES)
+        ?: return "Скачанный файл повреждён. Он удалён."
+    if (archive.packageName != context.packageName) return "Это не MRTT. Файл удалён."
+    val installed = packages.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+    val own = signers(installed)
+    val other = signers(archive)
+    // Старые Android не отдают подпись файла; тогда её проверит сам установщик.
+    if (own.isNotEmpty() && other.isNotEmpty() && own.none { it in other }) return "Подпись не совпала. Файл удалён."
+    if (archive.longVersionCode < installed.longVersionCode) return "Эта сборка старее установленной. Файл удалён."
+    return null
 }
 
 fun installApk(context: Context, apkFile: File) {

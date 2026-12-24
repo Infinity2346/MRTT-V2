@@ -4,12 +4,22 @@ import com.mrtt.client.ui.DeploymentStatusButton
 import com.mrtt.client.ui.SshHostConfirmation
 
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.ui.draw.drawWithCache
 import com.mrtt.client.ui.LiquidBackdrop
 import com.mrtt.client.ui.LiquidFloatingBottomBar
 import com.mrtt.client.ui.LiquidFloatingBottomBarItem
 import com.mrtt.client.ui.LocalLiquidTabActive
 import com.mrtt.client.ui.LocalNavBarBottomReserve
+import com.mrtt.client.ui.AppWindowLayout
+import com.mrtt.client.ui.FoldSplit
+import com.mrtt.client.ui.HolidayIconQuestion
+import com.mrtt.client.ui.HolidayPreviewBar
+import com.mrtt.client.ui.LocalWindowFold
+import com.mrtt.client.ui.NavigationSideRail
+import com.mrtt.client.ui.RailItem
+import com.mrtt.client.ui.ReadableWidth
+import com.mrtt.client.ui.ReceivedLookDialog
+import com.mrtt.client.ui.rememberAppWindowLayout
+import com.mrtt.client.ui.rememberWindowFold
 import com.mrtt.client.ui.MissingAppsGlassOverlay
 import com.mrtt.client.ui.layerLiquidBackdrop
 import com.mrtt.client.ui.rememberLayerLiquidBackdrop
@@ -22,6 +32,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -60,10 +71,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
@@ -94,7 +103,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.withContext
 
-class MainActivity : ComponentActivity() {
+class AppActivity : ComponentActivity() {
 
     private val batteryLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         // Диалог оптимизации батареи закрыт — VPN-разрешение запрашиваем только при подключении.
@@ -142,13 +151,16 @@ class MainActivity : ComponentActivity() {
             set(value) {}
 
         // Статическая ссылка на текущую Activity
-        var currentActivity: MainActivity? = null
+        var currentActivity: AppActivity? = null
 
         // URI файла, ожидающего импорта
         val pendingFileUri = mutableStateOf<Uri?>(null)
         val pendingProfileLink = mutableStateOf<String?>(null)
         val pendingMissingAppsMessage = mutableStateOf<String?>(null)
-
+        /** Ссылка пришла с NFC-метки: перед добавлением спросить. */
+        val pendingLinkFromTag = mutableStateOf(false)
+        /** Оформление от друга: mrttlook:// или файл. */
+        val pendingLook = mutableStateOf<Uri?>(null)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -169,13 +181,17 @@ class MainActivity : ComponentActivity() {
                         if (start) startTunnelFromShortcut() else TunnelControl.stop(applicationContext)
                     }.show()
             }
-            Intent.ACTION_VIEW -> {
-                val uri = intent.data
-                if (uri != null) {
-                    if (uri.scheme in setOf("mrtt", "mrttsub")) {
+            Intent.ACTION_VIEW, NfcAdapter.ACTION_NDEF_DISCOVERED -> {
+                val uri = intent.data ?: return
+                when (uri.scheme?.lowercase()) {
+                    "mrtt", "mrttsub" -> {
+                        pendingLinkFromTag.value = intent.action == NfcAdapter.ACTION_NDEF_DISCOVERED
                         pendingProfileLink.value = uri.toString()
-                    } else {
-                        pendingFileUri.value = uri
+                    }
+                    "mrttlook" -> pendingLook.value = uri
+                    else -> if (intent.action == Intent.ACTION_VIEW) {
+                        // Файл с оформлением — архив, конфиг — текст.
+                        if (LookShare.looksLikeFile(applicationContext, uri)) pendingLook.value = uri else pendingFileUri.value = uri
                     }
                 }
             }
@@ -193,7 +209,7 @@ class MainActivity : ComponentActivity() {
                     if (!isFinishing && !isDestroyed) {
                         pendingMissingAppsMessage.value = missing
                     } else {
-                        Toast.makeText(this@MainActivity, missing, Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@AppActivity, missing, Toast.LENGTH_LONG).show()
                     }
                 } else if (!isFinishing && !isDestroyed) {
                     prepareVpnThen { TunnelControl.startFromSavedSettings(appContext) }
@@ -217,6 +233,15 @@ class MainActivity : ComponentActivity() {
         activeActivities--
         if (currentActivity == this) {
             currentActivity = null
+        }
+        // Праздничный значок меняется, только когда MRTT ушёл с экрана.
+        if (activeActivities == 0) {
+            val app = applicationContext
+            TunnelManager.scope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.delay(1_500)
+                LookReceiver.applyIcon(app)
+                LookReceiver.schedule(app)
+            }
         }
     }
 
@@ -385,8 +410,51 @@ fun MainScreen(
     var openAppsRequest by rememberSaveable { mutableLongStateOf(0L) }
     val appBackdrop = rememberLayerLiquidBackdrop()
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
-    val safeBottomInset = with(density) { WindowInsets.safeDrawing.getBottom(density).toDp() }
-    val navOverlayReserve = safeBottomInset + 86.dp
+    val layout = rememberAppWindowLayout()
+    val fold = rememberWindowFold()
+    // Меню отступает только от системной полоски: клавиатура его не поднимает, а прячет.
+    val ime = WindowInsets.ime
+    val systemBottom = with(density) { WindowInsets.systemBars.union(WindowInsets.displayCutout).getBottom(density).toDp() }
+    val navReservePx = with(density) { (systemBottom + if (layout.rail || layout.tiny) 8.dp else 86.dp).toPx() }
+    val keyboardOpen by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
+    val navOverlayReserve by remember(ime, density, navReservePx) {
+        derivedStateOf { with(density) { (navReservePx - ime.getBottom(density)).coerceAtLeast(0f).toDp() } }
+    }
+    val connecting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
+    val savedLook by remember(context) { LookStore.flow(context) }.collectAsStateWithLifecycle()
+    val holidayPreview by LookStore.preview.collectAsStateWithLifecycle()
+    val today = rememberLocalTime().toLocalDate()
+    val look = (savedLook ?: LookSettings()).let {
+        if (holidayPreview != null) it.copy(holidayBackground = true, holidayButton = true) else it
+    }
+    val holiday = holidayPreview ?: look.holidayOn(today)
+    val lookPicture = rememberLookPicture(look)
+    val activeProfile = profileList?.let { list -> list.profiles.firstOrNull { it.id == list.active } }
+    // Страны для флагов: вход узнаём по адресу, выход каскада — после подключения.
+    LaunchedEffect(profileList?.profiles?.map { it.id to it.peer }) {
+        profileList?.profiles?.let { ProfileCountries.refresh(context, it) }
+    }
+    LaunchedEffect(tunnelRunning, activeProfile?.id) {
+        val id = activeProfile?.id
+        if (tunnelRunning && id != null) {
+            kotlinx.coroutines.delay(5_000)
+            ProfileCountries.refreshExit(context, id)
+        }
+    }
+    LaunchedEffect(today) { LookReceiver.refresh(context) }
+    var receivedLook by remember { mutableStateOf<SharedLook?>(null) }
+    val pendingLook = AppActivity.pendingLook.value
+    LaunchedEffect(pendingLook) {
+        val uri = pendingLook ?: return@LaunchedEffect
+        AppActivity.pendingLook.value = null
+        val base = LookStore.get(context)
+        receivedLook = withContext(Dispatchers.IO) {
+            runCatching {
+                if (uri.scheme.equals("mrttlook", true)) LookShare.parseLink(uri.toString(), base) else LookShare.parseFile(context, uri, base)
+            }.getOrNull()
+        }
+        if (receivedLook == null) Toast.makeText(context, "Оформление не открылось: файл или ссылка повреждены", Toast.LENGTH_SHORT).show()
+    }
 
     LaunchedEffect(selectedTab) {
         if (selectedTab == 4) TunnelManager.clearUnreadErrors()
@@ -413,15 +481,15 @@ fun MainScreen(
         }
     }
 
-    val pendingFileUri = MainActivity.pendingFileUri.value
-    val pendingMissingApps = MainActivity.pendingMissingAppsMessage.value
+    val pendingFileUri = AppActivity.pendingFileUri.value
+    val pendingMissingApps = AppActivity.pendingMissingAppsMessage.value
     LaunchedEffect(pendingMissingApps) {
         if (pendingMissingApps != null) {
             missingAppsMessage = pendingMissingApps
-            MainActivity.pendingMissingAppsMessage.value = null
+            AppActivity.pendingMissingAppsMessage.value = null
         }
     }
-    val pendingProfileLink = MainActivity.pendingProfileLink.value
+    val pendingProfileLink = AppActivity.pendingProfileLink.value
     LaunchedEffect(pendingFileUri, pendingProfileLink) {
         if (pendingFileUri != null || pendingProfileLink != null) {
             selectedTab = 2
@@ -430,8 +498,12 @@ fun MainScreen(
 
     var pendingQrText by remember { mutableStateOf<String?>(null) }
     val scanQr = rememberQrScanner { contents ->
-        pendingQrText = contents
-        selectedTab = 2
+        if (contents.trim().startsWith(LookShare.SCHEME, true)) {
+            AppActivity.pendingLook.value = Uri.parse(contents.trim())
+        } else {
+            pendingQrText = contents
+            selectedTab = 2
+        }
     }
 
     LaunchedEffect(context.applicationContext) {
@@ -509,7 +581,9 @@ fun MainScreen(
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val cachedVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
-    val updateAvailable = cachedVersion.isNotBlank() && isNewerVersion(currentVersion, cachedVersion, includeBetaUpdates)
+    val skippedUpdate by settingsStore.updateSkipVersion.collectAsStateWithLifecycle(initialValue = "")
+    val updateAvailable = cachedVersion.isNotBlank() && cachedVersion != skippedUpdate &&
+        isNewerVersion(installedReleaseTag, cachedVersion, includeBetaUpdates)
     LaunchedEffect(lifecycle, updateCheckIntervalHours, includeBetaUpdates) {
         if (BuildConfig.DEBUG || updateCheckIntervalHours == UPDATE_CHECK_NEVER) return@LaunchedEffect
         val cooldown = updateIntervalHoursToMillis(updateCheckIntervalHours) ?: 12L * 60L * 60L * 1000L
@@ -519,7 +593,7 @@ fun MainScreen(
                 return@repeatOnLifecycle
             }
             settingsStore.saveUpdateState(now, settingsStore.updateLatestVersion.first(), "")
-            val release = fetchLatestReleaseInfo(currentVersion, includeBetaUpdates)
+            val release = fetchLatestReleaseInfo(installedReleaseTag, includeBetaUpdates)
             settingsStore.saveUpdateState(
                 now, release?.versionTag ?: settingsStore.updateLatestVersion.first(),
                 if (release == null) "Не удалось проверить" else "",
@@ -527,17 +601,96 @@ fun MainScreen(
         }
     }
 
+    // На крошечном экране есть место только для кнопки.
+    val tab = if (layout.tiny) 0 else selectedTab
+    // Рядом с другой вкладкой: состояние подключения. У профилей это и есть открытый конфиг.
+    val companion = tab != 0 &&
+        (fold != null || layout.threePanes || (layout.twoPanes && tab == 2))
+    val cutoutStart = with(density) {
+        WindowInsets.safeDrawing.getLeft(density, androidx.compose.ui.platform.LocalLayoutDirection.current).toDp()
+    }
+    val railSpace = if (layout.rail) cutoutStart + AppWindowLayout.RAIL_WIDTH else 0.dp
+    val home: @Composable (Boolean) -> Unit = { aside ->
+        ConnectionHome(
+            settingsStore = settingsStore,
+            openProfiles = { selectedTab = 2 },
+            onMissingApps = { missingAppsMessage = it },
+            onConnectRequested = { if (!aside) pendingSwitchToLogs = true },
+            look = look,
+            holiday = holiday,
+            bottomReserve = if (aside) navOverlayReserve else 0.dp,
+        )
+    }
+    val tabBody: @Composable () -> Unit = {
+        // Прокручиваемые списки просвечивают сквозь стеклянную панель навигации;
+        // экраны с закреплёнными нижними элементами сохраняют фиксированный нижний отступ.
+        val bleedBehindNavBar = tab == 2 || tab == 5 || tab == 6 || tab == 7
+        Box(Modifier.fillMaxSize().padding(bottom = if (bleedBehindNavBar) 0.dp else navOverlayReserve)) {
+            tabStateHolder.SaveableStateProvider(tab) {
+                ReadableWidth(if (tab == 0 || (tab == 1 && layout.twoPanes)) 1600.dp else AppWindowLayout.MAX_CONTENT) {
+                when (tab) {
+                    0 -> ConnectionHome(
+                        settingsStore = settingsStore,
+                        openProfiles = { selectedTab = 2 },
+                        onMissingApps = { missingAppsMessage = it },
+                        onConnectRequested = { pendingSwitchToLogs = true },
+                        look = look,
+                        holiday = holiday,
+                    )
+                    5 -> if (currentTransport != null && transportDetails != null) {
+                        SettingsTab(settingsStore, currentTransport, transportDetails, vkTeamsCreds)
+                    }
+                    1 -> ServersTab(serversStore, servers)
+                    2 -> MrttProfiles(
+                        state = profileList,
+                        store = profilesStore,
+                        hideAddress = hideProfileAddress,
+                        scanQr = scanQr,
+                        file = AppActivity.pendingFileUri.value,
+                        onFileHandled = { AppActivity.pendingFileUri.value = null },
+                        requestImport = false,
+                        onImportHandled = {},
+                        link = pendingProfileLink ?: pendingQrText,
+                        confirmLink = pendingProfileLink != null && AppActivity.pendingLinkFromTag.value,
+                        onLinkHandled = {
+                            if (pendingProfileLink != null) {
+                                AppActivity.pendingProfileLink.value = null
+                                AppActivity.pendingLinkFromTag.value = false
+                            }
+                            else pendingQrText = null
+                        },
+                    )
+                    3 -> ExceptionsTab(openAppsRequest = openAppsRequest)
+                    4 -> LogsTab()
+                    6 -> AdBlockTab()
+                    7 -> AiTab()
+                }
+                }
+            }
+        }
+    }
+
+    // При раскрытии телефона вкладка переезжает в другую колонку вместе с набранным текстом и местом в списке.
+    val currentBody by rememberUpdatedState(tabBody)
+    val tabContent = remember { movableContentOf { currentBody() } }
+
     Box(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.matchParentSize().layerLiquidBackdrop(appBackdrop)) {
-            AppBackdrop(modifier = Modifier.matchParentSize())
+            LookBackdrop(Modifier.matchParentSize(), look, holiday, lookPicture, showPlanet = tab == 0 || companion, profile = activeProfile)
 
             Scaffold(
-            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
-            containerColor = Color.Transparent,
-            contentColor = MaterialTheme.colorScheme.onBackground,
-            topBar = {
+                modifier = Modifier.padding(start = railSpace)
+                    .then(if (layout.rail) Modifier.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)) else Modifier),
+                contentWindowInsets = WindowInsets.safeDrawing.only(if (layout.tiny) WindowInsetsSides.Horizontal + WindowInsetsSides.Top else WindowInsetsSides.Horizontal),
+                containerColor = Color.Transparent,
+                contentColor = MaterialTheme.colorScheme.onBackground,
+                topBar = {
+                    // На низком экране с клавиатурой важнее поле ввода и последние строки.
+                    if (!layout.tiny && !(keyboardOpen && layout.short)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 2.dp),
+                    modifier = Modifier.fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                        .padding(start = 20.dp, end = 12.dp, top = if (layout.short) 2.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
@@ -545,7 +698,7 @@ fun MainScreen(
                         Text("$currentVersion · сборка ${BuildConfig.BUILD_NUMBER}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     DeploymentStatusButton()
-                    IconButton(modifier = Modifier.size(38.dp), enabled = !checkingUpdate, onClick = {
+                    IconButton(modifier = Modifier.size(48.dp), enabled = !checkingUpdate, onClick = {
                         checkingUpdate = true
                         scope.launch {
                             try {
@@ -553,7 +706,7 @@ fun MainScreen(
                                 val cached = settingsStore.updateLatestVersion.first()
                                 settingsStore.saveUpdateState(System.currentTimeMillis(), release?.versionTag ?: cached,
                                     if (release == null) "Не удалось проверить" else "")
-                                if (release != null && isNewerVersion(currentVersion, release.versionTag, includeBetaUpdates)) {
+                                if (release != null && isNewerVersion(installedReleaseTag, release.versionTag, includeBetaUpdates)) {
                                     pendingRelease = release
                                 } else {
                                     val message = if (release == null) "Не удалось проверить обновления" else "Обновлений нет"
@@ -571,62 +724,45 @@ fun MainScreen(
                             )
                         }
                     }
-                    IconButton(modifier = Modifier.size(38.dp), onClick = { showQuickSettings = true }) {
+                    IconButton(modifier = Modifier.size(48.dp), onClick = { showQuickSettings = true }) {
                         Icon(Icons.Filled.Settings, contentDescription = "Настройки", tint = MaterialTheme.colorScheme.onSurface)
                     }
                 }
-            },
-        ) { padding ->
-            // Прокручиваемые списки просвечивают сквозь стеклянную панель навигации;
-            // экраны с закреплёнными нижними элементами сохраняют фиксированный нижний отступ.
-            val bleedBehindNavBar = selectedTab == 2 || selectedTab == 5 || selectedTab == 6 || selectedTab == 7
-            CompositionLocalProvider(LocalNavBarBottomReserve provides navOverlayReserve) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(padding)
-                        .consumeWindowInsets(padding)
-                        .padding(bottom = if (bleedBehindNavBar) 0.dp else navOverlayReserve)
-                ) {
-                    tabStateHolder.SaveableStateProvider(selectedTab) {
-                        when (selectedTab) {
-                            0 -> ConnectionHome(
-                                settingsStore = settingsStore,
-                                openProfiles = { selectedTab = 2 },
-                                onMissingApps = { missingAppsMessage = it },
-                                onConnectRequested = { pendingSwitchToLogs = true },
-                            )
-                            5 -> if (currentTransport != null && transportDetails != null) {
-                                SettingsTab(settingsStore, currentTransport, transportDetails, vkTeamsCreds)
+                    }
+                },
+            ) { padding ->
+                CompositionLocalProvider(LocalNavBarBottomReserve provides navOverlayReserve) {
+                    Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
+                        val aside: @Composable () -> Unit = {
+                            CompositionLocalProvider(LocalWindowFold provides null) { home(true) }
+                        }
+                        when {
+                            companion && fold != null -> FoldSplit(fold, first = aside, second = tabContent, hideFirst = keyboardOpen && !fold.vertical)
+                            companion -> Row(Modifier.fillMaxSize()) {
+                                Box(Modifier.weight(1f)) { tabContent() }
+                                Box(Modifier.width(if (layout.threePanes) 380.dp else 340.dp)) { aside() }
                             }
-                            1 -> ServersTab(serversStore, servers)
-                            2 -> MrttProfiles(
-                                state = profileList,
-                                store = profilesStore,
-                                hideAddress = hideProfileAddress,
-                                scanQr = scanQr,
-                                file = MainActivity.pendingFileUri.value,
-                                onFileHandled = { MainActivity.pendingFileUri.value = null },
-                                requestImport = false,
-                                onImportHandled = {},
-                                link = pendingProfileLink ?: pendingQrText,
-                                onLinkHandled = {
-                                    if (pendingProfileLink != null) MainActivity.pendingProfileLink.value = null
-                                    else pendingQrText = null
-                                },
-                            )
-                            3 -> ExceptionsTab(openAppsRequest = openAppsRequest)
-                            4 -> LogsTab()
-                            6 -> AdBlockTab()
-                            7 -> AiTab()
+                            else -> CompositionLocalProvider(LocalWindowFold provides fold) { tabContent() }
                         }
                     }
                 }
             }
         }
-        }
 
-        ProxyNavigationBar(
+        fun openTab(tabId: Int) {
+            if (selectedTab == tabId) return
+            selectedTab = tabId
+            if (tabId == 4) TunnelManager.clearUnreadErrors()
+        }
+        if (layout.rail) NavigationSideRail(
+            activeNavItems.map { item ->
+                RailItem(item.label, if (item.id == selectedTab) item.selectedIcon else item.unselectedIcon, item.id == selectedTab,
+                    if (item.id == 4) unreadErrors else 0) { openTab(item.id) }
+            },
+            Modifier.align(Alignment.CenterStart)
+                .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Start + WindowInsetsSides.Vertical)),
+        )
+        if (!layout.rail && !layout.tiny && !keyboardOpen) ProxyNavigationBar(
             navItems = activeNavItems,
             selectedTab = selectedTab,
             unreadErrors = unreadErrors,
@@ -636,14 +772,14 @@ fun MainScreen(
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             },
             onTabSelected = { visualIndex ->
-                val tabId = activeNavItems.getOrNull(visualIndex)?.id ?: return@ProxyNavigationBar
-                if (selectedTab != tabId) {
-                    selectedTab = tabId
-                    if (tabId == 4) TunnelManager.clearUnreadErrors()
-                }
+                openTab(activeNavItems.getOrNull(visualIndex)?.id ?: return@ProxyNavigationBar)
             },
             modifier = Modifier.align(Alignment.BottomCenter),
         )
+
+        holidayPreview?.let { shown ->
+            HolidayPreviewBar(shown, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp)) { LookStore.preview.value = null }
+        }
 
         MissingAppsGlassOverlay(
             message = missingAppsMessage,
@@ -657,7 +793,16 @@ fun MainScreen(
         )
     }
 
-    if (showQuickSettings) MrttQuickSettings(settingsStore, themeMode, onThemeChange) { showQuickSettings = false }
+    if (showQuickSettings) MrttQuickSettings(settingsStore, themeMode, onThemeChange, onPreview = {
+        showQuickSettings = false
+        selectedTab = 0
+        LookStore.preview.value = it
+    }) { showQuickSettings = false }
+    receivedLook?.let { ReceivedLookDialog(it, settingsStore) { receivedLook = null } }
+    if (holiday != null && holidayPreview == null && savedLook?.holidayIcon == null && tab == 0 && !layout.tiny &&
+        !showQuickSettings && receivedLook == null && !connecting) {
+        HolidayIconQuestion(holiday) { answer -> LookStore.update(context) { it.copy(holidayIcon = answer) } }
+    }
     SshHostConfirmation()
 
     pendingRelease?.let { release ->
@@ -674,6 +819,10 @@ fun MainScreen(
                         until = now + 24L * 60L * 60L * 1000L
                     )
                 }
+            },
+            onSkip = {
+                pendingRelease = null
+                scope.launch { settingsStore.saveUpdateSkip(release.versionTag) }
             },
             onUpdate = {
                 pendingRelease = null
@@ -704,7 +853,7 @@ private fun ProxyNavigationBar(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
+            .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         val cell = ((maxWidth - 8.dp) / navItems.size).coerceAtLeast(1.dp)
@@ -778,20 +927,4 @@ private fun openReleaseUrl(context: Context, url: String) {
     } catch (_: Exception) {
         Toast.makeText(context, "Не удалось открыть ссылку", Toast.LENGTH_SHORT).show()
     }
-}
-
-@Composable
-private fun AppBackdrop(modifier: Modifier = Modifier) {
-    val background = MaterialTheme.colorScheme.background
-    Box(modifier.background(background).drawWithCache {
-        val shades = if (background.luminance() > 0.5f && size.width > 0f) {
-            val colors = listOf(Color(0x1A46465A), Color.Transparent)
-            listOf(
-                Brush.radialGradient(colors, androidx.compose.ui.geometry.Offset(size.width * .92f, size.height * .10f), size.width * .85f),
-                Brush.radialGradient(colors, androidx.compose.ui.geometry.Offset(size.width * .02f, size.height * .48f), size.width * .80f),
-                Brush.radialGradient(colors, androidx.compose.ui.geometry.Offset(size.width * .80f, size.height * .95f), size.width * .90f),
-            )
-        } else emptyList()
-        onDrawBehind { shades.forEach { drawRect(it) } }
-    })
 }

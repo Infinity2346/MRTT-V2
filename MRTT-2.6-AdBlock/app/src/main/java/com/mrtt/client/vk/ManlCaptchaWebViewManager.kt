@@ -57,7 +57,7 @@ object ManlCaptchaWebViewManager {
     private const val CHANNEL_ID = "captcha_channel"
 
     private fun showCaptchaNotification(context: Context, redirectUri: String) {
-        if (MainActivity.isForeground) return // Если юзер уже в приложении — не спамим пушом
+        if (AppActivity.isForeground) return // Если юзер уже в приложении — не спамим пушом
         if (!NotificationHelper.areNotificationsEnabled(context)) return
 
         NotificationHelper.ensureAuxChannel(
@@ -117,7 +117,7 @@ object ManlCaptchaWebViewManager {
             }
             pendingIntentToStart = intent
 
-            if (MainActivity.isForeground) {
+            if (AppActivity.isForeground) {
                 // Запускаем окно только если интерфейс приложения активен (иначе Android блокирует старт)
                 context.startActivity(intent)
             }
@@ -265,7 +265,7 @@ class ManlCaptchaActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ManlCaptchaWebViewManager.activeActivity = this
-        MainActivity.isForeground = true // Если появилось само окно капчи, мы тоже считаемся в фореграунде
+        AppActivity.isForeground = true // Если появилось само окно капчи, мы тоже считаемся в фореграунде
         val redirectUri = intent.getStringExtra("redirectUri") ?: return finish()
 
         setContent {
@@ -361,7 +361,7 @@ class ManlCaptchaActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        MainActivity.isForeground = false
+        AppActivity.isForeground = false
         if (ManlCaptchaWebViewManager.activeActivity === this) {
             ManlCaptchaWebViewManager.activeActivity = null
         }

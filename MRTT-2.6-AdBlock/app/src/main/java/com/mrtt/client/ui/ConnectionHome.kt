@@ -7,6 +7,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,6 +26,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,7 +35,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -53,6 +60,10 @@ import com.mrtt.client.ui.MrttDialog
 import com.mrtt.client.ui.ConnectionAdBlockCard
 import com.mrtt.client.ui.ProviderIcons
 import com.mrtt.client.ui.formatBoundProviders
+import com.mrtt.client.ui.FoldSplit
+import com.mrtt.client.ui.LocalWindowFold
+import com.mrtt.client.ui.ProfileFlag
+import com.mrtt.client.ui.rememberAppWindowLayout
 
 @Composable
 internal fun ConnectionHome(
@@ -60,6 +71,9 @@ internal fun ConnectionHome(
     openProfiles: () -> Unit,
     onMissingApps: (String) -> Unit,
     onConnectRequested: () -> Unit,
+    look: LookSettings,
+    holiday: Holiday?,
+    bottomReserve: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -84,80 +98,79 @@ internal fun ConnectionHome(
         else -> "Подключить"
     }
 
-    Column(
-        modifier = Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            val orbSize = minOf(260.dp, maxWidth, (maxHeight - if (running) 140.dp else 55.dp).coerceAtLeast(92.dp))
-            Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ConnectionOrb(running, busy, action, Modifier.size(orbSize)) {
-                    when {
-                        running || busy -> TunnelControl.stop(context)
-                        checkingStart -> Unit
-                        profile == null || peer.isNullOrBlank() ->
-                            android.widget.Toast.makeText(context, "Сначала выберите профиль", android.widget.Toast.LENGTH_SHORT).show()
-                        else -> {
-                            checkingStart = true
-                            scope.launch {
-                                val missing = try {
-                                    withContext(Dispatchers.IO) {
-                                        AppRouting.missingTunnelAppsError(context.applicationContext)
-                                    }
-                                } finally {
-                                    checkingStart = false
-                                }
-                                if (missing != null) {
-                                    view.performHapticFeedback(
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) HapticFeedbackConstants.REJECT
-                                        else HapticFeedbackConstants.CLOCK_TICK
-                                    )
-                                    onMissingApps(missing)
-                                } else {
-                                    MainActivity.currentActivity?.prepareVpnThen {
-                                        onConnectRequested()
-                                        TunnelControl.startFromSavedSettings(context)
-                                    }
-                                }
+    val onOrb: () -> Unit = {
+            when {
+                running || busy -> TunnelControl.stop(context)
+                checkingStart -> Unit
+                profile == null || peer.isNullOrBlank() ->
+                    android.widget.Toast.makeText(context, "Сначала выберите профиль", android.widget.Toast.LENGTH_SHORT).show()
+                else -> {
+                    checkingStart = true
+                    scope.launch {
+                        val missing = try {
+                            withContext(Dispatchers.IO) {
+                                AppRouting.missingTunnelAppsError(context.applicationContext)
+                            }
+                        } finally {
+                            checkingStart = false
+                        }
+                        if (missing != null) {
+                            view.performHapticFeedback(
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) HapticFeedbackConstants.REJECT
+                                else HapticFeedbackConstants.CLOCK_TICK
+                            )
+                            onMissingApps(missing)
+                        } else {
+                            AppActivity.currentActivity?.prepareVpnThen {
+                                onConnectRequested()
+                                TunnelControl.startFromSavedSettings(context)
                             }
                         }
                     }
                 }
-                Text(
-                    when {
-                        busy && stats.startsWith("VK:") -> stats
-                        reconnecting -> "Переподключение"
-                        starting -> "Подключение"
-                        running -> "Подключено"
-                        else -> "Отключено"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = if (running || busy) colors.primary else colors.onSurfaceVariant,
-                )
-                ConnectionUptime()
-                if (running) TrafficRates()
-                if (running || busy) {
-                    val workers by TunnelManager.activeWorkers.collectAsStateWithLifecycle()
-                    val wanted by TunnelManager.targetWorkers.collectAsStateWithLifecycle()
-                    Text(if (wanted > 0) "Воркеры: $workers из $wanted" else "Активных воркеров: $workers", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                }
             }
+    }
+    DisposableEffect(Unit) { onDispose { LookStage.button.value = null } }
+    val orb: @Composable (androidx.compose.ui.unit.Dp) -> Unit = { size ->
+        ConnectionOrb(running, busy, action, Modifier.size(size).onGloballyPositioned {
+            // Не boundsInRoot: при прокрутке планета не должна сжиматься вместе с видимой частью.
+            LookStage.button.value = Rect(it.positionInRoot(), it.size.toSize())
+        }, look, holiday, onOrb)
+    }
+    val statusBlock: @Composable (Boolean) -> Unit = { full ->
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            when {
+                busy && stats.startsWith("VK:") -> stats
+                reconnecting -> "Переподключение"
+                starting -> "Подключение"
+                running -> "Подключено"
+                else -> "Отключено"
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Bold,
+            color = if (running || busy) colors.primary else colors.onSurfaceVariant,
+        )
+        if (full) ConnectionUptime()
+        if (full && running) TrafficRates()
+        if (full && (running || busy)) {
+            val workers by TunnelManager.activeWorkers.collectAsStateWithLifecycle()
+            val wanted by TunnelManager.targetWorkers.collectAsStateWithLifecycle()
+            Text(if (wanted > 0) "Воркеры: $workers из $wanted" else "Активных воркеров: $workers", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
         }
-        ConnectionAdBlockCard(Modifier.padding(bottom = 8.dp))
+        }
+    }
+    val profileCard: @Composable (Modifier) -> Unit = { modifier ->
         val profileShape = RoundedCornerShape(24.dp)
         val loadingProfile = loadedProfileId == null || profiles == null
-        Surface(onClick = openProfiles, modifier = Modifier.fillMaxWidth().mrttGlass(profileShape),
+        Surface(onClick = openProfiles, modifier = modifier.fillMaxWidth().mrttGlass(profileShape),
             shape = profileShape, color = Color.Transparent, contentColor = colors.onSurface) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    profile?.let { ProfileFlag(it) }
                     if (activeBound.isNotEmpty()) {
                         ProviderIcons(activeBound, size = 16.dp)
                     }
@@ -175,6 +188,79 @@ internal fun ConnectionHome(
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+    }
+    val fold = LocalWindowFold.current
+    val screen = rememberAppWindowLayout()
+    BoxWithConstraints(Modifier.fillMaxSize().padding(bottom = bottomReserve)) {
+        val height = maxHeight
+        val width = maxWidth
+        when {
+            // Внешний экранчик раскладушки: только кнопка, сервис, флаг и скорость.
+            screen.tiny -> Column(Modifier.fillMaxSize().padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { orb(minOf(200.dp, width - 16.dp, height - 76.dp).coerceAtLeast(72.dp)) }
+                if (running) TrafficRates() else statusBlock(false)
+                Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    profile?.let { ProfileFlag(it) }
+                    if (activeBound.isNotEmpty()) ProviderIcons(activeBound, size = 16.dp)
+                }
+            }
+            // Полусогнутый телефон: сгиб остаётся пустым.
+            fold != null && height > 300.dp -> FoldSplit(fold, first = {
+                if (fold.vertical) BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    orb(minOf(280.dp, maxWidth - 24.dp, maxHeight - 16.dp).coerceAtLeast(92.dp))
+                } else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)) {
+                    statusBlock(true)
+                    ConnectionAdBlockCard(Modifier)
+                    profileCard(Modifier)
+                }
+            }, second = {
+                if (fold.vertical) HomeInfo(statusBlock, profileCard)
+                else BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    orb(minOf(260.dp, maxWidth - 24.dp, maxHeight - 16.dp).coerceAtLeast(92.dp))
+                }
+            })
+            // Горизонтально: кнопка слева, остальное справа.
+            width > height && width >= 480.dp -> Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                    orb(minOf(340.dp, width / 2 - 24.dp, height - 12.dp).coerceAtLeast(92.dp))
+                }
+                Box(Modifier.weight(1f).fillMaxHeight()) { HomeInfo(statusBlock, profileCard) }
+            }
+            else -> Column(Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    val biggest = if (width >= 600.dp) 340.dp else 260.dp
+                    val orbSize = minOf(biggest, maxWidth, (maxHeight - if (running) 140.dp else 55.dp).coerceAtLeast(92.dp))
+                    Column(
+                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        orb(orbSize)
+                        statusBlock(true)
+                    }
+                }
+                // На широком экране карточки стоят рядом.
+                if (width >= 560.dp) Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ConnectionAdBlockCard(Modifier.weight(1f))
+                    profileCard(Modifier.weight(1f))
+                } else {
+                    ConnectionAdBlockCard(Modifier.padding(bottom = 8.dp))
+                    profileCard(Modifier)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeInfo(status: @Composable (Boolean) -> Unit, profileCard: @Composable (Modifier) -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
+        status(true)
+        ConnectionAdBlockCard(Modifier)
+        profileCard(Modifier)
     }
 }
 

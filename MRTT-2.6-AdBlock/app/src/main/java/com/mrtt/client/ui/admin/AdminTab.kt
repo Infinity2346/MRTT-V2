@@ -726,7 +726,8 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
             port = serverPort,
             peerPort = if (server.manualPortsEnabled) server.dtlsPort else 56000,
             adminPassword = adminToken,
-            access = serverAccessJson(server, workerLimits.defaults[entry.password], entryBound, stableLink = true),
+            access = serverAccessJson(server, workerLimits.defaults[entry.password], entryBound, stableLink = true,
+                exitCountry = exitCountry(exitState, servers, entry.password)),
             accounts = entryAccounts,
             accountLabels = accountLabels,
             bindingsLoaded = entryKnown,
@@ -1248,6 +1249,7 @@ internal fun serverAccessJson(
     provider: String? = null,
     boundProviders: Collection<String>? = null,
     stableLink: Boolean = false,
+    exitCountry: String = "",
 ): String {
     if (server.adminCertPin.isBlank()) return ""
     val access = org.json.JSONObject().put("pin", server.adminCertPin)
@@ -1274,6 +1276,9 @@ internal fun serverAccessJson(
         if (effectiveProvider != null) access.put("prov", effectiveProvider)
         if (validBound != null) access.put("bound", org.json.JSONArray(validBound))
     }
+    // Страна сервера и выхода каскада: у друга флаг виден сразу, даже без интернета.
+    if (server.country.length == 2) access.put("cc", server.country)
+    if (exitCountry.length == 2 && exitCountry != server.country) access.put("xcc", exitCountry)
     if (server.dnsDomain.isNotBlank() && server.dnsKey.isNotBlank()) access.put("dns", server.dnsDomain).put("dk", server.dnsKey)
     if (server.beaconUrl.isNotBlank() && server.beaconKey.isNotBlank()) access.put("burl", server.beaconUrl).put("bk", server.beaconKey)
     return access.toString()
@@ -1315,7 +1320,8 @@ internal suspend fun syncLocalProfilesFromAdmin(
         val host = PeerAddress.host(profile.peer).lowercase(Locale.ROOT).removeSurrounding("[", "]")
         if (host != serverHost) continue
         val provider = adminProfileProvider(profile.serverAccess, defaults, profile.password)
-        val access = runCatching { serverAccessJson(server, provider, bound.keys) }
+        val access = runCatching { serverAccessJson(server, provider, bound.keys,
+            exitCountry = com.mrtt.client.linkExitCountry(profile.serverAccess)) }
             .getOrDefault("")
         if (access.isBlank() || access == profile.serverAccess) continue
         // Работающее подключение владельца тоже переходит на новый сервис.
@@ -1358,6 +1364,13 @@ internal fun LinkRow(label: String, value: String, onCopy: () -> Unit) {
             }
         }
     }
+}
+
+/** Страна выхода конфига, если он идёт через другой свой сервер. */
+private fun exitCountry(state: ExitState, servers: List<ManagedServer>, password: String): String {
+    val chosen = state.configs[password].orEmpty().ifEmpty { state.defaultExit }
+    val exit = state.exits.firstOrNull { it.id == chosen && it.isManagedCascade } ?: return ""
+    return servers.firstOrNull { PeerAddress.host(it.ip).equals(PeerAddress.host(exit.host), true) }?.country.orEmpty()
 }
 
 /** Через что выходит конфиг с учётом приоритета, как это решает сервер. */

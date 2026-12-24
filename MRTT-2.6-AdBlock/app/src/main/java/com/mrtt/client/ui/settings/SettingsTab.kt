@@ -419,7 +419,7 @@ internal fun MrttChoice(
 }
 
 @Composable
-private fun MrttToggle(title: String, value: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+internal fun MrttToggle(title: String, value: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
         Switch(checked = value, enabled = enabled, onCheckedChange = onChange)
@@ -551,13 +551,17 @@ private fun DnsChoice(title: String, preset: String, custom: String, enabled: Bo
 }
 
 @Composable
-internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeChange: (String) -> Unit, onClose: () -> Unit) {
+internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeChange: (String) -> Unit, onPreview: (Holiday) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val phishing by store.phishingWarnings.collectAsStateWithLifecycle(initialValue = true)
     val wifi by store.stopOnWifi.collectAsStateWithLifecycle(initialValue = false)
     val switchLogs by store.autoSwitchToLogs.collectAsStateWithLifecycle(initialValue = true)
     val hideAddress by store.hideProfileAddress.collectAsStateWithLifecycle(initialValue = false)
     val probeUrl by store.httpProbeUrl.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_HTTP_PROBE)
+    val closedSites by remember(context) { PhishGuard.blocked(context) }.collectAsStateWithLifecycle()
+    var showClosed by remember { mutableStateOf(false) }
+    var showLook by remember { mutableStateOf(false) }
     var showGeo by remember { mutableStateOf(false) }
     var showAdBlock by remember { mutableStateOf(false) }
     var editProbe by remember { mutableStateOf(false) }
@@ -576,6 +580,9 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
                 scope.launch { store.saveThemePalette(it) }
             }
             MrttToggle("Системные цвета", dynamic) { scope.launch { store.saveDynamicColor(it) } }
+            SettingsAction("Фон, кнопка и праздники") { showLook = true }
+            MrttToggle("Предупреждать о сайтах-подделках", phishing) { scope.launch { store.savePhishingWarnings(it) } }
+            if (!closedSites.isNullOrEmpty()) SettingsAction("Закрытые подделки", "${closedSites?.size}") { showClosed = true }
             MrttToggle("Автопауза при Wi-Fi", wifi) { scope.launch { store.saveStopOnWifi(it) } }
             MrttToggle("Открывать логи при подключении", switchLogs) { scope.launch { store.saveAutoSwitchToLogs(it) } }
             MrttToggle("Скрывать адреса профилей", hideAddress) { scope.launch { store.saveHideProfileAddress(it) } }
@@ -586,9 +593,21 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
                 scope.launch { store.saveInterfaceRole(it) }
             }
             HorizontalDivider()
-            SettingsAction("Проект на GitHub") { openMRTTPage(context, "https://github.com/ttrroyy/MRTT") }
+            SettingsAction("Проект на GitHub") { openMRTTPage(context, PROJECT_URL) }
         }
     }, confirmButton = {})
+    if (showLook) LookSettingsDialog(store, onPreview = { showLook = false; onPreview(it) }) { showLook = false }
+    if (showClosed) MrttDialog(onDismissRequest = { showClosed = false }, title = { Text("Закрытые подделки") }, text = {
+        Column {
+            if (closedSites.isNullOrEmpty()) Text("Закрытых сайтов нет.")
+            closedSites.orEmpty().forEach { site ->
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(site, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { PhishGuard.choose(context, site, block = false) }) { Text("Открыть") }
+                }
+            }
+        }
+    }, confirmButton = { Button(onClick = { showClosed = false }) { Text("Готово") } })
     if (showGeo) GeoDatabaseDialog(onClose = { showGeo = false })
     if (showAdBlock) AdBlockDialog { showAdBlock = false }
     if (editProbe) {
@@ -609,7 +628,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
 }
 
 @Composable
-private fun SettingsAction(label: String, value: String? = null, onClick: () -> Unit) {
+internal fun SettingsAction(label: String, value: String? = null, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onClick).padding(vertical = 8.dp),

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/tunnel_widget_background"
@@ -29,6 +30,8 @@
             android:layout_height="wrap_content"
             android:text="MRTT: Отключён"
             android:textColor="#FFFFFF"
+            android:maxLines="1"
+            android:ellipsize="end"
             android:textSize="14sp"
             android:textStyle="bold" />
 
@@ -39,14 +42,24 @@
             android:layout_marginTop="3dp"
             android:text="Нажмите для подключения"
             android:textColor="#B3FFFFFF"
+            android:maxLines="2"
+            android:ellipsize="end"
             android:textSize="11sp" />
     </LinearLayout>
+
+    <ImageView
+        android:id="@+id/widget_holiday"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginEnd="6dp"
+        android:visibility="gone"
+        android:importantForAccessibility="no" />
 
     <!-- Connect/Disconnect Action Button -->
     <ImageView
         android:id="@+id/widget_toggle_button"
-        android:layout_width="42dp"
-        android:layout_height="42dp"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
         android:padding="10dp"
         android:background="?android:attr/selectableItemBackgroundBorderless"
         android:src="@android:drawable/ic_media_play"

@@ -1128,6 +1128,27 @@ object SmartAiEngine {
             }
             AiProposalKind.BOOST_TUNNEL -> boostTunnelForSlowMedia(context, proposal.domain)
             AiProposalKind.ROLLBACK -> rollbackLastChange(context)
+            AiProposalKind.RECONNECT -> {
+                if (TunnelManager.running.value) {
+                    TunnelManager.reconnectAll("по кнопке «Исправить»", force = true)
+                } else if (android.net.VpnService.prepare(context) != null) {
+                    context.startActivity(android.content.Intent(context, VpnPermissionActivity::class.java)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                } else {
+                    TunnelControl.startFromSavedSettings(context)
+                }
+                "Подключаюсь заново"
+            }
+            AiProposalKind.SEND_JOURNAL -> {
+                _busy.value = true
+                try {
+                    val reply = SmartAiChat.explainJournal(proposal.payload)
+                    _chatMessages.value = (_chatMessages.value + reply).takeLast(80)
+                } finally {
+                    _busy.value = false
+                }
+                "Готово"
+            }
         }
         _chatMessages.value = _chatMessages.value.map {
             if (it.id == messageId) it.copy(proposalState = AiProposalState.APPLIED) else it

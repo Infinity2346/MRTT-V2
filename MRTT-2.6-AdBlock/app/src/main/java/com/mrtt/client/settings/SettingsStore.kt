@@ -176,6 +176,7 @@ class SettingsStore(context: Context) {
         private val UPDATE_CHECK_INTERVAL_HOURS = intPreferencesKey("update_check_interval_hours")
         private val UPDATE_POSTPONE_UNTIL = longPreferencesKey("update_postpone_until")
         private val UPDATE_POSTPONE_VERSION = stringPreferencesKey("update_postpone_version")
+        private val UPDATE_SKIP_VERSION = stringPreferencesKey("update_skip_version")
         private val INCLUDE_BETA_UPDATES = booleanPreferencesKey("include_beta_updates")
         private val SUPPORT_NOTICE_SHOWN_VERSION_CODE = intPreferencesKey("support_notice_shown_version_code")
 
@@ -184,6 +185,7 @@ class SettingsStore(context: Context) {
 
         // ═══ Поведение ═══
         private val AUTO_SWITCH_TO_LOGS = booleanPreferencesKey("auto_switch_to_logs")
+        private val PHISHING_WARNINGS = booleanPreferencesKey("phishing_warnings")
         private val STOP_ON_WIFI = booleanPreferencesKey("stop_on_wifi")
         /** Автоперерезолв доменов обхода и reload WG при смене IP. */
         private val BYPASS_AUTO_REFRESH = booleanPreferencesKey("bypass_auto_refresh")
@@ -763,11 +765,14 @@ class SettingsStore(context: Context) {
     val updateCheckIntervalHours: Flow<Int> = dataStore.data.map { it[UPDATE_CHECK_INTERVAL_HOURS] ?: 24 }
     val updatePostponeUntil: Flow<Long> = dataStore.data.map { it[UPDATE_POSTPONE_UNTIL] ?: 0L }
     val updatePostponeVersion: Flow<String> = dataStore.data.map { it[UPDATE_POSTPONE_VERSION] ?: "" }
+    val updateSkipVersion: Flow<String> = dataStore.data.map { it[UPDATE_SKIP_VERSION] ?: "" }
     val includeBetaUpdates: Flow<Boolean> = dataStore.data.map { it[INCLUDE_BETA_UPDATES] ?: false }
     val supportNoticeShownVersionCode: Flow<Int> = dataStore.data.map { it[SUPPORT_NOTICE_SHOWN_VERSION_CODE] ?: 0 }
 
     // ═══ Поведение ═══
     val autoSwitchToLogs: Flow<Boolean> = dataStore.data.map { it[AUTO_SWITCH_TO_LOGS] ?: true }
+    /** Предупреждать о сайтах, похожих на банк, Госуслуги или магазин. */
+    val phishingWarnings: Flow<Boolean> = dataStore.data.map { it[PHISHING_WARNINGS] ?: true }
     val stopOnWifi: Flow<Boolean> = dataStore.data.map { it[STOP_ON_WIFI] ?: false }
     /** Периодический перерезолв доменов обхода. По умолчанию включён. */
     val bypassAutoRefresh: Flow<Boolean> = dataStore.data.map { it[BYPASS_AUTO_REFRESH] ?: true }
@@ -797,6 +802,11 @@ class SettingsStore(context: Context) {
 
     suspend fun saveAutoSwitchToLogs(enabled: Boolean) {
         dataStore.edit { prefs -> prefs[AUTO_SWITCH_TO_LOGS] = enabled }
+    }
+
+    suspend fun savePhishingWarnings(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[PHISHING_WARNINGS] = enabled }
+        TunnelManager.sendPhishCommand(if (enabled) "PHISH|ON" else "PHISH|OFF")
     }
 
     suspend fun saveStopOnWifi(enabled: Boolean) {
@@ -951,6 +961,10 @@ class SettingsStore(context: Context) {
         dataStore.edit { prefs ->
             prefs[SUPPORT_NOTICE_SHOWN_VERSION_CODE] = versionCode
         }
+    }
+
+    suspend fun saveUpdateSkip(version: String) {
+        dataStore.edit { it[UPDATE_SKIP_VERSION] = version }
     }
 
     suspend fun saveUpdatePostpone(version: String, until: Long) {

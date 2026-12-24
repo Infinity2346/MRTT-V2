@@ -320,6 +320,8 @@ type tunnelFetchHeader struct {
 	Token   string      `json:"token,omitempty"`
 }
 
+const tunnelFetchLarge = 64 * 1024 * 1024
+
 func serveTunnelFetch(ctx context.Context, client *http.Client, connectInfo tunnelConnectInfo, conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(4 * time.Minute))
@@ -380,6 +382,13 @@ func serveTunnelFetch(ctx context.Context, client *http.Client, connectInfo tunn
 		}
 		_ = enc.Encode(result)
 		return
+	}
+	if input.Limit > tunnelFetchLarge {
+		// Обновление приложения весит десятки мегабайт: четырёх минут на медленном канале мало.
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Minute))
+		slow := *client
+		slow.Timeout = 30 * time.Minute
+		client = &slow
 	}
 	response, err := client.Do(req)
 	if err != nil {

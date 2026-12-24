@@ -8,5 +8,6 @@ class MrttApplication : Application() {
         NotificationHelper.ensureTunnelChannel(this)
         DeployManager.init(this)
         AppShortcuts.refreshAsync(this)
+        LookReceiver.schedule(this)
     }
 }

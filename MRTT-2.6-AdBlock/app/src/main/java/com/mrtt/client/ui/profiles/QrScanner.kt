@@ -20,7 +20,7 @@ internal fun rememberQrScanner(onScanned: (String) -> Unit): () -> Unit {
                 ScanOptions()
                     .setCaptureActivity(QrCaptureActivity::class.java)
                     .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                    .setOrientationLocked(true)
+                    .setOrientationLocked(false)
                     .setPrompt("Наведите камеру на QR-код подключения")
                     .setBeepEnabled(false),
             )

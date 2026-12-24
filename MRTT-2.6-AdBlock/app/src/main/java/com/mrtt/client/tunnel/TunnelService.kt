@@ -766,7 +766,7 @@ class TunnelService : Service() {
     private fun createNotification(text: String, actionName: String? = "STOP", actionTitle: String = "Отключить"): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, AppActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         

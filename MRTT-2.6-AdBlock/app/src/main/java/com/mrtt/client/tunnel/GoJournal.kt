@@ -17,7 +17,7 @@ internal object GoJournal {
     /** Служебный обмен Go и приложения: шум или секреты. */
     private val SKIP = listOf(
         "DNS_OWNER|", "FLOW_OWNER|", "MRTT_AI_DNS|", "HTTP_PING_RESULT|", "CAPTCHA_SOLVE|", "CAPTCHA_RESULT|",
-        "TURN_CREDS|", "[STDIN]",
+        "TURN_CREDS|", "[STDIN]", "MRTT_PHISH|",
     )
     private val goDate = Regex("""^\d{4}/\d{2}/\d{2}\s(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)\d*\s""")
     private val lines = ArrayDeque<String>()

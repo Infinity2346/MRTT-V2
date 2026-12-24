@@ -1,4 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#000000</color>
+    <color name="launcher_new_year">#10243F</color>
+    <color name="launcher_christmas">#14204A</color>
+    <color name="launcher_old_new_year">#12304A</color>
+    <color name="launcher_valentine">#4A1028</color>
+    <color name="launcher_feb23">#16213A</color>
+    <color name="launcher_maslenitsa">#5A2A0C</color>
+    <color name="launcher_march8">#4A1636</color>
+    <color name="launcher_cosmonautics">#0B1030</color>
+    <color name="launcher_easter">#24456B</color>
+    <color name="launcher_may1">#123B22</color>
+    <color name="launcher_victory">#3A0F12</color>
+    <color name="launcher_summer">#0F4A66</color>
+    <color name="launcher_russia">#1B2338</color>
+    <color name="launcher_september1">#3B1C10</color>
+    <color name="launcher_halloween">#24123A</color>
+    <color name="launcher_birthday">#2E1450</color>
 </resources>

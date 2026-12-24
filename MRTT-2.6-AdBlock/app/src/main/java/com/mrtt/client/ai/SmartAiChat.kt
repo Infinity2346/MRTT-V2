@@ -283,6 +283,9 @@ internal object SmartAiChat {
         val lower = trimmed.lowercase()
         val domain = extractDomainOrService(trimmed)
 
+        // 0. «Почему не подключилось?»: сначала правила на телефоне, они работают и без интернета.
+        if (JournalDoctor.asksAbout(lower)) return readJournal(context, onStreamPartial)
+
         // 1. Проверка VPS-сервера MRTT
         if (lower.contains("vps") || lower.contains("впс") || (lower.contains("проверь") && lower.contains("сервер")) ||
             (lower.contains("статус") && lower.contains("сервер"))
@@ -666,6 +669,70 @@ internal object SmartAiChat {
         return "${m.groupValues[1]} $op ${m.groupValues[3]} = $formatted"
     }
 
+    private fun journalReply(text: String, line: String = "", proposal: AiProposedAction? = null) = AiChatMessage(
+        id = UUID.randomUUID().toString().take(8),
+        timestampMs = System.currentTimeMillis(),
+        fromUser = false,
+        text = text,
+        // Строка журнала показывается отдельно от ответа: в историю для API она не попадает.
+        siteSummary = line,
+        proposal = proposal,
+    )
+
+    private suspend fun readJournal(context: Context, onPartial: (String) -> Unit): AiChatMessage {
+        val working = TunnelManager.running.value && TunnelManager.activeWorkers.value > 0
+        // Пока часть воркеров работает, сбои остальных чинятся сами и туннелю не мешают.
+        val journal = listOfNotNull(
+            GoJournal.text().takeIf { it.isNotBlank() },
+            TunnelManager.logs.value.filter { it.isError && !working }.joinToString("\n") { it.message }.takeIf { it.isNotBlank() },
+            TunnelManager.lastFatalError.value?.takeIf { !working },
+        ).joinToString("\n")
+        val finding = JournalDoctor.diagnose(journal)
+        if (working) {
+            val state = "Сейчас MRTT подключён: работает ${TunnelManager.activeWorkers.value} из ${TunnelManager.targetWorkers.value}."
+            if (finding == null || finding.fix != JournalDoctor.Fix.AUTO_DNS) {
+                return journalReply("$state Ошибок, которые мешают туннелю, в журнале нет. Если не открывается один сайт, напишите его название.")
+            }
+        } else if (NetworkDns.current(context).isEmpty()) {
+            return journalReply("Что случилось: MRTT не подключён.\nПочему: на телефоне сейчас нет интернета.\n" +
+                "Что сделать: включите Wi-Fi или мобильную сеть и подключитесь снова.")
+        }
+        if (finding != null) {
+            val proposal = when (finding.fix) {
+                JournalDoctor.Fix.NONE -> null
+                JournalDoctor.Fix.RECONNECT -> AiProposedAction(AiProposalKind.RECONNECT, "подключиться заново")
+                JournalDoctor.Fix.AUTO_DNS -> AiProposedAction(AiProposalKind.DNS_PRESET, "поставить Авто DNS", dnsPreset = "auto")
+            }
+            return journalReply("Что случилось: ${finding.what}\nПочему: ${finding.why}\nЧто сделать: ${finding.todo}",
+                "Строка журнала: ${finding.line}", proposal)
+        }
+        if (journal.isBlank()) return journalReply("Журнал пуст. Нажмите «Подключить» и, если не получится, спросите меня ещё раз.")
+        val digest = JournalDoctor.digest(journal)
+        val api = SmartAiEngine.activeApiProvider()
+        if (api != null && digest.isNotBlank()) {
+            return journalReply("Знакомой причины в журнале нет. Могу спросить «${api.name}»: туда уйдут строки выше. " +
+                "Адреса, имена аккаунтов и сайты из них уже убраны.", digest,
+                AiProposedAction(AiProposalKind.SEND_JOURNAL, "отправить эти строки в «${api.name}»", payload = digest))
+        }
+        if (LocalLlamaServer.isRunning() && digest.isNotBlank()) return explainJournal(digest, onPartial)
+        return journalReply("Причина по журналу не видна, придумывать не буду. Подключитесь ещё раз. Если не поможет, " +
+            "отправьте файл журнала владельцу сервера: «Логи» → «Поделиться».",
+            proposal = AiProposedAction(AiProposalKind.RECONNECT, "подключиться заново"))
+    }
+
+    /** Объяснение модели по выжимке. В API она уходит только после согласия. */
+    suspend fun explainJournal(digest: String, onPartial: (String) -> Unit = {}): AiChatMessage {
+        val raw = queryActiveBrain(
+            userText = "Разбери журнал подключения MRTT",
+            extraFacts = "Строки журнала подключения:\n$digest\nОтветь тремя короткими частями: «Что случилось:», «Почему:», «Что сделать:». " +
+                "Приведи строку журнала, на которой основан вывод. Если причина по этим строкам не видна, так и скажи и ничего не придумывай.",
+            onPartial = onPartial,
+            onlyThis = true,
+        ) ?: return journalReply("Модель сейчас не отвечает. Причина по журналу не видна.")
+        val (text, proposal) = extractActionProposal(raw)
+        return journalReply(text.ifBlank { raw }, proposal = proposal)
+    }
+
     private fun hasActiveBrain(): Boolean =
         SmartAiEngine.activeApiProvider() != null || LocalLlamaServer.isRunning()
 
@@ -729,6 +796,8 @@ internal object SmartAiChat {
         userText: String,
         extraFacts: String = "",
         onPartial: (String) -> Unit = {},
+        /** Не брать прежнюю переписку. */
+        onlyThis: Boolean = false,
     ): String? {
         val apiProvider = SmartAiEngine.activeApiProvider()
         if (apiProvider == null && !LocalLlamaServer.isRunning()) return null
@@ -753,6 +822,7 @@ internal object SmartAiChat {
             .takeLast(if (apiProvider != null) 8 else 4)
             .map { (if (it.fromUser) "user" else "assistant") to it.text }
             .ifEmpty { listOf("user" to userText) }
+            .let { if (onlyThis) listOf("user" to userText) else it }
 
         if (apiProvider != null) {
             val res = SmartAiApiClient.chatStream(apiProvider, systemPrompt, history) { partial ->

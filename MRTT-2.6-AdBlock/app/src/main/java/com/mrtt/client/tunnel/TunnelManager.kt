@@ -158,6 +158,8 @@ object TunnelManager {
     val stats = MutableStateFlow("Ожидание данных...")
     internal val trafficRates = MutableStateFlow<List<Pair<Long, Long>>>(emptyList())
     val activeWorkers = MutableStateFlow(0)
+    /** Работающие воркеры по сервисам: vk, max, ok. По ним красятся волны вокруг кнопки. */
+    internal val serviceWorkers = MutableStateFlow<Map<String, Int>>(emptyMap())
     /** Сколько воркеров нужно по настройкам; туннель работает, не дожидаясь всех. */
     val targetWorkers = MutableStateFlow(0)
     val isReconnecting = MutableStateFlow(false)
@@ -219,7 +221,7 @@ object TunnelManager {
      */
     private const val PIPELINE_BINDING_STEP_TIMEOUT_MS = 60_000L
     private const val PIPELINE_MDTT_STEP_TIMEOUT_MS = 120_000L
-    /** Инкремент → MainActivity / SettingsTab открывают диалог ⚙️ настроек. */
+    /** Инкремент → AppActivity / SettingsTab открывают диалог ⚙️ настроек. */
     val openAppSettingsRequest = MutableStateFlow(0L)
 
     fun requestOpenAppSettings() {
@@ -392,6 +394,7 @@ object TunnelManager {
             activeProviderLabel = null
             stats.value = "Подключение…"
             trafficRates.value = emptyList()
+            serviceWorkers.value = emptyMap()
             
             pipelineSettingJob?.cancel()
             pipelineSettingJob = scope.launch {
@@ -903,6 +906,7 @@ object TunnelManager {
                 writeGoCommand(if (directExitPackages.isNotEmpty()) "DIRECT_EXIT_ON" else "DIRECT_EXIT_OFF")
                 sendSavedSiteRoutes(appContext)
                 videoAdsCommand(appContext)?.let(::writeGoCommand)
+                PhishGuard.commands(appContext, SettingsStore(appContext).phishingWarnings.first()).forEach(::writeGoCommand)
 
             } catch (e: kotlinx.coroutines.CancellationException) {
                 if (!isSwitching) {
@@ -1232,6 +1236,12 @@ object TunnelManager {
                         return@forEachLine
                     }
 
+                    // Адрес похож на банк, Госуслуги или магазин, но это не он.
+                    if (lineTrim.startsWith("MRTT_PHISH|")) {
+                        lastContext?.get()?.let { PhishGuard.warn(it, lineTrim.substringAfter("MRTT_PHISH|")) }
+                        return@forEachLine
+                    }
+
                     // Живые DNS-запросы из RAW-туннеля для MRTT Smart AI (только когда AI включён).
                     if (lineTrim.startsWith("MRTT_AI_DNS|")) {
                         val parts = lineTrim.substringAfter("MRTT_AI_DNS|").split('|', limit = 2)
@@ -1359,6 +1369,7 @@ object TunnelManager {
                             trafficRates.value = trafficRates.value.takeLast(39) + (down to up)
                         }
                         lastStatsReceivedAtMs = now
+                        serviceWorkers.value = parseServiceWorkers(payload.substringAfter(" | сервисы=", "").substringBefore(" |"))
 
                         payload.substringAfter(" | нужно=", "").takeWhile(Char::isDigit).toIntOrNull()
                             ?.let { targetWorkers.value = it }
@@ -1837,6 +1848,7 @@ object TunnelManager {
                     val backoffMs = min(maxRestartBackoffSec * 1000L, (1000.0 * 2.0.pow(restartAttempts.toDouble())).toLong())
                     updateLog("watchdog", "⚠ Процесс упал. Перезапуск... (попытка ${restartAttempts + 1}, задержка ${backoffMs / 1000}s)", 50, true)
                     activeWorkers.value = 0
+                    serviceWorkers.value = emptyMap()
                     forceRegenerateUA = true
                     delay(backoffMs)
                     if (running.value) {
@@ -1971,6 +1983,7 @@ object TunnelManager {
                     // старый транспорт всё равно поднимался в фоне.
                     if (currentParams !== params) return@withLock
                     activeWorkers.value = 0
+                    serviceWorkers.value = emptyMap()
                     processStartedAtMs = 0L
                     lastActiveAtMs = 0L
                     lastStatsReceivedAtMs = 0L
@@ -2006,6 +2019,7 @@ object TunnelManager {
         if (!running.value) return
         killProcess() // Не ставим running=false, чтоб сервис не умер
         activeWorkers.value = 0
+        serviceWorkers.value = emptyMap()
     }
 
     fun resume() {
@@ -2179,6 +2193,7 @@ object TunnelManager {
         markRunning(false)
         isConnecting.value = false
         activeWorkers.value = 0
+        serviceWorkers.value = emptyMap()
         interruptDiagnostics()
         // При ошибке шага оставляем схему с крестиком; иначе прячем.
         if (connectionPipeline.value.failed == null) {
@@ -2434,6 +2449,10 @@ object TunnelManager {
      * до подключения, а DNS сайта мог выдать другой адрес. Поэтому то же правило
      * получает и Go: он знает, какой адрес реально ушёл приложению.
      */
+    internal fun sendPhishCommand(command: String) {
+        scope.launch(Dispatchers.IO) { runCatching { writeGoCommand(command) } }
+    }
+
     private suspend fun sendSavedSiteRoutes(context: Context) {
         val domains = runCatching {
             val store = SettingsStore(context)
@@ -2590,6 +2609,7 @@ object TunnelManager {
         logs.value = emptyList()
         GoJournal.clear()
         activeWorkers.value = 0
+        serviceWorkers.value = emptyMap()
         targetWorkers.value = 0
     }
 
@@ -2752,6 +2772,7 @@ object TunnelManager {
             markRunning(false)
             isConnecting.value = false
             activeWorkers.value = 0
+            serviceWorkers.value = emptyMap()
             currentParams = null
             runCatching { ManlCaptchaWebViewManager.cancelCaptcha() }
         } else {
