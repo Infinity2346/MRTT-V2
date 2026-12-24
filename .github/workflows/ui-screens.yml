@@ -48,7 +48,9 @@ jobs:
           set -euo pipefail
           pip install --quiet pillow cryptography
           gh release download --repo "$GITHUB_REPOSITORY" --pattern '*x86_64.apk' --dir /tmp/apk
-          python3 MRTT-2.6-AdBlock/scripts/ui_screens.py /tmp/apk/*.apk /tmp/screens
+          previous="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=2" -q '.[1].tag_name')"
+          gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern '*x86_64.apk' --dir /tmp/old
+          python3 MRTT-2.6-AdBlock/scripts/ui_screens.py /tmp/apk/*.apk /tmp/screens /tmp/old/*.apk
       - uses: actions/upload-artifact@v4
         if: always()
         with:

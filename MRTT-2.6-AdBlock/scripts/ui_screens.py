@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Снимки MRTT в эмуляторе на разных размерах экрана: ui_screens.py APK ПАПКА."""
+"""Снимки MRTT в эмуляторе на разных размерах экрана: ui_screens.py APK ПАПКА [ПРОШЛЫЙ_APK]."""
 import base64, glob, hashlib, json, os, re, subprocess, sys, time
 import xml.etree.ElementTree as ET
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -9,7 +9,7 @@ APK, OUT = sys.argv[1], sys.argv[2]
 os.makedirs(OUT, exist_ok=True)
 TABS = ["Подкл.", "Профили", "Транспорт", "Серверы", "Логи", "Маршрут", "AdBlock", "AI"]
 SIZES = [(320, 568), (360, 800), (412, 915), (915, 412), (673, 841), (800, 1280), (1280, 800), (1200, 900), (360, 380)]
-notes = []
+notes, blobs = [], []
 
 
 def adb(*args, binary=False):
@@ -104,9 +104,38 @@ def profile_link():
     return "mrtt://" + base64.urlsafe_b64encode(nonce + AESGCM(key).encrypt(nonce, query.encode(), None)).decode().rstrip("=")
 
 
-blobs = []
-print(adb("install", "-r", "-g", APK))
 sh("dumpsys deviceidle whitelist +app.mrtt")
+if len(sys.argv) > 3:
+    # Обновление: прошлая сборка находит новую, скачивает, проверяет и предлагает поставить.
+    print(adb("install", "-r", "-g", sys.argv[3]))
+    sh("appops set app.mrtt REQUEST_INSTALL_PACKAGES allow")
+    size(412, 915)
+    start()
+    tap("Не менять", must=False)
+    sh(f"am start -a android.intent.action.VIEW -d '{profile_link()}' app.mrtt")
+    time.sleep(8)
+    tap("Проверить обновления")
+    time.sleep(8)
+    shot("update-1")
+    if tap("Обновить"):
+        time.sleep(4)
+        shot("update-2")
+        time.sleep(35)
+        shot("update-3")
+        if tap("Update", must=False) or tap("Install", must=False):
+            time.sleep(25)
+            shot("update-4")
+    version = re.search(r"versionCode=(\d+)", sh("dumpsys package app.mrtt"))
+    notes.append("после обновления versionCode " + (version.group(1) if version else "?"))
+    sh("am force-stop app.mrtt")
+    start()
+    tap("Профили", last=True)
+    shot("update-5")
+    notes.append("профиль после обновления: " + ("на месте" if find("Мой VPS") else "ПРОПАЛ"))
+    sheet("update", sorted(glob.glob(f"{OUT}/update-*.png")))
+    sh("pm clear app.mrtt")
+    sh("pm grant app.mrtt android.permission.POST_NOTIFICATIONS")
+print(adb("install", "-r", "-g", APK))
 sh("settings put secure show_ime_with_hard_keyboard 1")
 sh("logcat -c")
 size(412, 915)
