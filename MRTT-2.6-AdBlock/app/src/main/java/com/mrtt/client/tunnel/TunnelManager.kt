@@ -2076,7 +2076,9 @@ object TunnelManager {
             current
         }
         try {
-            proc.waitFor(400, TimeUnit.MILLISECONDS)
+            // Клиент до 450 мс прощается с сервером. destroy() раньше срока закрыл бы
+            // его вывод и оборвал прощание — воркеры остались бы стоять на сервере.
+            proc.waitFor(900, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
         }
         if (proc.isAlive) {
@@ -2189,7 +2191,7 @@ object TunnelManager {
         }
         // Мгновенно отражаем "выключено" в UI — кнопка не должна казаться
         // зависшей, пока где-то внутри backend.setState()/RawTunEngine.stop()
-        // или stopGoProcessGracefully() (до 2.7с синхронных waitFor на
+        // или stopGoProcessGracefully() (до 3.2с синхронных waitFor на
         // SIGTERM/SIGKILL, если Go-процесс не отвечает на STOP) идёт
         // медленный (или подвисший) системный вызов. Реальный teardown уходит
         // в фоновую корутину (stopJob); следующий start() дожидается именно

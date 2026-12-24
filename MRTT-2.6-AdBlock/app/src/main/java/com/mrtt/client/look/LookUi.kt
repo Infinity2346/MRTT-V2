@@ -169,10 +169,11 @@ internal fun LookSettingsDialog(store: SettingsStore, onHoliday: () -> Unit, onC
     }, confirmButton = { Button(onClick = onClose) { Text("Готово") } })
 
     if (holidays) HolidayListDialog(look, ::change, onChoose = { holiday ->
+        val withIcon = look.choose(holiday).holidayIcon == true
         change { it.choose(holiday) }
         holidays = false
-        toast(context, if (look.holidayIcon == true) "«${holiday.title}» стоит, пока не вернёте «По дате». Значок сменится, когда свернёте MRTT"
-            else "«${holiday.title}» стоит, пока не вернёте «По дате»")
+        toast(context, if (withIcon) "«${holiday.title}» стоит, пока не вернёте «По дате». Значок сменится, когда свернёте MRTT"
+            else "«${holiday.title}» стоит, пока не вернёте «По дате». Значок обычный: «Праздничный значок» выключен")
         onHoliday()
     }) { holidays = false }
     if (sharing) ShareLookDialog(look, rememberLookTheme(store)) { sharing = false }

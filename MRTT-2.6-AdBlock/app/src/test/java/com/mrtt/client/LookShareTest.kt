@@ -20,6 +20,10 @@ class LookShareTest {
         // Значок, виджет и фон спрашивают одно и то же, поэтому меняются вместе.
         assertEquals(halloween, chosen.holidayOn(newYear))
         assertTrue(chosen.holidayBackground)
+        assertEquals(true, chosen.holidayIcon)
+        assertEquals(true, byDate.copy(holidayIcon = false).choose(halloween).holidayIcon)
+        assertEquals("выключенный после выбора остаётся выключенным", false,
+            chosen.copy(holidayIcon = false).choose(Holiday.byId("easter") ?: halloween).holidayIcon)
         assertEquals(chosen, LookSettings.fromJson(chosen.toJson(full = true), LookSettings(), full = true))
         assertFalse("другу чужой выбор не уходит", chosen.toJson(full = false).toString().contains("chosen"))
         assertEquals(Holiday.at(newYear), chosen.choose(null).holidayOn(newYear))

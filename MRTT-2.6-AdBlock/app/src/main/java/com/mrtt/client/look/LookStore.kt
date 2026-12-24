@@ -39,10 +39,15 @@ internal data class LookSettings(
         if (holidays) Holiday.byId(chosen) ?: Holiday.at(day, holidaysOff, birthday) else null
 
     /** Выбрать праздник вручную. Если фон и кнопка были выключены, включаем: иначе выбора не видно. */
-    fun choose(holiday: Holiday?): LookSettings = when {
-        holiday == null -> copy(chosen = "")
-        holidayBackground || holidayButton -> copy(chosen = holiday.id, holidays = true)
-        else -> copy(chosen = holiday.id, holidays = true, holidayBackground = true, holidayButton = true)
+    fun choose(holiday: Holiday?): LookSettings {
+        if (holiday == null) return copy(chosen = "")
+        val hidden = !holidayBackground && !holidayButton
+        return copy(
+            chosen = holiday.id, holidays = true,
+            holidayBackground = holidayBackground || hidden, holidayButton = holidayButton || hidden,
+            // Значок меняется вместе с фоном. Выключенный уже после выбора праздника не трогаем.
+            holidayIcon = if (chosen.isEmpty()) true else holidayIcon ?: true,
+        )
     }
 
     /** full = false — для друга: без дня рождения, выбранного праздника и ответа о значке. */
