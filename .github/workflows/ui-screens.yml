@@ -5,7 +5,7 @@ name: Screens on an emulator
 on:
   push:
     branches: ['arena/**']
-    paths: ['.github/workflows/ui-screens.yml', 'MRTT-2.6-AdBlock/scripts/ui_screens.py']
+    paths: ['.github/workflows/ui-screens.yml', 'MRTT-2.6-AdBlock/scripts/ui_screens.py', 'MRTT-2.6-AdBlock/scripts/ui_load.py']
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ permissions:
 jobs:
   screens:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v5
       - name: Start emulator
@@ -50,6 +50,8 @@ jobs:
           gh release download --repo "$GITHUB_REPOSITORY" --pattern '*x86_64.apk' --dir /tmp/apk
           previous="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=2" -q '.[1].tag_name')"
           gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern '*x86_64.apk' --dir /tmp/old
+          mkdir -p /tmp/screens
+          python3 MRTT-2.6-AdBlock/scripts/ui_load.py /tmp/old/*.apk /tmp/apk/*.apk
           python3 MRTT-2.6-AdBlock/scripts/ui_screens.py /tmp/apk/*.apk /tmp/screens /tmp/old/*.apk
       - uses: actions/upload-artifact@v4
         if: always()
