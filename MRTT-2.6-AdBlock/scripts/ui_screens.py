@@ -63,7 +63,9 @@ def alive(where):
 
 
 def start():
-    sh("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p app.mrtt")
+    # Значок может быть праздничным, поэтому запускаем тот, что включён сейчас.
+    found = sh("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER app.mrtt").split()
+    sh("am start -W -n " + (found[-1] if found and "/" in found[-1] else "app.mrtt/com.mrtt.client.MainActivity"))
     time.sleep(4)
 
 
@@ -266,8 +268,11 @@ tap("Фон, кнопка и праздники")
 if not find("Какие праздники"):
     sh("input swipe 200 600 200 300 300")
     time.sleep(1)
-if find("Праздничный значок"):
-    tap("Праздничный значок")
+at = find("Праздничный значок")
+if at:
+    # Нажимается сам переключатель у правого края окна.
+    sh(f"input tap 350 {at[1]}")
+    time.sleep(1.2)
 shot("holiday-1")
 tap("Какие праздники")
 for _ in range(6):
