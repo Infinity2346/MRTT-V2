@@ -114,6 +114,62 @@ internal fun WbOwnerDialog(
     var cookieManagerRef by remember { mutableStateOf<CookieManager>(CookieManager.getInstance()) }
     var profileName by remember { mutableStateOf<String?>(null) }
 
+    // Звонок WB первым делом просит микрофон (и камеру). WebView спрашивает
+    // разрешение у приложения, а по умолчанию приложение отказывает — из-за
+    // этого движок звонка бросал соединение на первом шаге («closed before the
+    // connection is established»). Теперь разрешаем: если система права уже
+    // дала — сразу, если нет, сначала спрашиваем человека.
+    val pendingMedia = remember { mutableStateOf<android.webkit.PermissionRequest?>(null) }
+    val mediaPermissions = remember {
+        arrayOf(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.CAMERA)
+    }
+    // какой системный доступ нужен для какого запроса страницы
+    val mediaWanted = remember {
+        mapOf(
+            android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE to android.Manifest.permission.RECORD_AUDIO,
+            android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE to android.Manifest.permission.CAMERA,
+        )
+    }
+    fun permitted(resources: Array<String>): Array<String> = resources.filter { resource ->
+        val permission = mediaWanted[resource] ?: return@filter false
+        androidx.core.content.ContextCompat.checkSelfPermission(context, permission) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }.toTypedArray()
+
+    val mediaLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        val request = pendingMedia.value
+        pendingMedia.value = null
+        if (request != null) {
+            val allowed = request.resources.filter { resource ->
+                val permission = mediaWanted[resource] ?: return@filter false
+                granted[permission] == true
+            }
+            WbRecorder.add(
+                "права",
+                "звонку " + (if (allowed.isEmpty()) "отказано человеком" else
+                    "разрешено: " + allowed.joinToString(",") { it.substringAfterLast('/') }),
+            )
+            runCatching { if (allowed.isEmpty()) request.deny() else request.grant(allowed.toTypedArray()) }
+        }
+    }
+    fun grantMedia(request: android.webkit.PermissionRequest) {
+        val allowed = permitted(request.resources)
+        if (allowed.isNotEmpty()) {
+            runCatching { request.grant(allowed) }
+            return
+        }
+        pendingMedia.value = request
+        runCatching { mediaLauncher.launch(mediaPermissions) }
+    }
+    fun onCallPermission(request: android.webkit.PermissionRequest?) {
+        if (request == null) return
+        WbRecorder.add(
+            "права",
+            "звонок WB просит: " + request.resources.joinToString(",") { it.substringAfterLast('/') },
+        )
+        grantMedia(request)
+    }
+
     // Запись страницы: человек выбирает файл, приложение кладёт туда всё, что
     // видела страница входа, без токенов и номеров.
     val saveRecording = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
@@ -441,6 +497,8 @@ internal fun WbOwnerDialog(
                                     domStorageEnabled = true
                                     javaScriptCanOpenWindowsAutomatically = true
                                     setSupportMultipleWindows(windows)
+                                    // без этого браузер ждёт касания и звонок остаётся немым
+                                    mediaPlaybackRequiresUserGesture = false
                                 }
                                 view.webViewClient = client
                                 WbAuthBridge.attach(view, ::receive)
@@ -448,6 +506,10 @@ internal fun WbOwnerDialog(
                             val created = auth.webView
                             prepare(created, true)
                             created.webChromeClient = object : WebChromeClient() {
+                                override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
+                                    onCallPermission(request)
+                                }
+
                                 override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
                                     if (message != null) WbRecorder.noteConsole(
                                         message.messageLevel().toString(), message.message(),
@@ -471,6 +533,10 @@ internal fun WbOwnerDialog(
                                     }
                                     prepare(child, false)
                                     child.webChromeClient = object : WebChromeClient() {
+                                        override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
+                                            onCallPermission(request)
+                                        }
+
                                         override fun onCloseWindow(window: WebView?) = closePopup()
 
                                         override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
