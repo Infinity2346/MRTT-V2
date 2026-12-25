@@ -25,7 +25,7 @@
 
     var bridge = window.MrttWbAuth, pageFetch = window.fetch;
     var tokens = [], key = '', keys = [], pageUsers = [], session = null, sent = '';
-    var asked = 0, asking = false, probing = false, scanned = 0, ticks = 0, control = 0;
+    var asked = 0, asking = false, probing = false, scanned = 0, ticks = 0, control = 0, refused = 0;
     var want = '', callee = '', calleeFrom = '';
     var tokenMethod = 'POST', calls = {};
     var requests = {}, sockets = {}, places = {}, notes = {}, answers = {};
@@ -369,6 +369,10 @@
             if (!ids.length) return;
             return askCall(item.value, keyOf(item)).then(function (withToken) {
                 statuses.push('звонок ' + withToken);
+                // Звонки WB теперь идут своими сокетами (calls.wb.ru), а этот адрес
+                // отвечает 401 всем токенам: перебирать дальше нечего.
+                if (withToken === 401) refused += 1;
+                if (refused >= 2) tokens.forEach(function (other) { if (other.state !== 'ok') other.state = 'bad'; });
                 if (withToken !== 400 && withToken !== 422) return;
                 return askCall('').then(function (without) {
                     control = without;
