@@ -1,0 +1,37 @@
+name: WB assets
+
+# Служебный запуск: скачивает файлы страницы chat.wb.ru, чтобы посмотреть, как
+# устроен их движок звонков. Сборку не выпускает и по push не запускается.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: Скачать файлы страницы WB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Скачать
+        run: |
+          mkdir -p wb-assets
+          base=https://chat.wb.ru/web
+          for f in config.json version.json assets/calls_web_bg-5d381e14e3.wasm \
+                   assets/worker-R7A7WKX2.js assets/worker-ONGCWEJX.js; do
+            out="wb-assets/$(basename "$f")"
+            code=$(curl -sS -L --max-time 180 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36' \
+              -o "$out" -w '%{http_code}' "$base/$f" || echo 000)
+            size=$(wc -c < "$out" 2>/dev/null || echo 0)
+            echo "$f -> $code, $size байт"
+          done
+          sha256sum wb-assets/* || true
+          ls -la wb-assets
+
+      - name: Отдать файлы
+        uses: actions/upload-artifact@v4
+        with:
+          name: wb-assets
+          path: wb-assets
+          if-no-files-found: warn
