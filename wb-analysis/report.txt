@@ -1,4 +1,53 @@
-total 8
-drwxr-xr-x 2 runner runner 4096 Dec 25 12:13 .
-drwxr-xr-x 7 runner runner 4096 Dec 25 12:13 ..
--rw-r--r-- 1 runner runner    0 Dec 25 12:13 report.txt
+== config
+{
+  "socket": "wss://chat.wb.ru/v3/ws",
+  "files": "https://chat.wb.ru/v3/files",
+  "calls": "calls.wb.ru",
+  "wbid": {
+    "clientId": "wb_workspace_web",
+    "audience": "https://wbchat.dev",
+    "scopes": ["phone", "read:profile:first_name", "read:profile:last_name"],
+    "prompt": "selectAccount"
+  },
+  "push": {
+    "firebase": {
+      "apiKey": "AIzaSyDIVpz7OAMs3SYH-yRsAsk00ShkzCHFg5s",
+      "authDomain": "android-wb-workspace.firebaseapp.com",
+      "projectId": "android-wb-workspace",
+      "messagingSenderId": "353478002243",
+      "appId": "1:353478002243:web:b608e3b5cedaa2812e76f6"
+    },
+    "vapidKey": "BH8-9euvui6vN0T2HjUOx2wqu-J3eponVMK1-4AlHjb_INso3U6KXBw76UzE0F6jr4LK8sxIUMvnxIVjQmy2Io4"
+  },
+  "sentry": {
+    "dsn": "https://00f11addb784d6cce133e250b4200e46@sentry.wb.ru/2652",
+    "environment": "production"
+  },
+  "links": {
+    "host": "chat.wb.ru",
+    "scheme": "wbworkspace",
+    "callsHost": "chat.wb.ru",
+    "callsPath": "/v3/calls"
+  }
+}
+
+== version
+{"build":"9b5c898af332acf9","release":"79060c2e4f3d90701e419f7b700a82bea3ff8d05"}
+
+== wasm
+code=200 size=10016630
+== worker calls
+code=200 size=114859
+== worker core
+code=200 size=33618
+-rw-r--r-- 1 runner runner 10016630 Dec 25 12:15 /tmp/calls.wasm
+-rw-r--r-- 1 runner runner   114859 Dec 25 12:15 /tmp/worker-calls.js
+-rw-r--r-- 1 runner runner    33618 Dec 25 12:15 /tmp/worker-core.js
+git version 2.56.1
+total 9948
+drwxr-xr-x 2 runner runner     4096 Dec 25 12:15 .
+drwxr-xr-x 7 runner runner     4096 Dec 25 12:15 ..
+-rw-r--r-- 1 runner runner 10016630 Dec 25 12:15 calls_web_bg.wasm
+-rw-r--r-- 1 runner runner     1408 Dec 25 12:15 report.txt
+-rw-r--r-- 1 runner runner   114859 Dec 25 12:15 worker-calls.js
+-rw-r--r-- 1 runner runner    33618 Dec 25 12:15 worker-core.js
