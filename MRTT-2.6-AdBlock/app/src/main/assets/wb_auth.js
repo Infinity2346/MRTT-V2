@@ -274,7 +274,14 @@
         } catch (_) { /* тело уже прочитано */ }
     }
 
+    // Проверок бывает много (токенов и номеров несколько), а WB на частые запросы
+    // отвечает 503. Поэтому между запросами держим паузу, а после 503 — большую.
+    var lastAsk = 0, askGap = 500;
+
     function ask(path, options, token, tokenKey) {
+        var now = Date.now();
+        if (now < lastAsk + askGap) return Promise.resolve(0);
+        lastAsk = now;
         var headers = options.headers || {};
         if (token) {
             headers.Authorization = 'Bearer ' + token;
@@ -285,6 +292,7 @@
         options.cache = 'no-store';
         return pageFetch.call(window, home + path, options).then(function (answer) {
             note(path, answer.status, answer);
+            askGap = answer.status === 503 || answer.status === 429 ? 3000 : 500;
             return answer.status;
         }, function () { return 0; });
     }
@@ -343,7 +351,7 @@
     }
 
     function check(item) {
-        var ids = candidates(item), statuses = [];
+        var ids = candidates(item).slice(0, 2), statuses = [];
         item.state = 'checking';
         item.tries += 1;
         return ids.reduce(function (before, id) {
@@ -369,7 +377,7 @@
             });
         }).then(function () {
             item.result = ids.length ? statuses.join(', ') : 'нет номера аккаунта';
-            if (item.state !== 'ok') item.state = item.tries < 6 ? 'retry' : 'bad';
+            if (item.state !== 'ok') item.state = item.tries < 3 ? 'retry' : 'bad';
         });
     }
 
@@ -380,7 +388,7 @@
         probing = true;
         check(item).catch(function () {}).then(function () {
             probing = false;
-            probe();
+            setTimeout(probe, 1200);
         });
     }
 
