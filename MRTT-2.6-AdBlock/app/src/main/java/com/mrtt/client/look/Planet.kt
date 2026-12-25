@@ -82,6 +82,7 @@ internal fun viewLatLon(points: List<GlobePoint>): Pair<Double, Double> {
 internal object WorldMap {
     @Volatile private var land: List<Array<GlobePoint>>? = null
     @Volatile private var centers: Map<String, GlobePoint>? = null
+    private val linesCache = HashMap<String, List<Array<GlobePoint>>>()
 
     fun land(context: Context): List<Array<GlobePoint>> = land ?: context.assets.open("world/land.txt").bufferedReader().useLines { lines ->
         lines.filter { it.isNotBlank() }.map { line ->
@@ -91,6 +92,21 @@ internal object WorldMap {
             }.toTypedArray()
         }.toList()
     }.also { land = it }
+
+    /** Готовые линии из assets: границы стран и областей. Читается один раз. */
+    fun lines(context: Context, name: String): List<Array<GlobePoint>> {
+        linesCache[name]?.let { return it }
+        val read = context.assets.open(name).bufferedReader().useLines { rows ->
+            rows.filter { it.isNotBlank() }.map { row ->
+                row.trim().split(' ').map {
+                    val (lon, lat) = it.split(',')
+                    GlobePoint.at(lat.toInt() / 10.0, lon.toInt() / 10.0)
+                }.toTypedArray()
+            }.toList()
+        }
+        linesCache[name] = read
+        return read
+    }
 
     fun center(context: Context, country: String): GlobePoint? {
         val all = centers ?: context.assets.open("world/countries.txt").bufferedReader().useLines { lines ->

@@ -350,10 +350,13 @@ private class Spinner {
 }
 
 /** Контур материка и его «шапка»: по ней видно, попадает ли он в кадр. */
-private class Outline(val points: Array<GlobePoint>, val center: GlobePoint, val sinCap: Float)
+private class Outline(val points: List<GlobePoint>, val center: GlobePoint, val sinCap: Float)
 
 private class Globe(
     val outlines: List<Outline>,
+    val regions: List<Outline>,
+    val countries: List<Outline>,
+    val grid: List<List<GlobePoint>>,
     val home: Place,
     val stops: List<Place>,
     val flags: List<ImageBitmap?>,
@@ -366,11 +369,36 @@ private class Globe(
             val stops = routePlaces(context, countries, profile.name + " " + profile.peer)
             if (stops.isEmpty()) return null
             val (lat, lon) = viewLatLon(listOf(home.point) + stops.map { it.point })
-            return Globe(outlines(context), home, stops, stops.map { loadFlag(context, it.country) }, lat, lon)
+            return Globe(
+                outlines(context),
+                caps(WorldMap.lines(context, "world/borders_region.txt")),
+                caps(WorldMap.lines(context, "world/borders_country.txt")),
+                graticule(),
+                home, stops, stops.map { loadFlag(context, it.country) }, lat, lon,
+            )
+        }
+
+        /** Сетка меридианов и параллелей: считается один раз, при повороте только проекция. */
+        private fun graticule(): List<List<GlobePoint>> {
+            val lines = ArrayList<List<GlobePoint>>()
+            var lon = -180
+            while (lon < 180) {
+                lines += (0..60).map { GlobePoint.at(-90.0 + it * 3.0, lon.toDouble()) }
+                lon += 30
+            }
+            var lat = -60
+            while (lat <= 60) {
+                lines += (0..120).map { GlobePoint.at(lat.toDouble(), -180.0 + it * 3.0) }
+                lat += 30
+            }
+            return lines
         }
 
         /** Контуры материков считаем один раз: при повороте остаётся только проекция. */
-        private fun outlines(context: Context): List<Outline> = WorldMap.land(context).map { points ->
+        private fun outlines(context: Context): List<Outline> = caps(WorldMap.land(context))
+
+        /** Для каждой линии — её середина и угловой размер: по ним линия отсекается за кадром. */
+        private fun caps(lines: List<Array<GlobePoint>>): List<Outline> = lines.map { points ->
             val x = points.sumOf { it.x }; val y = points.sumOf { it.y }; val z = points.sumOf { it.z }
             val length = sqrt(x * x + y * y + z * z).coerceAtLeast(1e-6)
             val center = GlobePoint(x / length, y / length, z / length)
@@ -379,7 +407,7 @@ private class Globe(
                 val angle = acos(point.dot(center).coerceIn(-1.0, 1.0))
                 if (angle > cap) cap = angle
             }
-            Outline(points, center, sin(cap).toFloat().coerceIn(0f, 1f))
+            Outline(points.toList(), center, sin(cap).toFloat().coerceIn(0f, 1f))
         }
     }
 }
@@ -400,24 +428,54 @@ private fun DrawScope.planet(globe: Globe, view: GlobeView, button: Rect, radius
     )
     drawCircle(ink, radius, center, .22f * alpha, Stroke(1.dp.toPx()))
 
-    // Суша: только видимая половина и обрезка по шару. Дальние точки не прижимаются
-    // к краю, поэтому у обода больше нет прямых углов и зеркальных пятен.
+    // Сетка и берега рисуются линиями: заливка полигонов давала «ленты» через шар,
+    // когда точки уходили за горизонт или пересекали 180-й меридиан.
     val dir = view.direction()
     val ball = Path().apply { addOval(Rect(center, radius)) }
+
+    // Отрезок обрывается, если точка ушла за горизонт или скачок по экрану слишком велик.
+    fun trace(target: Path, points: List<GlobePoint>, breakAt: Float) {
+        var pen = false
+        var last: Offset? = null
+        for (point in points) {
+            val (at, front) = view.project(point)
+            if (!front) { pen = false; last = null; continue }
+            val spot = center + at * radius
+            if (pen && last != null && (spot - last).getDistance() > breakAt) pen = false
+            if (pen) target.lineTo(spot.x, spot.y) else target.moveTo(spot.x, spot.y)
+            pen = true
+            last = spot
+        }
+    }
+
     clipPath(ball) {
-        val land = Path()
+        // Сетка: меридианы через 30° и параллели через 30°.
+        val grid = Path()
+        for (line in globe.grid) trace(grid, line, radius * .5f)
+        drawPath(grid, ink, .10f * alpha, Stroke(1.dp.toPx()))
+
+        // Границы областей — еле заметно, стран — чуть виднее.
+        val regions = Path()
+        for (line in globe.regions) {
+            if (line.center.dot(dir) < -line.sinCap) continue
+            trace(regions, line.points, radius * .6f)
+        }
+        drawPath(regions, ink, .13f * alpha, Stroke(1.dp.toPx()))
+
+        val countries = Path()
+        for (line in globe.countries) {
+            if (line.center.dot(dir) < -line.sinCap) continue
+            trace(countries, line.points, radius * .6f)
+        }
+        drawPath(countries, ink, .26f * alpha, Stroke(1.dp.toPx()))
+
+        // Берега: только видимая половина, без заливки и без длинных хорд.
+        val coast = Path()
         for (outline in globe.outlines) {
             if (outline.center.dot(dir) < -outline.sinCap) continue
-            var pen = false
-            for (point in outline.points) {
-                val (at, front) = view.project(point)
-                if (!front) { pen = false; continue }
-                val spot = center + at * radius
-                if (pen) land.lineTo(spot.x, spot.y) else land.moveTo(spot.x, spot.y)
-                pen = true
-            }
+            trace(coast, outline.points, radius * .45f)
         }
-        drawPath(land, ink, .24f * alpha)
+        drawPath(coast, ink, .40f * alpha, Stroke(1.4.dp.toPx()))
     }
 
     // Блик: маленький и дешёвый, добавляет объём.
