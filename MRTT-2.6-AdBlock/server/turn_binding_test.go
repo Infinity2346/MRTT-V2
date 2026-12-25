@@ -124,7 +124,7 @@ func TestWorkerBudgetSurvivesSaturatedLeaseQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	arrived, release := make(chan struct{}, 16), make(chan struct{})
+	arrived, release := make(chan struct{}, leaseSlotsPerProvider), make(chan struct{})
 	adapter := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		arrived <- struct{}{}
 		<-release
@@ -154,13 +154,15 @@ func TestWorkerBudgetSurvivesSaturatedLeaseQueue(t *testing.T) {
 		handle.ServeHTTP(reply, req)
 		return reply
 	}
+	// Места выдачи теперь считаются по провайдеру, поэтому очередь заполняем
+	// целиком: 4 аккаунта по шестнадцать выдач на провайдера MAX.
 	for _, secret := range secrets {
-		for range 4 {
+		for range 16 {
 			go call(secret, `{"provider":"max","peer":"vpn.test:56000"}`)
 		}
 	}
 	deadline := time.After(5 * time.Second)
-	for range 16 {
+	for range leaseSlotsPerProvider {
 		select {
 		case <-arrived:
 		case <-deadline:
