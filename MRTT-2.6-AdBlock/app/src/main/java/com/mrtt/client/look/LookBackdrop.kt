@@ -6,10 +6,15 @@ import android.graphics.Paint
 import android.graphics.RectF
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,6 +43,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -58,6 +64,7 @@ import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /** Где на экране стоит кнопка: вокруг неё рисуется планета. */
 internal object LookStage {
@@ -241,48 +248,48 @@ private fun PlanetLayer(profile: ConnectionProfile, day: Boolean) {
         val goal = if (running || busy) 1f else 0f
         if (allowed) shown.animateTo(goal, tween(700)) else shown.snapTo(goal)
     }
+    // Моё место: разрешение спрашиваем один раз, дальше берём готовую точку у системы.
+    val fix by MyPlace.flow().collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) scope.launch(Dispatchers.IO) { MyPlace.load(context) }
+    }
+    LaunchedEffect(Unit) {
+        if (MyPlace.granted(context)) withContext(Dispatchers.IO) { MyPlace.load(context) }
+        else if (MyPlace.shouldAsk(context)) ask.launch(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
     // Пока новый глобус не готов, остаётся прежний: иначе шар мигает при смене профиля.
-    val globe = rememberSteady(countries.isNotEmpty(), countries, profile.id, profile.name, profile.peer) {
-        withContext(Dispatchers.IO) { runCatching { Globe.build(context, profile, countries) }.getOrNull() }
+    val globe = rememberSteady(countries.isNotEmpty(), countries, profile.id, profile.name, profile.peer, fix) {
+        withContext(Dispatchers.IO) {
+            runCatching { Globe.build(context, profile, countries, fix ?: HomePlace.of(context)) }.getOrNull()
+        }
     }
     val art = globe ?: return
     val ink = MaterialTheme.colorScheme.primary
-    // Поворот шара пальцем: сдвиг от того вида, который выбрал путь.
-    var spin by remember { mutableFloatStateOf(0f) }
-    var tilt by remember { mutableFloatStateOf(0f) }
-    val scope = rememberCoroutineScope()
-    val spinner = remember { Spinner() }
-    Box(Modifier.fillMaxSize()
-        .pointerInput(art) {
-            detectDragGestures(
-                onDragStart = { spinner.cancel() },
-                onDragEnd = {
-                    if (allowed) spinner.fling(scope) { dx, dy ->
-                        spin -= dx * SpinDegrees
-                        tilt = (tilt + dy * SpinDegrees).coerceIn(-60f, 60f)
-                    }
-                },
-                onDragCancel = { spinner.cancel() },
-            ) { change, drag ->
-                change.consume()
-                spinner.track(drag, change.uptimeMillis)
-                spin -= drag.x * SpinDegrees
-                tilt = (tilt + drag.y * SpinDegrees).coerceIn(-60f, 60f)
-            }
+    Box(Modifier.fillMaxSize().drawWithCache {
+        onDrawBehind {
+            if (shown.value <= .01f) return@onDrawBehind
+            val button = LookStage.button.value ?: return@onDrawBehind
+            val radius = minOf(button.width * .74f, size.width * .47f, size.height * .47f)
+            val view = GlobeView((art.lat + LookSpin.pitch).coerceIn(-85.0, 85.0), art.lon + LookSpin.yaw)
+            planet(art, view, button, radius, way.value, shown.value, ink, day)
         }
-        .drawWithCache {
-            onDrawBehind {
-                if (shown.value <= .01f) return@onDrawBehind
-                val button = LookStage.button.value ?: return@onDrawBehind
-                val radius = minOf(button.width * .74f, size.width * .47f, size.height * .47f)
-                val view = GlobeView((art.lat + tilt).coerceIn(-85.0, 85.0), art.lon + spin)
-                planet(art, view, button, radius, way.value, shown.value, ink, day)
-            }
-        })
+    })
 }
 
 /** Сколько градусов поворота на пиксель сдвига пальцем. */
 private const val SpinDegrees = .30f
+
+/** Поворот шара, общий для рисунка и для слоя, который ловит палец. */
+internal object LookSpin {
+    var yaw by mutableFloatStateOf(0f)
+    var pitch by mutableFloatStateOf(0f)
+
+    fun turn(dx: Float, dy: Float) {
+        yaw -= dx * SpinDegrees
+        pitch = (pitch + dy * SpinDegrees).coerceIn(-60f, 60f)
+    }
+}
 
 /** Инерция: после броска шар доезжает и останавливается. */
 private class Spinner {
@@ -320,6 +327,41 @@ private class Spinner {
     }
 }
 
+/**
+ * Ловит палец поверх содержимого и вертит шар. Лежит выше экрана, но только над самим
+ * шаром: списки и кнопки в остальных местах работают как раньше. Касание без движения
+ * не перехватывается, поэтому кнопка подключения нажимается.
+ */
+@Composable
+internal fun PlanetDrag(modifier: Modifier = Modifier, enabled: Boolean) {
+    val button = LookStage.button.value
+    if (!enabled || button == null) return
+    val allowed = rememberMotionAllowed()
+    val scope = rememberCoroutineScope()
+    val spinner = remember { Spinner() }
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier) {
+        val wide = with(density) { maxWidth.toPx() }
+        val tall = with(density) { maxHeight.toPx() }
+        val radius = minOf(button.width * .74f, wide * .47f, tall * .47f)
+        val side = with(density) { (radius * 2).toDp() }
+        Box(Modifier
+            .offset { IntOffset((button.center.x - radius).roundToInt(), (button.center.y - radius).roundToInt()) }
+            .size(side)
+            .pointerInput(allowed) {
+                detectDragGestures(
+                    onDragStart = { spinner.cancel() },
+                    onDragEnd = { if (allowed) spinner.fling(scope) { dx, dy -> LookSpin.turn(dx, dy) } },
+                    onDragCancel = { spinner.cancel() },
+                ) { change, drag ->
+                    change.consume()
+                    spinner.track(drag, change.uptimeMillis)
+                    LookSpin.turn(drag.x, drag.y)
+                }
+            })
+    }
+}
+
 private class Globe(
     val land: List<Array<GlobePoint>>,
     val home: Place,
@@ -329,8 +371,8 @@ private class Globe(
     val lon: Double,
 ) {
     companion object {
-        fun build(context: Context, profile: ConnectionProfile, countries: List<String>): Globe? {
-            val home = HomePlace.of(context) ?: return null
+        fun build(context: Context, profile: ConnectionProfile, countries: List<String>, place: Place?): Globe? {
+            val home = place ?: return null
             val stops = routePlaces(context, countries, profile.name + " " + profile.peer)
             if (stops.isEmpty()) return null
             val (lat, lon) = viewLatLon(listOf(home.point) + stops.map { it.point })
@@ -401,7 +443,9 @@ private fun DrawScope.planet(globe: Globe, view: GlobeView, button: Rect, radius
     // Мой город: обводка и подпись.
     onGlobe(globe.home.point)?.let { at ->
         marker(at, ink, alpha)
-        if (globe.home.name.isNotEmpty()) cityLabel(globe.home.name, at, ink, alpha, below = true, avoid = button)
+        if (globe.home.name.isNotEmpty()) {
+            cityLabel(globe.home.name, at, ink, alpha, below = true, avoid = button, region = globe.home.region)
+        }
     }
 
     // Города серверов: флаг загорается, когда линия дошла до этого города.
@@ -441,7 +485,7 @@ private fun DrawScope.marker(at: Offset, ink: Color, alpha: Float) {
 }
 
 /** Подпись города: не уходит за край экрана и не прячется под кнопкой. */
-private fun DrawScope.cityLabel(text: String, at: Offset, ink: Color, alpha: Float, below: Boolean, avoid: Rect) {
+private fun DrawScope.cityLabel(text: String, at: Offset, ink: Color, alpha: Float, below: Boolean, avoid: Rect, region: String = "") {
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         textSize = 11.dp.toPx()
@@ -460,4 +504,19 @@ private fun DrawScope.cityLabel(text: String, at: Offset, ink: Color, alpha: Flo
     if (avoid.contains(Offset(x, y))) y = if (below) up else down
     y = y.coerceIn(14.dp.toPx(), size.height - 8.dp.toPx())
     drawContext.canvas.nativeCanvas.drawText(text, x, y, paint)
+    // Область/край — второй строкой и мельче, чтобы не спорить с названием города.
+    if (region.isNotEmpty()) {
+        val small = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            textSize = 9.dp.toPx()
+            color = ink.copy(alpha = (.80f * alpha).coerceIn(0f, 1f)).toArgb()
+            val shade = (150 * alpha).toInt().coerceIn(0, 255)
+            setShadowLayer(3.dp.toPx(), 0f, 1.dp.toPx(), android.graphics.Color.argb(shade, 0, 0, 0))
+        }
+        val below2 = if (below) y + 12.dp.toPx() else y - 12.dp.toPx()
+        val half2 = small.measureText(region) / 2
+        val x2 = at.x.coerceIn(half2 + pad, (size.width - half2 - pad).coerceAtLeast(half2 + pad))
+        val y2 = below2.coerceIn(10.dp.toPx(), size.height - 4.dp.toPx())
+        drawContext.canvas.nativeCanvas.drawText(region, x2, y2, small)
+    }
 }

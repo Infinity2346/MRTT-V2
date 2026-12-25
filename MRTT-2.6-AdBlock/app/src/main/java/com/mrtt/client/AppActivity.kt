@@ -752,6 +752,12 @@ fun MainScreen(
             }
         }
 
+        // Шар вертится пальцем: слой лежит над содержимым, но ловит только над самим шаром.
+        PlanetDrag(
+            modifier = Modifier.matchParentSize(),
+            enabled = (tab == 0 || companion) && look.planet && activeProfile != null,
+        )
+
         fun openTab(tabId: Int) {
             if (selectedTab == tabId) return
             selectedTab = tabId

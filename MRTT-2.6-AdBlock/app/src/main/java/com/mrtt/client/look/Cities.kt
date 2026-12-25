@@ -2,9 +2,14 @@ package com.mrtt.client
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.Geocoder
 import android.location.LocationManager
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 
 /** Город для подписи на глобусе: имя, страна и точка. */
@@ -12,8 +17,8 @@ internal class City(val name: String, val latin: String, val country: String, va
     val point: GlobePoint get() = GlobePoint.at(lat, lon)
 }
 
-/** Точка на пути: город, а если города не знаем — центр страны без подписи. */
-internal class Place(val name: String, val point: GlobePoint, val country: String)
+/** Точка на пути: город, а если города не знаем — центр страны без подписи. Region — область/край. */
+internal class Place(val name: String, val point: GlobePoint, val country: String, val region: String = "")
 
 /**
  * Города без интернета: крупные точки и места, где обычно стоят серверы.
@@ -150,6 +155,10 @@ internal object Cities {
         val from = GlobePoint.at(lat, lon)
         return all.minByOrNull { distance(from, it.point) }
     }
+
+    /** Насколько точка близка к городу: 0 — то же место, 0.02 — примерно 130 км. */
+    fun close(lat: Double, lon: Double, city: City, limit: Double): Boolean =
+        distance(GlobePoint.at(lat, lon), city.point) <= limit
 
     private fun distance(a: GlobePoint, b: GlobePoint): Double {
         val dx = a.x - b.x; val dy = a.y - b.y; val dz = a.z - b.z
@@ -308,3 +317,88 @@ internal fun routePlaces(context: Context, countries: List<String>, hint: String
             ?: Cities.inCountry(iso)?.let { Place(it.name, it.point, iso) }
             ?: WorldMap.center(context, iso)?.let { Place("", it, iso) }
     }.filterNotNull()
+
+/**
+ * Моё настоящее место: спрашиваем разрешение один раз, берём точку у системы и
+ * переводим её в город. Без разрешения остаётся подпись по стране и часовому поясу.
+ */
+internal object MyPlace {
+    private const val PREFS = "mrtt_place"
+    private const val ASKED = "asked"
+    private const val WAIT_MS = 8_000L
+
+    private val state = MutableStateFlow<Place?>(null)
+
+    fun flow(): StateFlow<Place?> = state
+
+    fun granted(context: Context): Boolean =
+        context.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    /** Разрешение спрашиваем один раз за всё время: потом не пристаём. */
+    fun shouldAsk(context: Context): Boolean {
+        if (granted(context)) return false
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(ASKED, false)) return false
+        prefs.edit().putBoolean(ASKED, true).apply()
+        return true
+    }
+
+    /** Читает место, если разрешение выдано. Тяжёлая работа — вызывать не с главного потока. */
+    fun load(context: Context) {
+        if (!granted(context)) return
+        val (lat, lon) = current(context) ?: return
+        state.value = place(context, lat, lon)
+    }
+
+    private fun current(context: Context): Pair<Double, Double>? {
+        val manager = runCatching { context.getSystemService(LocationManager::class.java) }.getOrNull() ?: return null
+        for (provider in listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+            val known = runCatching { manager.getLastKnownLocation(provider) }.getOrNull()
+            if (known != null) return known.latitude to known.longitude
+        }
+        // Свежая точка: одно обновление, ждём не дольше восьми секунд.
+        var fix: android.location.Location? = null
+        val latch = CountDownLatch(1)
+        val listener = object : android.location.LocationListener {
+            override fun onLocationChanged(location: android.location.Location) {
+                fix = location
+                latch.countDown()
+            }
+
+            override fun onProviderEnabled(provider: String) {}
+
+            override fun onProviderDisabled(provider: String) {}
+
+            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+        }
+        val requested = runCatching {
+            manager.requestSingleUpdate(LocationManager.NETWORK_PROVIDER, listener, android.os.Looper.getMainLooper())
+            true
+        }.getOrDefault(false)
+        if (!requested) return null
+        runCatching { latch.await(WAIT_MS, TimeUnit.MILLISECONDS) }
+        runCatching { manager.removeUpdates(listener) }
+        return fix?.let { it.latitude to it.longitude }
+    }
+
+    /** Системный геокодер: на части телефонов его нет или он молчит — тогда null. */
+    @Suppress("DEPRECATION")
+    private fun addressOf(context: Context, lat: Double, lon: Double): android.location.Address? = runCatching {
+        if (Geocoder.isPresent()) Geocoder(context, Locale.getDefault()).getFromLocation(lat, lon, 1)?.firstOrNull() else null
+    }.getOrNull()
+
+    /** Точка → город и область: сначала свой справочник, потом системный геокодер. */
+    private fun place(context: Context, lat: Double, lon: Double): Place {
+        val nearest = Cities.nearest(lat, lon)
+        val address = addressOf(context, lat, lon)
+        val country = address?.countryCode?.uppercase(Locale.ROOT).orEmpty().ifEmpty { nearest?.country.orEmpty() }
+        val region = (address?.adminArea ?: address?.subAdminArea).orEmpty()
+        val city = when {
+            nearest != null && Cities.close(lat, lon, nearest, .02) -> nearest.name
+            !address?.locality.isNullOrBlank() -> address?.locality.orEmpty()
+            nearest != null -> nearest.name
+            else -> region
+        }
+        return Place(city, GlobePoint.at(lat, lon), country, region.takeIf { it != city }.orEmpty())
+    }
+}
