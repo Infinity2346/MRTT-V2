@@ -612,6 +612,22 @@ func (a wbAuth) describe() string {
 	return a.from + "; " + strings.Join(parts, " ")
 }
 
+// wbCookieValue достаёт значение куки по имени: часть входа WB лежит в куках,
+// которые страница видит только как httpOnly.
+func wbCookieValue(cookies, name string) string {
+	for _, part := range strings.Split(cookies, ";") {
+		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), name) {
+			continue
+		}
+		if plain, err := url.QueryUnescape(value); err == nil && strings.Contains(value, "%") {
+			value = plain
+		}
+		return strings.Trim(value, "\"")
+	}
+	return ""
+}
+
 // refreshWBSession берёт у WB новый токен по сохранённым кукам и записывает его
 // в аккаунт, чтобы вход не пришлось повторять каждый месяц.
 func (p *accountBindingProvider) refreshWBSession(ctx context.Context, id string, account maxAccount) (maxAccount, error) {
@@ -626,13 +642,22 @@ func (p *accountBindingProvider) refreshWBSession(ctx context.Context, id string
 		name, method string
 		body         any
 	}
-	attempts := []attempt{{"POST с пустым телом", http.MethodPost, map[string]any{}}}
-	if account.DeviceID != "" {
-		attempts = append(attempts, attempt{"POST с полями", http.MethodPost, map[string]any{
-			"client_id": "wb_workspace_web", "clientId": "wb_workspace_web",
-			"device_id": account.DeviceID, "deviceId": account.DeviceID,
-			"grant_type": "cookie",
-		}})
+	// WB отвечает: «Неверные параметры: clientId, grantType». Какой именно обмен
+	// он ждёт, приходится выяснять по его же ответам, поэтому пробуем по очереди:
+	// обмен по куке обновления (она httpOnly, но сервер её сохранил), затем
+	// сессионные виды, и в конце старый GET.
+	refresh := wbCookieValue(account.Cookies, "wbid-sdk-refresh")
+	grants := []string{"refresh_token", "session", "cookie"}
+	var attempts []attempt
+	for _, grant := range grants {
+		body := map[string]any{"clientId": "wb_workspace_web", "grantType": grant}
+		if refresh != "" {
+			body["refreshToken"] = refresh
+		}
+		if account.DeviceID != "" {
+			body["deviceId"] = account.DeviceID
+		}
+		attempts = append(attempts, attempt{"POST grantType=" + grant, http.MethodPost, body})
 	}
 	attempts = append(attempts, attempt{"GET", http.MethodGet, nil})
 	var answer map[string]any

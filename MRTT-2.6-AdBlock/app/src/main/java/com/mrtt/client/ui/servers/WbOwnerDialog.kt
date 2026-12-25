@@ -422,6 +422,16 @@ internal fun WbOwnerDialog(
                                 override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                                     if (request?.isForMainFrame == true) loadError = error?.description?.toString()
                                 }
+
+                                override fun onReceivedHttpError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    errorResponse: WebResourceResponse?,
+                                ) {
+                                    if (request != null && errorResponse != null) {
+                                        WbRecorder.noteFailure(request, errorResponse.statusCode, errorResponse.reasonPhrase.orEmpty())
+                                    }
+                                }
                             }
                             fun prepare(view: WebView, windows: Boolean) {
                                 view.layoutParams = fill()

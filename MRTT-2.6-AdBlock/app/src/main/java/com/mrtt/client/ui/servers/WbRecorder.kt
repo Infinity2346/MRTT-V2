@@ -48,14 +48,31 @@ internal object WbRecorder {
 
     /** Запрос страницы: адрес, способ и какие заголовки пришли. Значений нет. */
     fun noteRequest(request: WebResourceRequest) {
-        val url = request.url?.toString().orEmpty()
-        if (!url.startsWith("https://chat.wb.ru")) return
-        val path = url.removePrefix("https://chat.wb.ru")
-        if (noise.any { path.substringBefore('?').endsWith(it) }) return
+        val url = request.url ?: return
+        val where = address(url)
+        if (where.isEmpty() || noise.any { url.path.orEmpty().substringBefore('?').endsWith(it) }) return
         val headers = request.requestHeaders?.keys?.map { it.lowercase(Locale.US) }.orEmpty()
         val found = marks.mapNotNull { (name, label) -> if (name in headers) label else null }.distinct()
         val method = request.method.orEmpty()
-        add("запрос", method + " " + mask(path) + if (found.isEmpty()) "" else " [" + found.joinToString(" ") + "]")
+        add("запрос", method + " " + mask(where) + if (found.isEmpty()) "" else " [" + found.joinToString(" ") + "]")
+    }
+
+    /** Ответ с ошибкой: видно, что WB отказал не только нам. */
+    fun noteFailure(request: WebResourceRequest, status: Int, reason: String) {
+        val url = request.url ?: return
+        val where = address(url)
+        if (where.isEmpty()) return
+        add("ответ", request.method.orEmpty() + " " + mask(where) + " → " + status + (if (reason.isEmpty()) "" else " " + reason))
+    }
+
+    private fun address(url: android.net.Uri): String {
+        val scheme = url.scheme?.lowercase(Locale.US).orEmpty()
+        if (scheme != "https" && scheme != "http") return ""
+        val host = url.host.orEmpty()
+        if (host.isEmpty()) return ""
+        // Свой сайт — без имени, чужие — с именем: по ним видно, куда ходит звонок.
+        return (if (host == "chat.wb.ru") "" else host) + url.path.orEmpty() +
+            (if (url.query.isNullOrEmpty()) "" else "?" + url.query)
     }
 
     fun noteConsole(level: String, message: String, source: String) {
