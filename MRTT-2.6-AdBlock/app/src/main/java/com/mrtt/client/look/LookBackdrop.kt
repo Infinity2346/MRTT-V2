@@ -220,7 +220,7 @@ internal fun connectionProgress(pipeline: ConnectionPipelineState, running: Bool
     return (.06f + .86f * done / steps.size.coerceAtLeast(1)).coerceAtMost(.92f)
 }
 
-@Composable@Composable
+@Composable
 private fun PlanetLayer(profile: ConnectionProfile, day: Boolean) {
     val context = LocalContext.current
     val saved by remember(context) { ProfileCountries.flow(context) }.collectAsStateWithLifecycle()
