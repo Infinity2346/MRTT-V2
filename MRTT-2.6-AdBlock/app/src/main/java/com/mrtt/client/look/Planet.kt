@@ -59,13 +59,20 @@ internal class GlobeView(lat: Double, lon: Double) {
     companion object {
         /** Середина пути стоит выше центра шара, чтобы её не закрыли карточки. */
         fun over(points: List<GlobePoint>): GlobeView {
-            val x = points.sumOf { it.x }; val y = points.sumOf { it.y }; val z = points.sumOf { it.z }
-            val length = sqrt(x * x + y * y + z * z).coerceAtLeast(1e-6)
-            val lat = asin((z / length).coerceIn(-1.0, 1.0)) * 180 / PI
-            val lon = kotlin.math.atan2(y, x) * 180 / PI
-            return GlobeView((lat - 32).coerceIn(-85.0, 85.0), lon)
+            val (lat, lon) = viewLatLon(points)
+            return GlobeView(lat, lon)
         }
     }
+}
+
+/** Куда смотрит камера, чтобы весь путь был виден: широта и долгота середины пути. */
+internal fun viewLatLon(points: List<GlobePoint>): Pair<Double, Double> {
+    if (points.isEmpty()) return 20.0 to 0.0
+    val x = points.sumOf { it.x }; val y = points.sumOf { it.y }; val z = points.sumOf { it.z }
+    val length = sqrt(x * x + y * y + z * z).coerceAtLeast(1e-6)
+    val lat = asin((z / length).coerceIn(-1.0, 1.0)) * 180 / PI
+    val lon = kotlin.math.atan2(y, x) * 180 / PI
+    return (lat - 32).coerceIn(-85.0, 85.0) to lon
 }
 
 /** Карта из приложения, интернет не нужен. */

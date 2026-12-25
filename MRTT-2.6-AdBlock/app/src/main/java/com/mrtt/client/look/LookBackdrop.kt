@@ -1,10 +1,12 @@
 package com.mrtt.client
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.RectF
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,10 +14,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -32,6 +35,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -43,11 +48,15 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.mrtt.client.ui.loadFlag
 import com.mrtt.client.ui.rememberMotionAllowed
 import com.mrtt.client.ui.slowFrame
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
+import kotlin.math.abs
 import kotlin.math.max
 
 /** Где на экране стоит кнопка: вокруг неё рисуется планета. */
@@ -81,23 +90,38 @@ internal fun pictureRect(imageW: Float, imageH: Float, w: Float, h: Float, crop:
     return RectF(left, top, left + width, top + height)
 }
 
+/**
+ * Держит последнее готовое значение, пока грузится новое. Без этого фон успевал
+ * пропасть и появиться снова: картинка приходит `null`, пока её читают с диска.
+ */
+@Composable
+private fun <T : Any> rememberSteady(enabled: Boolean, vararg keys: Any?, load: suspend () -> T?): T? {
+    val steady = remember { mutableStateOf<T?>(null) }
+    LaunchedEffect(enabled, *keys) {
+        if (!enabled) {
+            steady.value = null
+            return@LaunchedEffect
+        }
+        load()?.let { steady.value = it }
+    }
+    return steady.value
+}
+
 /** Своя картинка с диска, уже размытая. */
 @Composable
 internal fun rememberLookPicture(look: LookSettings): Bitmap? {
     val context = LocalContext.current
-    val source by produceState<Bitmap?>(null, look.picture, look.pictureVersion) {
-        value = if (look.picture) withContext(Dispatchers.IO) { runCatching { LookPicture.load(context) }.getOrNull() } else null
+    val source = rememberSteady(look.picture, look.picture, look.pictureVersion) {
+        withContext(Dispatchers.IO) { runCatching { LookPicture.load(context) }.getOrNull() }
     }
     return rememberBlurred(source, look.pictureBlur)
 }
 
 @Composable
-internal fun rememberBlurred(source: Bitmap?, strength: Float): Bitmap? {
-    val blurred by produceState<Bitmap?>(null, source, strength) {
-        value = source?.let { withContext(Dispatchers.Default) { runCatching { LookPicture.blur(it, strength) }.getOrDefault(it) } }
+internal fun rememberBlurred(source: Bitmap?, strength: Float): Bitmap? =
+    rememberSteady(source != null, source, strength) {
+        withContext(Dispatchers.Default) { source?.let { runCatching { LookPicture.blur(it, strength) }.getOrDefault(it) } }
     }
-    return blurred
-}
 
 /**
  * Фон снизу вверх: своя картинка или время суток, планета, праздник.
@@ -196,7 +220,7 @@ internal fun connectionProgress(pipeline: ConnectionPipelineState, running: Bool
     return (.06f + .86f * done / steps.size.coerceAtLeast(1)).coerceAtMost(.92f)
 }
 
-@Composable
+@Composable@Composable
 private fun PlanetLayer(profile: ConnectionProfile, day: Boolean) {
     val context = LocalContext.current
     val saved by remember(context) { ProfileCountries.flow(context) }.collectAsStateWithLifecycle()
@@ -217,59 +241,139 @@ private fun PlanetLayer(profile: ConnectionProfile, day: Boolean) {
         val goal = if (running || busy) 1f else 0f
         if (allowed) shown.animateTo(goal, tween(700)) else shown.snapTo(goal)
     }
-    // Страна неизвестна — планеты нет.
-    val globe by produceState<Globe?>(null, countries) {
-        value = if (countries.isEmpty()) null else withContext(Dispatchers.IO) {
-            runCatching { Globe.build(context, countries) }.getOrNull()
-        }
+    // Пока новый глобус не готов, остаётся прежний: иначе шар мигает при смене профиля.
+    val globe = rememberSteady(countries.isNotEmpty(), countries, profile.id, profile.name, profile.peer) {
+        withContext(Dispatchers.IO) { runCatching { Globe.build(context, profile, countries) }.getOrNull() }
     }
     val art = globe ?: return
     val ink = MaterialTheme.colorScheme.primary
-    Box(Modifier.fillMaxSize().drawWithCache {
-        onDrawBehind {
-            if (shown.value <= .01f) return@onDrawBehind
-            val button = LookStage.button.value ?: return@onDrawBehind
-            val radius = minOf(button.width * .74f, size.width * .47f, size.height * .47f)
-            planet(art, button.center, radius, way.value, shown.value, ink, day)
+    // Поворот шара пальцем: сдвиг от того вида, который выбрал путь.
+    var spin by remember { mutableFloatStateOf(0f) }
+    var tilt by remember { mutableFloatStateOf(0f) }
+    val scope = rememberCoroutineScope()
+    val spinner = remember { Spinner() }
+    Box(Modifier.fillMaxSize()
+        .pointerInput(art) {
+            detectDragGestures(
+                onDragStart = { spinner.cancel() },
+                onDragEnd = {
+                    if (allowed) spinner.fling(scope) { dx, dy ->
+                        spin -= dx * SpinDegrees
+                        tilt = (tilt + dy * SpinDegrees).coerceIn(-60f, 60f)
+                    }
+                },
+                onDragCancel = { spinner.cancel() },
+            ) { change, drag ->
+                change.consume()
+                spinner.track(drag, change.uptimeMillis)
+                spin -= drag.x * SpinDegrees
+                tilt = (tilt + drag.y * SpinDegrees).coerceIn(-60f, 60f)
+            }
         }
-    })
+        .drawWithCache {
+            onDrawBehind {
+                if (shown.value <= .01f) return@onDrawBehind
+                val button = LookStage.button.value ?: return@onDrawBehind
+                val radius = minOf(button.width * .74f, size.width * .47f, size.height * .47f)
+                val view = GlobeView((art.lat + tilt).coerceIn(-85.0, 85.0), art.lon + spin)
+                planet(art, view, button, radius, way.value, shown.value, ink, day)
+            }
+        })
 }
 
-private class Globe(val land: Path, val stops: List<GlobePoint>, val flags: List<ImageBitmap?>, val view: GlobeView) {
-    companion object {
-        fun build(context: android.content.Context, countries: List<String>): Globe? {
-            val route = countries.mapNotNull { country -> WorldMap.center(context, country)?.let { country to it } }
-            if (route.isEmpty()) return null
-            val home = WorldMap.center(context, phoneCountry(context)) ?: return null
-            val stops = listOf(home) + route.map { it.second }
-            val view = GlobeView.over(stops)
-            val land = Path()
-            for (outline in WorldMap.land(context)) {
-                if (outline.none { view.project(it).second }) continue
-                outline.forEachIndexed { index, point ->
-                    val at = view.clamped(point)
-                    if (index == 0) land.moveTo(at.x, at.y) else land.lineTo(at.x, at.y)
-                }
-                land.close()
+/** Сколько градусов поворота на пиксель сдвига пальцем. */
+private const val SpinDegrees = .30f
+
+/** Инерция: после броска шар доезжает и останавливается. */
+private class Spinner {
+    private var vx = 0f
+    private var vy = 0f
+    private var last = 0L
+    private var job: Job? = null
+
+    fun cancel() {
+        job?.cancel()
+        job = null
+        vx = 0f; vy = 0f; last = 0L
+    }
+
+    fun track(delta: Offset, at: Long) {
+        val dt = if (last == 0L) 16f else (at - last).coerceIn(4L, 80L).toFloat()
+        last = at
+        vx = vx * .5f + delta.x / dt * .5f
+        vy = vy * .5f + delta.y / dt * .5f
+    }
+
+    fun fling(scope: CoroutineScope, move: (Float, Float) -> Unit) {
+        if (abs(vx) < .05f && abs(vy) < .05f) return
+        val fromX = vx
+        val fromY = vy
+        job = scope.launch {
+            var x = fromX
+            var y = fromY
+            while (isActive && (abs(x) > .05f || abs(y) > .05f)) {
+                move(x * 16f, y * 16f)
+                x *= .90f; y *= .90f
+                delay(16)
             }
-            return Globe(land, stops, route.map { loadFlag(context, it.first) }, view)
         }
     }
 }
 
-private fun DrawScope.planet(globe: Globe, center: Offset, radius: Float, way: Float, alpha: Float, ink: Color, day: Boolean) {
-    val sea = if (day) Color(0xFF7FB2E5) else Color(0xFF3B6FB5)
-    drawCircle(Brush.radialGradient(listOf(sea.copy(alpha = .10f), sea.copy(alpha = .26f)), center, radius), radius, center, alpha)
-    drawCircle(ink, radius, center, .28f * alpha, Stroke(1.dp.toPx()))
-    val canvas = drawContext.canvas
-    canvas.save()
-    canvas.translate(center.x, center.y)
-    canvas.scale(radius, radius)
-    drawPath(globe.land, ink, .17f * alpha)
-    canvas.restore()
+private class Globe(
+    val land: List<Array<GlobePoint>>,
+    val home: Place,
+    val stops: List<Place>,
+    val flags: List<ImageBitmap?>,
+    val lat: Double,
+    val lon: Double,
+) {
+    companion object {
+        fun build(context: Context, profile: ConnectionProfile, countries: List<String>): Globe? {
+            val home = HomePlace.of(context) ?: return null
+            val stops = routePlaces(context, countries, profile.name + " " + profile.peer)
+            if (stops.isEmpty()) return null
+            val (lat, lon) = viewLatLon(listOf(home.point) + stops.map { it.point })
+            return Globe(WorldMap.land(context), home, stops, stops.map { loadFlag(context, it.country) }, lat, lon)
+        }
+    }
+}
 
-    // Линия через все страны; у каждого отрезка своя доля пути.
-    val parts = globe.stops.size - 1
+private fun DrawScope.planet(globe: Globe, view: GlobeView, button: Rect, radius: Float, way: Float, alpha: Float, ink: Color, day: Boolean) {
+    val center = button.center
+    val sea = if (day) Color(0xFF7FB2E5) else Color(0xFF2F5C9B)
+    val deep = if (day) Color(0xFF16243A) else Color(0xFF04080F)
+    val light = center + Offset(-radius * .34f, -radius * .38f)
+
+    // Свечение вокруг шара: он читается как объём, а не как круг.
+    drawCircle(Brush.radialGradient(listOf(sea.copy(alpha = .18f * alpha), Color.Transparent), center, radius * 1.18f), radius * 1.18f, center)
+    // Тело шара: тёмная основа, сверху свет слева.
+    drawCircle(deep.copy(alpha = .50f * alpha), radius, center)
+    drawCircle(
+        Brush.radialGradient(listOf(sea.copy(alpha = .40f * alpha), sea.copy(alpha = .16f * alpha), Color.Transparent), light, radius * 1.60f),
+        radius, center,
+    )
+    drawCircle(ink, radius, center, .22f * alpha, Stroke(1.dp.toPx()))
+
+    // Суша: дальние точки прижимаются к ободу, чтобы материки не рвались.
+    val land = Path()
+    for (outline in globe.land) {
+        if (outline.none { view.project(it).second }) continue
+        outline.forEachIndexed { index, point ->
+            val spot = center + view.clamped(point) * radius
+            if (index == 0) land.moveTo(spot.x, spot.y) else land.lineTo(spot.x, spot.y)
+        }
+        land.close()
+    }
+    drawPath(land, ink, .24f * alpha)
+
+    // Тень у края и блик: шар выглядит круглым при любом повороте.
+    drawCircle(Brush.radialGradient(listOf(Color.Transparent, Color.Transparent, deep.copy(alpha = .55f * alpha)), center, radius), radius, center)
+    drawCircle(Brush.radialGradient(listOf(Color.White.copy(alpha = .14f * alpha), Color.Transparent), light, radius * .72f), radius * .72f, light)
+
+    // Линия от моего города до городов серверов, у каждого отрезка своя доля пути.
+    val points = listOf(globe.home.point) + globe.stops.map { it.point }
+    val parts = (points.size - 1).coerceAtLeast(1)
     val steps = 36
     val line = Path()
     var tip: Offset? = null
@@ -279,7 +383,7 @@ private fun DrawScope.planet(globe: Globe, center: Offset, radius: Float, way: F
         if (at > way) break
         val part = (i / steps).coerceAtMost(parts - 1)
         val local = (i - part * steps).toDouble() / steps
-        val (point, front) = globe.view.project(arcPoint(globe.stops[part], globe.stops[part + 1], local))
+        val (point, front) = view.project(arcPoint(points[part], points[part + 1], local))
         // Линия летит над поверхностью: в середине отрезка чуть выше.
         val lift = 1f + .10f * (4 * local * (1 - local)).toFloat()
         val spot = center + Offset(point.x * lift, point.y * lift) * radius
@@ -288,23 +392,72 @@ private fun DrawScope.planet(globe: Globe, center: Offset, radius: Float, way: F
         started = true
         tip = spot
     }
-    drawPath(line, ink, .22f * alpha, Stroke(6.dp.toPx(), cap = StrokeCap.Round))
+    drawPath(line, ink, .20f * alpha, Stroke(6.dp.toPx(), cap = StrokeCap.Round))
     drawPath(line, ink, .95f * alpha, Stroke(2.dp.toPx(), cap = StrokeCap.Round))
-    fun spot(point: GlobePoint): Offset? = globe.view.project(point).takeIf { it.second }?.let { center + it.first * radius }
-    spot(globe.stops.first())?.let { drawCircle(ink, 3.5.dp.toPx(), it, alpha) }
+
+    fun onGlobe(point: GlobePoint, lift: Float = 1f): Offset? =
+        view.project(point).takeIf { it.second }?.let { center + it.first * (radius * lift) }
+
+    // Мой город: обводка и подпись.
+    onGlobe(globe.home.point)?.let { at ->
+        marker(at, ink, alpha)
+        if (globe.home.name.isNotEmpty()) cityLabel(globe.home.name, at, ink, alpha, below = true, avoid = button)
+    }
+
+    // Города серверов: флаг загорается, когда линия дошла до этого города.
+    globe.flags.forEachIndexed { index, flag ->
+        if (way + .001f < (index + 1f) / parts) return@forEachIndexed
+        val at = onGlobe(globe.stops[index].point) ?: return@forEachIndexed
+        if (flag == null) {
+            marker(at, ink, alpha)
+        } else {
+            val width = 22.dp.toPx(); val height = 16.dp.toPx()
+            drawCircle(ink, 10.dp.toPx(), at, .20f * alpha)
+            drawImage(flag, dstOffset = IntOffset((at.x - width / 2).toInt(), (at.y - height - 6.dp.toPx()).toInt()),
+                dstSize = IntSize(width.toInt(), height.toInt()), alpha = alpha)
+        }
+    }
+
+    // Подпись сервера, до которого линия уже дошла.
+    if (way > .01f) {
+        val reached = ((way * parts).toInt()).coerceIn(0, parts - 1)
+        val stop = globe.stops.getOrNull(reached)
+        if (stop != null && stop.name.isNotEmpty()) {
+            onGlobe(stop.point)?.let { at -> cityLabel(stop.name, at, ink, alpha, below = false, avoid = button) }
+        }
+    }
+
     if (way < 1f) tip?.let {
         drawCircle(ink, 7.dp.toPx(), it, .25f * alpha)
         drawCircle(ink, 3.dp.toPx(), it, alpha)
     }
-    globe.flags.forEachIndexed { index, flag ->
-        // Флаг загорается, когда линия дошла до страны.
-        if (way + .001f < (index + 1f) / parts) return@forEachIndexed
-        val at = spot(globe.stops[index + 1]) ?: return@forEachIndexed
-        drawCircle(ink, 11.dp.toPx(), at, .22f * alpha)
-        if (flag == null) { drawCircle(ink, 4.dp.toPx(), at, alpha); return@forEachIndexed }
-        val width = 24.dp.toPx(); val height = 18.dp.toPx()
-        drawCircle(ink, 2.5.dp.toPx(), at, alpha)
-        drawImage(flag, dstOffset = IntOffset((at.x - width / 2).toInt(), (at.y - height - 5.dp.toPx()).toInt()),
-            dstSize = IntSize(width.toInt(), height.toInt()), alpha = alpha)
+}
+
+/** Обводка города: кольцо и точка внутри. */
+private fun DrawScope.marker(at: Offset, ink: Color, alpha: Float) {
+    drawCircle(ink, 9.dp.toPx(), at, .20f * alpha)
+    drawCircle(ink, 9.dp.toPx(), at, .90f * alpha, Stroke(1.6.dp.toPx()))
+    drawCircle(ink, 2.4.dp.toPx(), at, alpha)
+}
+
+/** Подпись города: не уходит за край экрана и не прячется под кнопкой. */
+private fun DrawScope.cityLabel(text: String, at: Offset, ink: Color, alpha: Float, below: Boolean, avoid: Rect) {
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        textSize = 11.dp.toPx()
+        isFakeBoldText = true
+        color = ink.copy(alpha = (.95f * alpha).coerceIn(0f, 1f)).toArgb()
+        val shade = (170 * alpha).toInt().coerceIn(0, 255)
+        setShadowLayer(3.dp.toPx(), 0f, 1.dp.toPx(), android.graphics.Color.argb(shade, 0, 0, 0))
     }
+    val half = paint.measureText(text) / 2
+    val pad = 6.dp.toPx()
+    val x = at.x.coerceIn(half + pad, (size.width - half - pad).coerceAtLeast(half + pad))
+    val up = at.y - 13.dp.toPx()
+    val down = at.y + 20.dp.toPx()
+    var y = if (below) down else up
+    // Под кнопкой подпись не читается — уводим на другую сторону.
+    if (avoid.contains(Offset(x, y))) y = if (below) up else down
+    y = y.coerceIn(14.dp.toPx(), size.height - 8.dp.toPx())
+    drawContext.canvas.nativeCanvas.drawText(text, x, y, paint)
 }
