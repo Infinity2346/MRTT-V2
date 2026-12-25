@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -119,6 +120,10 @@ func statsLoop(ctx context.Context, configDir string) {
 	defer ticker.Stop()
 
 	saveTicks := 0
+	// Сколько воркеров было на прошлом тике: резкое падение (телефон свернул
+	// туннель, закрылась сотня воркеров) оставляет в куче буферы и карты.
+	// Сразу отдаём эту память системе, иначе она висит занятой до следующего GC.
+	prevWorkers := 0
 
 	for {
 		select {
@@ -130,6 +135,10 @@ func statsLoop(ctx context.Context, configDir string) {
 			active := liveWorkerCount()
 			total := atomic.LoadInt64(&totalConns)
 			uptime := time.Since(serverStartTime)
+			if prevWorkers-active >= 40 {
+				debug.FreeOSMemory()
+			}
+			prevWorkers = active
 
 			log.Printf("[СТАТ] Активных: %d | Всего: %d | NAT: %s | ↑%.2f МБ | ↓%.2f МБ",
 				active, total, natType,

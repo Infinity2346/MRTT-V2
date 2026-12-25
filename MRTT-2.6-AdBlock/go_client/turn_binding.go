@@ -230,7 +230,7 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		alt3Provider: alternates[2].provider, alt3Grant: alternates[2].grant,
 		bothMode: bothMode, allMode: allMode, pinned: os.Getenv("MRTT_BINDING_PINNED") == "1",
 		peer: peer, callSession: callSession, client: client, relayClient: relayClient, dns: dns,
-		requestSlot: make(chan struct{}, 10),
+		requestSlot: make(chan struct{}, 32),
 	}, nil
 }
 
@@ -541,7 +541,10 @@ func paceGate(ctx context.Context, interval time.Duration) <-chan time.Time {
 
 func (b *turnBinding) allocateGate(ctx context.Context) <-chan time.Time {
 	b.allocateOnce.Do(func() {
-		b.allocateTick = paceGate(ctx, 20*time.Millisecond)
+		// Было 20 мс: сто воркеров стартовали не быстрее двух секунд, а с
+		// повторами — заметно дольше. Десять миллисекунд по-прежнему берегут
+		// VK от шквала аллокаций, но пул набирается вдвое быстрее.
+		b.allocateTick = paceGate(ctx, 10*time.Millisecond)
 	})
 	return b.allocateTick
 }

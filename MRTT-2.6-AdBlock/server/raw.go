@@ -1275,10 +1275,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		// новый. Если у устройства есть живые потоки, ждать 150 с незачем:
 		// брошенная сессия только завышала «Активных» и занимала память.
 		replacedTimeout = 50 * time.Second
-		// Ответ с конфигом не дошёл: телефон бросил этот relay и воркером его
-		// не считает. Живой клиент представляется сразу после конфига, а
-		// keepalive шлёт не реже раза в 20 с.
-		neverUsedTimeout    = 25 * time.Second
+		// Воркер, от которого не пришло ни байта. Живой клиент шлёт keepalive
+		// каждые 5-20 с, значит тишина сорок секунд — это мёртвая аллокация
+		// (relay не пускает в сторону телефона, сеть сменилась, телефон бросил
+		// поток). Держать такую сессию 150 с незачем: она завышает «Активных»,
+		// занимает буферы и не даёт телефону завести рабочий воркер вместо неё.
+		neverUsedTimeout    = 40 * time.Second
 		readTimeout         = 10 * time.Second
 		readDeadlineRefresh = 5 * time.Second
 	)
@@ -1336,8 +1338,8 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 					return
 				}
 				silence := time.Since(lastActivity)
-				if !session.heard.Load() && silence > neverUsedTimeout && router.hasFreshPeer(assignedIP, dlWorker, time.Now()) {
-					session.setReason("конфиг не дошёл до телефона, воркер не начал работу")
+				if !session.heard.Load() && silence > neverUsedTimeout {
+					session.setReason("воркер не прислал ни одного пакета (конфиг не дошёл или relay не пускает к телефону)")
 					return
 				}
 				if silence > idleTimeout || silence > replacedTimeout && router.hasFreshPeer(assignedIP, dlWorker, time.Now()) {

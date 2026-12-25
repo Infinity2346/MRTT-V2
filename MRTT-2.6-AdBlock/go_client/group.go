@@ -30,7 +30,9 @@ func workerGroupSizes(workers, hashCount, limit int) []int {
 	return sizes
 }
 
-const allocateGateInterval = 100 * time.Millisecond
+// Без серверной привязки аллокации идут своим темпом: сто воркеров при 100 мс
+// растягивались на десять секунд, при 25 мс — на 2.5 с.
+const allocateGateInterval = 25 * time.Millisecond
 
 // quotaRetryDelay — пауза после «Allocation Quota Reached» (486). Раньше
 // было 30-60 с с первого же раза: при массовом переподключении (сервер

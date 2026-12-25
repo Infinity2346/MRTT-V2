@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -414,8 +415,11 @@ func runWorkerSummary(ctx context.Context) {
 		}
 		mem, used, _, _, _, memPct := readMemInfo()
 		l1, _, _ := readLoadAvg()
-		log.Printf("[МОНИТОРИНГ] CPU %.0f%%, нагрузка %.2f, память %s из %s (%.0f%%), соединений %d, всего с запуска %d, туннель ↑%s ↓%s",
+		var heap runtime.MemStats
+		runtime.ReadMemStats(&heap)
+		log.Printf("[МОНИТОРИНГ] CPU %.0f%%, нагрузка %.2f, память %s из %s (%.0f%%), куча %s, горутин %d, соединений %d, всего с запуска %d, туннель ↑%s ↓%s",
 			sampleCPUPercent(), l1, trafficText(int64(used)), trafficText(int64(mem)), memPct,
+			trafficText(int64(heap.HeapInuse)), runtime.NumGoroutine(),
 			liveWorkerCount(), atomic.LoadInt64(&totalConns),
 			trafficText(atomic.LoadInt64(&totalBytesFromClient)), trafficText(atomic.LoadInt64(&totalBytesToClient)))
 		devices := collectDeviceWorkers()
