@@ -1,0 +1,7 @@
+     24 http://www.w3.org/2000/svg
+      2 https://legal.wildberries.ru/bmprivacypolicy/country/ru/lang/ru/
+      1 ws://127.0.0.1
+      1 https://play.google.com/store/apps/details
+      1 https://legal.wildberries.ru/chat-service-user-agreement/country/ru/lang/ru/
+      1 https://chat.wb.ru/download/
+      1 https://apps.apple.com/ru/app/wb-chat/id6747973915
