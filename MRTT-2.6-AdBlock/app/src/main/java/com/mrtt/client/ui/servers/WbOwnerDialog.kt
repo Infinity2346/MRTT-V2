@@ -386,6 +386,12 @@ internal fun WbOwnerDialog(
                             message = ""
                             report = emptyList()
                             checking = true
+                            // Проверяем и сеть: звонок WB обрывается на первом шаге,
+                            // и надо знать, доходит ли телефон до её серверов вообще.
+                            scope.launch {
+                                val lines = withContext(Dispatchers.IO) { WbNetProbe.run() }
+                                lines.forEach { WbRecorder.add("сеть", it) }
+                            }
                             (popupWebViewRef ?: webViewRef)?.let { WbAuthBridge.check(it, cookieManagerRef) }
                         }) { Text(if (checking) "Проверка…" else "Проверить вход") }
                     } else if (calleeName.isNotEmpty() && foundId.isEmpty()) {

@@ -799,7 +799,7 @@ func (cfg *diagConfig) diagnoseSteps(ctx context.Context, rep *diagReporter) dia
 			}
 			rep.step("turn", diagFail, "Привязка: "+via+" не выдал доступ к TURN: "+shortErr(err))
 			return diagVerdict{Code: "binding_creds", Sev: "error", Title: "Сервер не выдал доступ к TURN",
-				Text:  "Доступ к TURN по привязке не получен (" + via + "). Проверьте, что VPS доступен, а привязка и конфиг не истекли; при отказе провайдера повторите через минуту.",
+				Text:  "Доступ к TURN по привязке не получен (" + via + "). WB больше не выдаёт адреса для туннеля: его старый API звонков отвергает любой токен. Это не VPS и не вход — туннель через WB сейчас невозможен. Выберите VK, MAX или OK.",
 				Facts: withFact(facts, "error", shortErr(err))}
 		}
 		if getVkAuthMode() == vkAuthModeTeams {
