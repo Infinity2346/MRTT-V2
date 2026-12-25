@@ -33,6 +33,8 @@ type fakeWB struct {
 	turnURLs  []string
 	turnUser  string
 	forbidden atomic.Bool
+	// tokenNeedsFields: WB просит в запросе токена не пустое тело, а поля.
+	tokenNeedsFields atomic.Bool
 	initiated atomic.Int32
 	cancelled atomic.Int32
 	contacts  atomic.Int32
@@ -54,6 +56,14 @@ func newFakeWB(t *testing.T) *fakeWB {
 			if r.Method != http.MethodPost { // так отвечает живой WB
 				reply(405, map[string]string{})
 				return
+			}
+			if wb.tokenNeedsFields.Load() {
+				var fields map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&fields)
+				if fields["device_id"] == nil && fields["deviceId"] == nil {
+					reply(400, map[string]string{"message": "device_id required"})
+					return
+				}
 			}
 			if !strings.Contains(r.Header.Get("Cookie"), "sid=good") {
 				reply(401, map[string]string{"message": "no session"})
@@ -182,6 +192,23 @@ func TestWBRefreshesSessionAfter401(t *testing.T) {
 	saved, err := store.load("wb1")
 	if err != nil || saved.Token != "tok-2" || saved.ValidationKey != "key-2" {
 		t.Fatalf("вход не сохранён: %v", err)
+	}
+}
+
+// WB просит поля в запросе токена: пустое тело получает 400, и сервер пробует
+// следующий вид запроса, а не сдаётся.
+func TestWBRefreshSendsFields(t *testing.T) {
+	wb := newFakeWB(t)
+	wb.tokenNeedsFields.Store(true)
+	wb.token = "expired-elsewhere"
+	p, store, grant := newWBProvider(t, wb)
+	importWB(t, store, "wb1", wbAccountJSON("100", "200", `,"cookies":"sid=good","device_id":"dev-1"`))
+	if _, err := p.lease(t.Context(), grant); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.load("wb1")
+	if err != nil || saved.Token != "tok-2" {
+		t.Fatalf("вход не обновлён: %v", err)
 	}
 }
 

@@ -81,7 +81,7 @@ func wbBindingRefusal(stage string) error {
 	case "wait":
 		return errors.New("WB Chat: сервер ещё получает доступ, повторяем")
 	case "token":
-		return errors.New("WB Chat: вход истёк, войдите в WB Chat заново")
+		return errors.New("WB Chat: WB не принял вход, хотя срок не истёк — похоже, WB закрыл доступ сторонним программам. Войдите заново, а если не поможет, выберите VK, MAX или OK")
 	case "start-call":
 		return errors.New("WB Chat: сервер не смог создать звонок, причина в строке выше")
 	case "turn":

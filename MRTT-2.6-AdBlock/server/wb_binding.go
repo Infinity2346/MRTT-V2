@@ -309,7 +309,7 @@ func (e *wbHTTPError) Error() string {
 	text := fmt.Sprintf("HTTP %d", e.status)
 	switch e.status {
 	case http.StatusUnauthorized:
-		text += " (вход устарел)"
+		text += " (WB не принял вход)"
 	case http.StatusForbidden:
 		text += " (WB запретил)"
 	case http.StatusTooManyRequests:
@@ -328,7 +328,7 @@ func (e *wbHTTPError) Error() string {
 func wbErrorDetail(body []byte) string {
 	var parsed map[string]any
 	if json.Unmarshal(body, &parsed) != nil {
-		return ""
+		return wbPlainDetail(body)
 	}
 	if nested, ok := parsed["error"].(map[string]any); ok {
 		parsed = nested
@@ -356,6 +356,33 @@ func wbErrorDetail(body []byte) string {
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+// wbPlainDetail — то же для ответа, который не разобрался как JSON.
+func wbPlainDetail(body []byte) string {
+	text := strings.Map(func(r rune) rune {
+		if r < ' ' || r > '~' {
+			return ' '
+		}
+		return r
+	}, string(body))
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" || strings.HasPrefix(text, "<") {
+		return ""
+	}
+	if runes := []rune(text); len(runes) > 120 {
+		text = string(runes[:120])
+	}
+	return text
+}
+
+// wbAuthHint — чем WB объясняет отказ в заголовке ответа. По нему видно, какой
+// вход WB теперь ждёт.
+func wbAuthHint(header http.Header) string {
+	if header == nil {
+		return ""
+	}
+	return wbPlainDetail([]byte(header.Get("Www-Authenticate")))
 }
 
 // wbRequest — запрос к WB от имени вошедшего аккаунта.
@@ -399,7 +426,8 @@ func (p *accountBindingProvider) wbRequest(ctx context.Context, account maxAccou
 		return resp, fmt.Errorf("ответ WB не дочитан (%s)", transportCause(err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return resp, &wbHTTPError{resp.StatusCode, wbErrorDetail(data)}
+		detail := strings.TrimSpace(wbErrorDetail(data) + " " + wbAuthHint(resp.Header))
+		return resp, &wbHTTPError{resp.StatusCode, detail}
 	}
 	if out != nil && json.Unmarshal(data, out) != nil {
 		return resp, errors.New("WB прислал непонятный ответ")
@@ -429,6 +457,15 @@ func wbTokenExpiry(token string) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(int64(claims.Exp), 0)
+}
+
+// wbTokenHint — что посоветовать человеку, когда WB не принял вход. Если срок
+// токена ещё не вышел, дело не в сроке: менять вход бессмысленно.
+func wbTokenHint(token string) string {
+	if end := wbTokenExpiry(token); end.IsZero() || time.Now().Before(end) {
+		return "срок токена ещё не вышел, значит WB больше не пускает сторонние программы — войдите заново, а если не поможет, выберите VK, MAX или OK"
+	}
+	return "вход истёк, войдите в WB Chat заново"
 }
 
 var wbJWT = regexp.MustCompile(`eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}`)
@@ -582,10 +619,39 @@ func (p *accountBindingProvider) refreshWBSession(ctx context.Context, id string
 		return account, errors.New("нет сохранённых кук")
 	}
 	const path = "/oauth-bff/api/v1/token"
+	// WB менял этот запрос несколько раз: GET, POST с пустым телом, POST с полями.
+	// 405 и 400 значат «не так спросили», поэтому пробуем следующий вид, а чем
+	// ответил каждый — пишем в журнал.
+	type attempt struct {
+		name, method string
+		body         any
+	}
+	attempts := []attempt{{"POST с пустым телом", http.MethodPost, map[string]any{}}}
+	if account.DeviceID != "" {
+		attempts = append(attempts, attempt{"POST с полями", http.MethodPost, map[string]any{
+			"client_id": "wb_workspace_web", "clientId": "wb_workspace_web",
+			"device_id": account.DeviceID, "deviceId": account.DeviceID,
+			"grant_type": "cookie",
+		}})
+	}
+	attempts = append(attempts, attempt{"GET", http.MethodGet, nil})
 	var answer map[string]any
-	resp, err := p.wbRequest(ctx, account, http.MethodPost, path, map[string]any{}, &answer)
-	if isWBStatus(err, http.StatusMethodNotAllowed) || isWBStatus(err, http.StatusNotFound) {
-		resp, err = p.wbRequest(ctx, account, http.MethodGet, path, nil, &answer)
+	var resp *http.Response
+	var err error
+	for _, a := range attempts {
+		answer = map[string]any{}
+		resp, err = p.wbRequest(ctx, account, a.method, path, a.body, &answer)
+		if err == nil {
+			break
+		}
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		log.Printf("[WB] Аккаунт %s: обновление входа (%s): %v", id, a.name, err)
+		if status != http.StatusMethodNotAllowed && status != http.StatusNotFound && status != http.StatusBadRequest {
+			break
+		}
 	}
 	if err != nil {
 		return account, err
@@ -785,7 +851,7 @@ func (p *accountBindingProvider) fetchWB(ctx context.Context, grant bindingGrant
 	if err != nil {
 		switch {
 		case isWBStatus(err, http.StatusUnauthorized):
-			return fail("token", false, fmt.Errorf("%w; войдите в WB Chat заново", err))
+			return fail("token", false, fmt.Errorf("%w; %s", err, wbTokenHint(account.Token)))
 		case isWBStatus(err, http.StatusForbidden):
 			return fail("start-call", false, fmt.Errorf("%w; второй аккаунт должен разрешить звонки в настройках приватности WB Chat или написать первому", err))
 		}

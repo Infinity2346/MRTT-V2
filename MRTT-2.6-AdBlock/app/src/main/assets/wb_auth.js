@@ -27,8 +27,8 @@
     var tokens = [], key = '', keys = [], pageUsers = [], session = null, sent = '';
     var asked = 0, asking = false, probing = false, scanned = 0, ticks = 0, control = 0;
     var want = '', callee = '', calleeFrom = '';
-    var tokenMethod = 'GET', calls = {};
-    var requests = {}, sockets = {}, places = {}, notes = {};
+    var tokenMethod = 'POST', calls = {};
+    var requests = {}, sockets = {}, places = {}, notes = {}, answers = {};
 
     // ---- разбор значений -------------------------------------------------
 
@@ -262,6 +262,18 @@
 
     // ---- проверка у WB ---------------------------------------------------
 
+    // WB объясняет отказ в теле ответа. Текст без значений токенов попадает в
+    // отчёт: по нему видно, что именно WB теперь требует.
+    function note(path, status, answer) {
+        if (!answer || status < 400 || status === 405) return;
+        try {
+            answer.clone().text().then(function (body) {
+                var line = mask(String(body || '').replace(/\s+/g, ' ')).trim();
+                if (line) answers[mask(path) + ' → ' + status] = line.slice(0, 120);
+            }, function () { /* тело не читается */ });
+        } catch (_) { /* тело уже прочитано */ }
+    }
+
     function ask(path, options, token, tokenKey) {
         var headers = options.headers || {};
         if (token) {
@@ -271,8 +283,10 @@
         options.headers = headers;
         options.credentials = token || options.site ? 'include' : 'omit';
         options.cache = 'no-store';
-        return pageFetch.call(window, home + path, options).then(function (answer) { return answer.status; },
-            function () { return 0; });
+        return pageFetch.call(window, home + path, options).then(function (answer) {
+            note(path, answer.status, answer);
+            return answer.status;
+        }, function () { return 0; });
     }
 
     // Звонок без адресата: никому не звонит, но показывает, принят ли токен.
@@ -384,9 +398,15 @@
             }
             return pageFetch.call(window, tokenPath, options).then(function (answer) {
                 notes.token = method + ' ' + answer.status;
-                if (answer.status === 200) return answer.json().then(function (body) { use(body, 'ответ с токеном'); });
-                // WB менял способ этого запроса: пробуем второй и запоминаем подошедший.
-                if (answer.status !== 405 || last) return;
+                note(tokenPath, answer.status, answer);
+                if (answer.status === 200) {
+                    tokenMethod = method;
+                    return answer.json().then(function (body) { use(body, 'ответ с токеном'); });
+                }
+                // WB менял способ этого запроса: второй пробуем один раз и
+                // запоминаем подошедший. 401 и 403 значат «спросили верно, но
+                // вход не принят», там другой способ не поможет.
+                if (last || answer.status === 401 || answer.status === 403) return;
                 tokenMethod = method === 'GET' ? 'POST' : 'GET';
                 return request(tokenMethod, true);
             });
@@ -691,6 +711,9 @@
                 return name + (from[name] > 1 ? ' ×' + from[name] : '');
             }).join('; ').slice(0, 1800));
         }
+        Object.keys(answers).slice(0, 20).forEach(function (name) {
+            lines.push('Ответ WB ' + name + ': ' + answers[name]);
+        });
         list('Звонок сайта', calls);
         list('Связь', sockets);
         list('Запросы', requests);
