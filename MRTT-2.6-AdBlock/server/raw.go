@@ -42,9 +42,9 @@ import (
 const (
 	downlinkMaxDwellMS     = 100
 	downlinkPrioThreshold  = 128
-	downlinkPrioBuf        = 128
-	downlinkWorkerBuf      = 256
-	downlinkOrderedBuf     = 512
+	downlinkPrioBuf        = 96
+	downlinkWorkerBuf      = 192
+	downlinkOrderedBuf     = 256
 	downlinkPinUDPMax      = 600
 	downlinkPinIdleMS      = 30_000
 	downlinkPinMax         = 16384

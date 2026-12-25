@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -250,9 +251,11 @@ type accountBindingProvider struct {
 	vkAPI string
 	okAPI string
 	// Tokens taken here from VK sessions, per account.
-	vkTokens  vkSessionTokens
-	vkCallsMu sync.Mutex
-	vkCalls   map[string]*vkSessionCalls
+	vkTokens vkSessionTokens
+	// Карта звонков без общего мьютекса: иначе все аккаунты VK ждут друг друга
+	// на входе в звонок. Записи живут 15 минут и сами убираются.
+	vkCalls sync.Map // map[string]*vkSessionCalls
+	vkCount atomic.Int64
 	// Per-account MAX callToken cache (45 s) so multiple users/groups sharing
 	// one server MAX account do not hammer MAX WebSocket LOGIN or block on flock,
 	// while each group still gets its own unique TURN username via callLease.
@@ -275,7 +278,7 @@ type vkSessionCalls struct {
 	// slots guards each call while its lease is fetched; the account file lock
 	// is not held for that network exchange.
 	slots [vkCallSlots]sync.Mutex
-	used  time.Time
+	used  atomic.Int64 // время последнего обращения, наносекунды
 }
 
 func newAccountBindingProvider(store *maxAccountStore) *accountBindingProvider {
@@ -514,27 +517,40 @@ func (p *accountBindingProvider) leaseUncached(ctx context.Context, grant bindin
 }
 
 func (p *accountBindingProvider) sessionCalls(key string) *vkSessionCalls {
-	p.vkCallsMu.Lock()
-	defer p.vkCallsMu.Unlock()
-	now := time.Now()
-	for id, calls := range p.vkCalls {
-		if now.Sub(calls.used) > 15*time.Minute {
-			delete(p.vkCalls, id)
-		}
+	now := time.Now().UnixNano()
+	if value, ok := p.vkCalls.Load(key); ok {
+		calls := value.(*vkSessionCalls)
+		calls.used.Store(now)
+		return calls
 	}
-	if p.vkCalls == nil {
-		p.vkCalls = make(map[string]*vkSessionCalls)
-	}
-	calls := p.vkCalls[key]
-	if calls == nil {
-		if len(p.vkCalls) >= 512 {
+	if p.vkCount.Load() >= 512 {
+		p.pruneSessionCalls(now)
+		if p.vkCount.Load() >= 512 {
 			return nil
 		}
-		calls = &vkSessionCalls{}
-		p.vkCalls[key] = calls
 	}
-	calls.used = now
-	return calls
+	fresh := &vkSessionCalls{}
+	fresh.used.Store(now)
+	value, loaded := p.vkCalls.LoadOrStore(key, fresh)
+	if loaded {
+		calls := value.(*vkSessionCalls)
+		calls.used.Store(now)
+		return calls
+	}
+	p.vkCount.Add(1)
+	return fresh
+}
+
+// pruneSessionCalls убирает записи, к которым не обращались 15 минут.
+func (p *accountBindingProvider) pruneSessionCalls(now int64) {
+	stale := 15 * time.Minute.Nanoseconds()
+	p.vkCalls.Range(func(key, value any) bool {
+		if calls, ok := value.(*vkSessionCalls); ok && now-calls.used.Load() > stale {
+			p.vkCalls.Delete(key)
+			p.vkCount.Add(-1)
+		}
+		return true
+	})
 }
 
 func (a maxAccount) callState(slot int) vkCallState {

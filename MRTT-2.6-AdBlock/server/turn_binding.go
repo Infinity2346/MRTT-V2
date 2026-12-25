@@ -176,9 +176,34 @@ func effectiveDefaultProvider(workerLimitsPath, passwordID string, bound []strin
 
 var errBadLease = errors.New("сервис прислал пустой или просроченный доступ TURN")
 
+const (
+	// Сколько выдач одновременно ведёт один провайдер. Провайдеры независимы:
+	// VK, MAX и OK никогда не стоят в одной очереди друг за другом.
+	leaseSlotsPerProvider = 64
+	// Сколько выдач терпит один аккаунт: двадцать клиентов с одного серверного
+	// аккаунта должны влезать, а не получать 429.
+	leaseSlotsPerAccount = 24
+	// Сколько ждём свободное место, прежде чем ответить 503 с Retry-After.
+	// Лучше подождать две секунды, чем заставить клиента начинать вход заново.
+	leaseWait = 2 * time.Second
+)
+
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
-	requestAdmission := make(chan struct{}, 64)
-	requestSlots := make(chan struct{}, 16)
+	// Приём запросов широкий: двадцать одновременных стартов — обычное дело.
+	requestAdmission := make(chan struct{}, 256)
+	// Места выдачи считаются отдельно по каждому провайдеру.
+	var slotsMu sync.Mutex
+	slots := make(map[string]chan struct{})
+	slotsFor := func(provider string) chan struct{} {
+		slotsMu.Lock()
+		defer slotsMu.Unlock()
+		sem := slots[provider]
+		if sem == nil {
+			sem = make(chan struct{}, leaseSlotsPerProvider)
+			slots[provider] = sem
+		}
+		return sem
+	}
 	var accountMu sync.Mutex
 	inFlight := make(map[string]int)
 	workerLimitsPath := filepath.Join(filepath.Dir(path), "worker-limits.json")
@@ -195,11 +220,16 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		// Приём тоже с коротким ожиданием: одновременный старт двадцати клиентов
+		// не должен превращаться в отказы.
+		admit := time.NewTimer(leaseWait)
 		select {
 		case requestAdmission <- struct{}{}:
+			admit.Stop()
 			defer func() { <-requestAdmission }()
-		default:
-			log.Printf("[ПРИВЯЗКА] Отказ 503: одновременно обрабатывается 64 запроса, клиент повторит")
+		case <-admit.C:
+			w.Header().Set("Retry-After", "1")
+			log.Printf("[ПРИВЯЗКА] Отказ 503: одновременно обрабатывается 256 запросов, клиент повторит")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -338,13 +368,18 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			})
 			return
 		}
-		// Lightweight budget heartbeats must still reach the server while all
-		// provider lease requests are in flight.
+		// Лёгкие хартбиты бюджета идут мимо очереди, тяжёлая выдача ждёт место
+		// своего провайдера до двух секунд.
+		sem := slotsFor(grant.Provider)
+		wait := time.NewTimer(leaseWait)
 		select {
-		case requestSlots <- struct{}{}:
-			defer func() { <-requestSlots }()
-		default:
-			log.Printf("[ВЫДАЧА] %s: отказ 503, заняты все 16 мест выдачи, клиент повторит (звонок=%d)", providerTitle(grant.Provider), request.CallSlot)
+		case sem <- struct{}{}:
+			wait.Stop()
+			defer func() { <-sem }()
+		case <-wait.C:
+			w.Header().Set("Retry-After", "1")
+			log.Printf("[ВЫДАЧА] %s: отказ 503, заняты все %d мест провайдера, клиент повторит (звонок=%d)",
+				providerTitle(grant.Provider), leaseSlotsPerProvider, request.CallSlot)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -365,7 +400,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			if gSocket != "" {
 				accKey := g.Provider + ":" + g.Account
 				accountMu.Lock()
-				if inFlight[accKey] >= 16 {
+				if inFlight[accKey] >= leaseSlotsPerAccount {
 					accountMu.Unlock()
 					return bindingLease{}, gSocket, http.StatusTooManyRequests, errAccountBusy
 				}
@@ -405,7 +440,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				accID := accounts[(startIdx+offset)%len(accounts)]
 				accKey := g.Provider + ":" + accID
 				accountMu.Lock()
-				if inFlight[accKey] >= 32 {
+				if inFlight[accKey] >= leaseSlotsPerAccount {
 					accountMu.Unlock()
 					lastErr = errAccountBusy
 					lastStatus = http.StatusTooManyRequests

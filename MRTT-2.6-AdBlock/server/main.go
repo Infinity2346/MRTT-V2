@@ -27,6 +27,9 @@ import (
 // ==================== Main ====================
 
 func main() {
+	// Предел памяти и режим сборщика — до любой работы: иначе первый же пик
+	// оставляет heap высоким до конца жизни процесса.
+	tuneRuntime()
 	listen := flag.String("listen", "0.0.0.0:56000", "DTLS адрес")
 	listenRaw := flag.String("listen-raw", "", "дополнительный адрес для raw-IP клиентов (свой TUN/NAT); пусто = выключено")
 	// MRTT работает только с raw-IP (DTLS-SRTP / WRAP-SRTP), WireGuard вырезан; флаги ниже

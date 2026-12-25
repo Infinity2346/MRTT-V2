@@ -354,7 +354,8 @@ object SmartAiEngine {
         val adBlock = AdBlock(context.filesDir)
         val settingsStore = SettingsStore(context)
         val currentBypass = runCatching { settingsStore.bypassRoutes.first() }.getOrDefault("")
-        val bypassSet = currentBypass.lines().map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        // Разбор списка кэшируется: строки длинные, а проверка идёт на каждый домен.
+        val bypassSet = BypassRuleSet.of(currentBypass)
 
         val inRuLists = RuDomainLists.isStrictlyRussianDomain(domain)
         val (cachedBlocked, inAdAllow) = cachedAdVerdict(adBlock, domain)
@@ -873,7 +874,7 @@ object SmartAiEngine {
             "routing" -> {
                 settingsStore.saveBypassRoutes(snap.previousBypassRoutes)
                 if (snap.targetDomain.isNotBlank()) {
-                    val wasDirect = snap.previousBypassRoutes.lines().any { it.trim().equals(snap.targetDomain, ignoreCase = true) }
+                    val wasDirect = BypassRuleSet.of(snap.previousBypassRoutes).contains(snap.targetDomain.trim().lowercase())
                     TunnelManager.sendSiteRoute(snap.targetDomain, wasDirect)
                 }
             }
@@ -913,7 +914,7 @@ object SmartAiEngine {
             inRuLists = RuDomainLists.isStrictlyRussianDomain(domain),
             inAdBlockLists = runCatching { adBlock.verdict(domain).blocked }.getOrDefault(false),
             inAdBlockAllow = runCatching { adBlock.verdict(domain).allowed }.getOrDefault(false),
-            inBypassRoutes = currentBypass.lines().any { it.trim().equals(domain, ignoreCase = true) },
+            inBypassRoutes = BypassRuleSet.of(currentBypass).contains(domain.lowercase()),
         )
 
         val loss = net.trainOnline(
@@ -1336,3 +1337,32 @@ object SmartAiEngine {
         )
     }
 }
+
+/**
+ * Разобранный список обходных маршрутов. Раньше одни и те же строки разбирались
+ * заново на каждый домен (и на каждое решение ИИ) — на длинном списке это заметный
+ * CPU и лишний мусор в памяти. Кэш один: список меняется редко.
+ */
+private object BypassRuleSet {
+    private const val EMPTY = "\u0000"
+
+    @Volatile private var text: String = EMPTY
+    @Volatile private var rules: Set<String> = emptySet()
+
+    fun of(raw: String): Set<String> {
+        if (raw == text) return rules
+        val parsed = HashSet<String>(raw.length / 16 + 8)
+        var start = 0
+        while (start <= raw.length) {
+            var end = raw.indexOf('\n', start)
+            if (end < 0) end = raw.length
+            val line = raw.substring(start, end).trim()
+            if (line.isNotEmpty()) parsed += line.lowercase()
+            start = end + 1
+        }
+        text = raw
+        rules = parsed
+        return parsed
+    }
+}
+

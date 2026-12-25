@@ -63,7 +63,13 @@ func parseAdRules(text string) adRules {
 
 // readAdRules читает список по строке и не держит весь файл в памяти.
 func readAdRules(source io.Reader) (adRules, error) {
-	var rules adRules
+	// Ёмкость под типичный большой список: без подсказки append удваивает срез и
+	// на миллионе правил на пике занимает вдвое больше памяти, чем нужно.
+	rules := adRules{
+		exact:  make(domainSet, 0, 1<<17),
+		suffix: make(domainSet, 0, 1<<13),
+		allow:  make(domainSet, 0, 1<<10),
+	}
 	lines := bufio.NewScanner(source)
 	lines.Buffer(make([]byte, 4096), 1<<20)
 	for lines.Scan() {
