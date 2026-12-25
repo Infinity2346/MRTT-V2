@@ -2,6 +2,7 @@ package com.mrtt.client.ui
 
 import android.os.Message
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -10,6 +11,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -110,6 +113,22 @@ internal fun WbOwnerDialog(
     var popupWebViewRef by remember { mutableStateOf<WebView?>(null) }
     var cookieManagerRef by remember { mutableStateOf<CookieManager>(CookieManager.getInstance()) }
     var profileName by remember { mutableStateOf<String?>(null) }
+
+    // Запись страницы: человек выбирает файл, приложение кладёт туда всё, что
+    // видела страница входа, без токенов и номеров.
+    val saveRecording = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val text = WbRecorder.text()
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                        ?: error("файл не открылся")
+                }.isSuccess
+            }
+            message = if (saved) "Запись сохранена. В ней нет токенов — её можно переслать как есть." else "Не удалось сохранить запись."
+        }
+    }
 
     fun closePopup() {
         val popup = popupWebViewRef ?: return
@@ -221,6 +240,7 @@ internal fun WbOwnerDialog(
                     if (event.session.sure) "Вход в WB Chat определён" else "Данные входа WB Chat найдены, но сам WB их не подтвердил"
                 )
                 session = event.session
+                WbRecorder.add("вход", if (event.session.sure) "WB подтвердил" else "WB не подтвердил")
                 checking = false
                 message = ""
                 report = emptyList()
@@ -234,6 +254,7 @@ internal fun WbOwnerDialog(
             }
             is WbPageEvent.Report -> {
                 checking = false
+                WbRecorder.noteReport(event.reason, event.lines)
                 if (session == null) message = wbCheckResult(event.reason)
                 if (session?.sure != true || searchFailed) {
                     report = event.lines
@@ -342,6 +363,13 @@ internal fun WbOwnerDialog(
                     }) { Text("Скопировать отчёт") }
                     if (ready != null && searchFailed) TextButton(enabled = !busy, onClick = { saveAccount(ready) }) { Text("Сохранить без него") }
                 }
+                Row(Modifier.padding(horizontal = 8.dp)) {
+                    TextButton(onClick = {
+                        WbRecorder.add("кнопка", "человек сохраняет запись")
+                        saveRecording.launch("wb-zapis.txt")
+                    }) { Text("Сохранить запись в файл") }
+                    TextButton(onClick = { WbRecorder.clear() }) { Text("Очистить запись") }
+                }
                 if (report.isNotEmpty() && ready?.sure != true) Text(
                     wbAnswers(report),
                     style = MaterialTheme.typography.labelSmall,
@@ -410,6 +438,14 @@ internal fun WbOwnerDialog(
                             val created = auth.webView
                             prepare(created, true)
                             created.webChromeClient = object : WebChromeClient() {
+                                override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                                    if (message != null) WbRecorder.noteConsole(
+                                        message.messageLevel().toString(), message.message(),
+                                        message.sourceId().substringAfterLast('/') + ":" + message.lineNumber()
+                                    )
+                                    return super.onConsoleMessage(message)
+                                }
+
                                 override fun onCreateWindow(
                                     view: WebView?,
                                     isDialog: Boolean,
@@ -426,6 +462,14 @@ internal fun WbOwnerDialog(
                                     prepare(child, false)
                                     child.webChromeClient = object : WebChromeClient() {
                                         override fun onCloseWindow(window: WebView?) = closePopup()
+
+                                        override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                                            if (message != null) WbRecorder.noteConsole(
+                                                message.messageLevel().toString(), message.message(),
+                                                message.sourceId().substringAfterLast('/') + ":" + message.lineNumber()
+                                            )
+                                            return super.onConsoleMessage(message)
+                                        }
                                     }
                                     popupWebViewRef = child
                                     container.addView(child)

@@ -159,17 +159,24 @@ internal object WbAuthBridge {
 
     private val seen = Collections.synchronizedSet(HashSet<String>())
 
+    /** Запись запросов нужна только на время разбора: иначе она росла бы впустую. */
+    @Volatile
+    var recording = true
+
     /** Начать новый вход: прошлые запросы больше не считаются. */
     fun reset() = seen.clear()
 
     /** Запросы фоновых потоков сайта скрипту не видны, их видит только WebView. Вызывается не на главном потоке. */
     fun observe(view: WebView, request: WebResourceRequest) {
+        if (!recording) return
+        WbRecorder.noteRequest(request)
         val url = request.url?.toString().orEmpty()
         if (!url.startsWith("$WB_ORIGIN/")) return
         fun header(name: String) = request.requestHeaders?.entries?.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value.orEmpty()
         val token = header("Authorization").takeIf { it.startsWith("Bearer ", ignoreCase = true) }?.substring(7)?.trim().orEmpty()
         if (token.isEmpty() || seen.size > 200 || !seen.add("$token ${request.url.path}")) return
         val key = header("x-wbid-sdk-validation-key")
+        WbRecorder.add("токен", "найден в " + request.url?.path.orEmpty() + ", ключ " + (if (key.isEmpty()) "нет" else "есть"))
         view.post { call(view, "seen", url, token, key) }
     }
 }
