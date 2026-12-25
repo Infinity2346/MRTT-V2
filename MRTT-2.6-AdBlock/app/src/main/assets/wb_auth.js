@@ -476,14 +476,21 @@
         });
     }
 
+    // WB отвечает 500, если долбить его проверками: в записях каждый такой ответ
+    // шёл за доли секунды до обрыва звонка. Поэтому между проверками пауза.
+    var lastProbe = 0, probeGap = 20000;
+
     function probe() {
         if (probing || sure()) return;
         var item = best(tokens.filter(function (other) { return other.state === 'new'; }));
         if (!item) return;
+        if (Date.now() < lastProbe + probeGap) return;
+        lastProbe = Date.now();
         probing = true;
         check(item).catch(function () {}).then(function () {
             probing = false;
-            setTimeout(probe, 1200);
+            if (notes.info === 'POST 500' || notes.info === 'нет ответа') probeGap = 60000;
+            setTimeout(probe, probeGap);
         });
     }
 
@@ -852,7 +859,7 @@
         check: function () {
             tokens.forEach(function (item) { if (item.state !== 'ok') { item.state = 'new'; item.tries = 0; } });
             askCall('', '', true).then(function (status) { notes.site = status; });
-            probeCalls();
+            setTimeout(probeCalls, 1500);
             askToken();
             scanAll().then(function () {
                 scanScreen();
@@ -869,9 +876,9 @@
         ticks += 1;
         if (!searching()) return;
         if (!sure()) {
-            var alive = tokens.some(function (item) { return !useless(item) && item.value; });
-            if (!alive && (ticks <= 5 || ticks % 5 === 0)) askToken();
-            if (ticks % 3 === 0) tokens.forEach(function (item) { if (item.state === 'retry') item.state = 'new'; });
+            // Запрос токена и повторные проверки — только по кнопке: своими
+            // частыми запросами мы мешали самой странице WB.
+            if (ticks % 10 === 0) tokens.forEach(function (item) { if (item.state === 'retry') item.state = 'new'; });
             probe();
         }
         if (Date.now() - scanned > 15000) scanAll();
