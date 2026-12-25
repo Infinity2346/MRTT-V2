@@ -65,7 +65,10 @@ jobs:
             local log="/tmp/check-${label//[^a-zA-Z0-9_-]/_}.log"
             if ! "$@" 2>&1 | tee "$log"; then
               local summary
-              summary="$(grep -E 'FAIL|cannot |undefined|syntax error|unused|panic:|_test\.go:[0-9]+:|\.go:[0-9]+:' "$log" | head -n 40 | tr '\n' '|' | cut -c1-3500 || true)"
+              summary="$(grep -E -A4 -- '--- FAIL|panic:|build failed' "$log" | head -n 40 | tr '\n' '|' | cut -c1-3500 || true)"
+              if [ -z "$summary" ]; then
+                summary="$(grep -E 'FAIL|cannot |undefined|syntax error|unused|_test\.go:[0-9]+:|\.go:[0-9]+:' "$log" | head -n 40 | tr '\n' '|' | cut -c1-3500 || true)"
+              fi
               if [ -z "$summary" ]; then
                 summary="$(tail -n 30 "$log" | tr '\n' '|' | cut -c1-3500 || true)"
               fi
