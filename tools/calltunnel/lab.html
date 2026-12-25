@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Стенд: данные через видеозвонок</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 16px; font: 14px/1.45 system-ui, sans-serif; background: #14161a; color: #e8eaee; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p.lead { margin: 0 0 14px; color: #9aa3b2; max-width: 900px; }
+  .row { display: flex; gap: 14px; flex-wrap: wrap; }
+  .card { flex: 1 1 320px; background: #1b1f26; border: 1px solid #2a303a; border-radius: 10px; padding: 10px; }
+  .card h2 { font-size: 14px; margin: 0 0 8px; color: #b9c2d0; font-weight: 600; }
+  canvas, video { width: 100%; border-radius: 6px; background: #000; display: block; }
+  video { margin-top: 6px; }
+  .stats { margin-top: 8px; font: 12px/1.5 ui-monospace, monospace; color: #8fd7a6; white-space: pre-wrap; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+  button { background: #2f6df6; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px; font: inherit; cursor: pointer; }
+  button.ghost { background: #262c36; }
+  button:disabled { opacity: .5; cursor: default; }
+  select { background: #262c36; color: #e8eaee; border: 1px solid #39414e; border-radius: 8px; padding: 8px; font: inherit; }
+  #log { margin-top: 14px; background: #0f1115; border: 1px solid #2a303a; border-radius: 10px; padding: 10px;
+         font: 12px/1.5 ui-monospace, monospace; height: 190px; overflow: auto; white-space: pre-wrap; color: #c7d0dd; }
+</style>
+</head>
+<body>
+<h1>Стенд: данные через видеозвонок</h1>
+<p class="lead">
+  Проверяем транспорт, которым предполагается везти байты внутри звонка WB: картинка 1280×720,
+  клетка 8×8 = один бит, сверху пакеты с контрольной суммой и повторами. Здесь оба конца
+  на одной странице (настоящий кодек VP8/H.264, настоящая потеря кадров). Ниже — сколько
+  реально проходит килобайт в секунду и сколько кадров бьётся.
+</p>
+
+<div class="bar">
+  <button id="start">Включить канал</button>
+  <button id="stop" class="ghost" disabled>Выключить</button>
+  <button id="test" disabled>Проверить 200 КБ в обе стороны</button>
+  <label>кадров/с
+    <select id="fps"><option>15</option><option selected>30</option><option>60</option></select>
+  </label>
+  <label>битрейт
+    <select id="bitrate">
+      <option value="1000000">1 Мбит/с</option>
+      <option value="2000000">2 Мбит/с</option>
+      <option value="4000000" selected>4 Мбит/с</option>
+      <option value="8000000">8 Мбит/с</option>
+    </select>
+  </label>
+</div>
+
+<div class="row">
+  <div class="card">
+    <h2>Сторона A (то, что она отдаёт → и то, что принимает)</h2>
+    <canvas id="cvA"></canvas>
+    <video id="vdA" autoplay muted playsinline></video>
+    <div class="stats" id="stA">—</div>
+  </div>
+  <div class="card">
+    <h2>Сторона B</h2>
+    <canvas id="cvB"></canvas>
+    <video id="vdB" autoplay muted playsinline></video>
+    <div class="stats" id="stB">—</div>
+  </div>
+</div>
+
+<div id="log"></div>
+
+<script type="module">
+import { MediaLink } from './modem.js';
+
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+function log(s) {
+  const t = new Date().toLocaleTimeString('ru-RU');
+  logEl.textContent += `[${t}] ${s}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+let A = null, B = null, pcs = [], timer = null;
+
+function mklink(side) {
+  return new MediaLink({
+    canvas: $('cv' + side),
+    video: $('vd' + side),
+  });
+}
+
+async function connect() {
+  const fps = +$('fps').value;
+  const bitrate = +$('bitrate').value;
+
+  A = mklink('A');
+  B = mklink('B');
+  A.onData = (b) => B_got(b);
+  B.onData = (b) => A_got(b);
+  A.send = A.send.bind(A);
+  B.send = B.send.bind(B);
+  A.start();
+  B.start();
+
+  const pcA = new RTCPeerConnection();
+  const pcB = new RTCPeerConnection();
+  pcs = [pcA, pcB];
+
+  for (const [pc, from, to, videoId] of [[pcA, A, B, 'vdB'], [pcB, B, A, 'vdA']]) {
+    for (const tr of from.stream.getTracks()) {
+      const sender = pc.addTrack(tr, from.stream);
+      const p = sender.getParameters();
+      p.degradationPreference = 'maintain-resolution';
+      p.encodings = [{ maxBitrate: bitrate, maxFramerate: fps }];
+      try { await sender.setParameters(p); } catch (e) { log('setParameters: ' + e.message); }
+    }
+    pc.ontrack = (ev) => {
+      const v = $(videoId);
+      v.srcObject = ev.streams[0] || new MediaStream([ev.track]);
+      v.play().catch(() => {});
+    };
+    pc.onconnectionstatechange = () => log(`${videoId === 'vdA' ? 'в B→A' : 'в A→B'} связь: ${pc.connectionState}`);
+  }
+
+  pcA.onicecandidate = (e) => e.candidate && pcB.addIceCandidate(e.candidate).catch(() => {});
+  pcB.onicecandidate = (e) => e.candidate && pcA.addIceCandidate(e.candidate).catch(() => {});
+
+  const off = await pcA.createOffer();
+  await pcA.setLocalDescription(off);
+  await pcB.setRemoteDescription(off);
+  const ans = await pcB.createAnswer();
+  await pcB.setLocalDescription(ans);
+  await pcA.setRemoteDescription(ans);
+  log('канал поднят');
+
+  timer = setInterval(() => {
+    const sa = A.stats(), sb = B.stats();
+    $('stA').textContent =
+      `отдано ${sa.outKBps.toFixed(1)} КБ/с · кадров ${sa.framesSent}\n` +
+      `принято кадров ${sb.framesRead} · битых ${sb.badFrames}\n` +
+      `очередь ${sa.queued} · в полёте ${sa.inFlight} · задержка ~${sb.rtt} мс`;
+    $('stB').textContent =
+      `отдано ${sb.outKBps.toFixed(1)} КБ/с · кадров ${sb.framesSent}\n` +
+      `принято кадров ${sa.framesRead} · битых ${sa.badFrames}\n` +
+      `очередь ${sb.queued} · в полёте ${sb.inFlight} · задержка ~${sa.rtt} мс`;
+  }, 500);
+}
+
+// ---- приём и проверка целостности
+const got = { A: { parts: [], want: 0, t0: 0, sum: 0 }, B: { parts: [], want: 0, t0: 0, sum: 0 } };
+const expect = { A: null, B: null };
+
+function recv(side, bytes) {
+  const g = got[side];
+  if (!g.want) return;
+  g.parts.push(bytes);
+  g.sum += bytes.length;
+  if (g.sum >= g.want) {
+    const all = new Uint8Array(g.sum);
+    let o = 0;
+    for (const p of g.parts) { all.set(p, o); o += p.length; }
+    const dt = (performance.now() - g.t0) / 1000;
+    const ok = all.length >= expect[side].length && expect[side].every((v, i) => all[i] === v);
+    log(`${side}: пришло ${g.want} Б за ${dt.toFixed(2)} с → ${(g.want / 1024 / dt).toFixed(1)} КБ/с, ` +
+        `целостность: ${ok ? 'совпало' : 'НЕ совпало'}`);
+    g.want = 0; g.parts = []; g.sum = 0;
+    expect[side] = null;
+  }
+}
+function A_got(bytes) { recv('A', bytes); }
+function B_got(bytes) { recv('B', bytes); }
+
+function makeTest(sizeKB) {
+  const size = sizeKB * 1024;
+  const a = new Uint8Array(size), b = new Uint8Array(size);
+  for (let i = 0; i < size; i++) { a[i] = (Math.random() * 256) | 0; b[i] = (Math.random() * 256) | 0; }
+  // A отправляет a, B отправляет b; принимающие стороны проверяют своё
+  expect.B = a; expect.A = b;
+  got.B = { parts: [], want: size, t0: performance.now(), sum: 0 };
+  got.A = { parts: [], want: size, t0: performance.now(), sum: 0 };
+  log(`поехали: по ${sizeKB} КБ в каждую сторону`);
+  A.send(a);
+  B.send(b);
+}
+
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  log('поднимаем канал…');
+  try {
+    await connect();
+    $('stop').disabled = false;
+    $('test').disabled = false;
+  } catch (e) {
+    log('ошибка: ' + e.message);
+    $('start').disabled = false;
+  }
+};
+$('stop').onclick = () => {
+  if (timer) clearInterval(timer);
+  for (const pc of pcs) pc.close();
+  pcs = [];
+  if (A) A.stop();
+  if (B) B.stop();
+  A = B = null;
+  log('выключено');
+  $('start').disabled = false;
+  $('stop').disabled = true;
+  $('test').disabled = true;
+};
+$('test').onclick = () => makeTest(200);
+</script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 name: WB assets
 
-# Служебный запуск: скачивает файлы страницы chat.wb.ru, чтобы разобрать, как
+# Служебный запуск: скачивает файлы страницы chat.wb.ru (wasm остаётся на раннере,
+# в ветку не кладём — он весит 10 МБ и нужен только для разбора), чтобы разобрать, как
 # устроен их движок звонков. Кладёт их в ветку wb-analysis/ и уходит. Сборку не
 # выпускает; запускается изменением файла wb-assets-request.txt.
 on:
@@ -46,7 +47,6 @@ jobs:
             ls -la /tmp/calls.wasm /tmp/worker-calls.js /tmp/worker-core.js
             git --version
           } > wb-analysis/report.txt 2>&1
-          cp /tmp/calls.wasm wb-analysis/calls_web_bg.wasm 2>/dev/null
           cp /tmp/worker-calls.js wb-analysis/worker-calls.js 2>/dev/null
           cp /tmp/worker-core.js wb-analysis/worker-core.js 2>/dev/null
           ls -la wb-analysis >> wb-analysis/report.txt
