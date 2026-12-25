@@ -158,7 +158,9 @@ func TestWBFourthService(t *testing.T) {
 	if b.callSlots.Load() != 1 {
 		t.Fatalf("слотов %d", b.callSlots.Load())
 	}
-	for step, want := range map[string]string{"callee": "второй аккаунт", "token": "заново", "relay-closed": "не пускает", "": "502"} {
+	// Этап «token» больше не советует входить заново: вход живой, дело в том,
+	// что WB перестал выдавать адреса. Человеку остаётся выбрать другой сервис.
+	for step, want := range map[string]string{"callee": "второй аккаунт", "token": "Выберите VK", "relay-closed": "не пускает", "": "502"} {
 		stage = step
 		if step == "" {
 			stage = "new-stage"

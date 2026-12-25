@@ -81,7 +81,7 @@ func wbBindingRefusal(stage string) error {
 	case "wait":
 		return errors.New("WB Chat: сервер ещё получает доступ, повторяем")
 	case "token":
-		return errors.New("WB Chat: WB не принимает токен в своём старом API звонков (Token validation failed). Вход при этом жив — дело не в нём и не в VPS: адресов для туннеля WB больше не выдаёт")
+		return errors.New("WB Chat: WB не принимает токен в своём старом API звонков (Token validation failed) — адресов для туннеля он больше не выдаёт. Вход жив, входить заново не нужно. Выберите VK, MAX или OK")
 	case "start-call":
 		return errors.New("WB Chat: сервер не смог создать звонок, причина в строке выше")
 	case "turn":
