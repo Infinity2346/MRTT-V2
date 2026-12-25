@@ -463,7 +463,9 @@ func wbTokenExpiry(token string) time.Time {
 // токена ещё не вышел, дело не в сроке: менять вход бессмысленно.
 func wbTokenHint(token string) string {
 	if end := wbTokenExpiry(token); end.IsZero() || time.Now().Before(end) {
-		return "срок токена ещё не вышел, значит WB больше не пускает сторонние программы — войдите заново, а если не поможет, выберите VK, MAX или OK"
+		// Вход живой: значит дело не в сроке, а в том, что WB перестал принимать
+		// этот токен в API звонков. Входить заново бессмысленно — так и скажем.
+		return "вход ещё действителен, но WB не принимает токен в API звонков (Token validation failed) — адресов для туннеля он больше не выдаёт"
 	}
 	return "вход истёк, войдите в WB Chat заново"
 }
@@ -864,8 +866,16 @@ func (p *accountBindingProvider) fetchWB(ctx context.Context, grant bindingGrant
 		return err
 	}
 	err := enter()
-	if isWBStatus(err, http.StatusUnauthorized) && !refreshed && refresh("WB ответил 401") == nil {
-		err = enter()
+	if isWBStatus(err, http.StatusUnauthorized) && !refreshed {
+		// Отказ вызова важнее отказа обновления: если обновить вход нечем, а
+		// токен ещё жив, человеку надо сказать про токен, а не про «вход истёк».
+		callErr := err
+		if refreshErr := refresh("WB ответил 401"); refreshErr != nil {
+			log.Printf("[WB] Аккаунт %s: обновить вход не вышло (%v), оставляю отказ вызова", id, refreshErr)
+			err = callErr
+		} else {
+			err = enter()
+		}
 	}
 	if isWBStatus(err, http.StatusForbidden) {
 		// Звонки от незнакомых WB запрещает: добавляем друг друга в контакты.

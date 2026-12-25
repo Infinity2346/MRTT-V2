@@ -14,6 +14,10 @@
 
     var tokenPath = '/oauth-bff/api/v1/token';
     var callPath = '/api/vcs/v1/p2p/calls:initiateCall';
+    // Так вход проверяет сама страница WB: POST с токеном. Настройки профиля
+    // (/api/platform/v2/...) принимают токен другой службы и на живой вход
+    // отвечают 401/503 — судить по ним нельзя, из-за них отчёт и врал.
+    var infoPath = '/oauth-bff/api/v2/user-info';
     var ownPath = /^\/api\/platform\/v\d+\/users\/([^/]+)\/(privacySettings|contacts)(\/|$)/;
     var jwt = /eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g;
     var tokenNames = ['accessToken', 'access_token'];
@@ -25,7 +29,7 @@
 
     var bridge = window.MrttWbAuth, pageFetch = window.fetch;
     var tokens = [], key = '', keys = [], pageUsers = [], session = null, sent = '';
-    var asked = 0, asking = false, probing = false, scanned = 0, ticks = 0, control = 0, refused = 0;
+    var asked = 0, asking = false, probing = false, scanned = 0, ticks = 0, control = 0;
     var want = '', callee = '', calleeFrom = '';
     var tokenMethod = 'POST', calls = {};
     var requests = {}, sockets = {}, places = {}, notes = {}, answers = {};
@@ -134,8 +138,9 @@
     // Чем больше похоже на рабочий токен, тем раньше его проверяем и охотнее берём.
     function weight(item) {
         var claims = item.claims;
-        return (item.used ? 16 : 0) + (claims.validation_key ? 8 : 0) + (item.key ? 4 : 0) -
-            (/refresh/i.test(String(claims.type)) || (claims.phone && !claims.user) ? 6 : 0);
+        return (item.used ? 16 : 0) + (claims.validation_key ? 8 : 0) + (item.key ? 4 : 0) +
+            (/access_token/i.test(String(claims.type)) ? 6 : 0) -
+            (/refresh/i.test(String(claims.type)) || /id_token/i.test(String(claims.type)) || (claims.phone && !claims.user) ? 6 : 0);
     }
 
     function best(list) {
@@ -350,37 +355,75 @@
         report();
     }
 
+    // Номер аккаунта из ответа user-info (WB кладёт его под разными именами).
+    function findUser(body) {
+        var found = '';
+        (function deep(node, depth) {
+            if (!node || typeof node !== 'object' || depth > 3 || found) return;
+            ['id', 'userId', 'user_id', 'wbid', 'uid'].some(function (name) {
+                var value = node[name];
+                if ((typeof value === 'string' || typeof value === 'number') && number(value)) {
+                    found = String(number(value));
+                    return true;
+                }
+                return false;
+            });
+            if (found) return;
+            Object.keys(node).forEach(function (name) { deep(node[name], depth + 1); });
+        })(body, 0);
+        return found;
+    }
+
+    // Тот же запрос, что делает страница, только с нашим токеном: он и говорит,
+    // принят вход или нет.
+    function askInfo(item) {
+        var now = Date.now();
+        if (now < lastAsk + askGap) return Promise.resolve(0);
+        lastAsk = now;
+        var headers = { 'Content-Type': 'application/json' };
+        if (item.value) headers.Authorization = 'Bearer ' + item.value;
+        if (keyOf(item)) headers['x-wbid-sdk-validation-key'] = keyOf(item);
+        return pageFetch.call(window, infoPath, {
+            method: 'POST',
+            headers: headers,
+            body: '{}',
+            credentials: 'include',
+            cache: 'no-store'
+        }).then(function (answer) {
+            note(infoPath, answer.status, answer);
+            askGap = answer.status === 503 || answer.status === 429 ? 3000 : 500;
+            notes.info = 'POST ' + answer.status;
+            if (answer.status !== 200) return answer.status;
+            return answer.json().then(function (body) {
+                use(body, 'проверка входа');
+                accept(item, findUser(body) || candidates(item)[0] || '');
+                return 200;
+            }, function () {
+                accept(item, candidates(item)[0] || '');
+                return 200;
+            });
+        }, function () { notes.info = 'нет ответа'; return 0; });
+    }
+
     function check(item) {
         var ids = candidates(item).slice(0, 2), statuses = [];
         item.state = 'checking';
         item.tries += 1;
-        return ids.reduce(function (before, id) {
-            return before.then(function () {
-                if (item.state === 'ok') return;
-                return ask('/api/platform/v2/users/' + encodeURIComponent(id) + '/privacySettings', {}, item.value, keyOf(item)).then(function (status) {
-                    statuses.push(status);
-                    if (status === 200) accept(item, id);
+        return askInfo(item).then(function (status) {
+            statuses.push('вход ' + status);
+            if (item.state === 'ok' || !ids.length) return;
+            // Запасная зацепка: настройки профиля. 200 тоже значит «токен живой».
+            return ids.reduce(function (before, id) {
+                return before.then(function () {
+                    if (item.state === 'ok') return;
+                    return ask('/api/platform/v2/users/' + encodeURIComponent(id) + '/privacySettings', {}, item.value, keyOf(item)).then(function (status) {
+                        statuses.push('профиль ' + status);
+                        if (status === 200) accept(item, id);
+                    });
                 });
-            });
-        }, Promise.resolve()).then(function () {
-            if (item.state === 'ok') return;
-            // Адрес настроек WB мог убрать или закрыть. Решает сам сервис звонков, он и нужен
-            // серверу: с токеном он ругается на пустого адресата, а без него — на вход.
-            if (!ids.length) return;
-            return askCall(item.value, keyOf(item)).then(function (withToken) {
-                statuses.push('звонок ' + withToken);
-                // Звонки WB теперь идут своими сокетами (calls.wb.ru), а этот адрес
-                // отвечает 401 всем токенам: перебирать дальше нечего.
-                if (withToken === 401) refused += 1;
-                if (refused >= 2) tokens.forEach(function (other) { if (other.state !== 'ok') other.state = 'bad'; });
-                if (withToken !== 400 && withToken !== 422) return;
-                return askCall('').then(function (without) {
-                    control = without;
-                    if (without === 401 || without === 403) accept(item, ids[0]);
-                });
-            });
+            }, Promise.resolve());
         }).then(function () {
-            item.result = ids.length ? statuses.join(', ') : 'нет номера аккаунта';
+            item.result = statuses.join(', ');
             if (item.state !== 'ok') item.state = item.tries < 3 ? 'retry' : 'bad';
         });
     }
@@ -402,28 +445,21 @@
         if (asking || sure()) return;
         asking = true;
         asked += 1;
-        function request(method, last) {
-            var options = { method: method, credentials: 'include', cache: 'no-store' };
-            if (method === 'POST') {
-                options.headers = { 'Content-Type': 'application/json' };
-                options.body = '{}';
-            }
-            return pageFetch.call(window, tokenPath, options).then(function (answer) {
-                notes.token = method + ' ' + answer.status;
-                note(tokenPath, answer.status, answer);
-                if (answer.status === 200) {
-                    tokenMethod = method;
-                    return answer.json().then(function (body) { use(body, 'ответ с токеном'); });
-                }
-                // WB менял способ этого запроса: второй пробуем один раз и
-                // запоминаем подошедший. 401 и 403 значат «спросили верно, но
-                // вход не принят», там другой способ не поможет.
-                if (last || answer.status === 401 || answer.status === 403) return;
-                tokenMethod = method === 'GET' ? 'POST' : 'GET';
-                return request(tokenMethod, true);
-            });
-        }
-        request(tokenMethod).catch(function () { notes.token = 'нет ответа'; }).then(function () { asking = false; });
+        // WB на GET отвечает 405, а на POST без полей — 400: этим запросом вход
+        // не восстановить, токен уже лежит в куках страницы. Поэтому пробуем один
+        // раз и только когда живого токена нет вовсе.
+        pageFetch.call(window, tokenPath, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+            credentials: 'include',
+            cache: 'no-store'
+        }).then(function (answer) {
+            notes.token = 'POST ' + answer.status;
+            note(tokenPath, answer.status, answer);
+            if (answer.status !== 200) return;
+            return answer.json().then(function (body) { use(body, 'ответ с токеном'); });
+        }).catch(function () { notes.token = 'нет ответа'; }).then(function () { asking = false; });
     }
 
     // ---- наблюдение за страницей -----------------------------------------
@@ -714,6 +750,7 @@
                 ', ' + ['type', 'client_id', 'aud', 'version'].filter(function (name) { return item.claims[name] !== undefined; })
                     .map(function (name) { return name + '=' + mask(JSON.stringify(item.claims[name])); }).join(' ') + ', поля: ' + (Object.keys(item.claims).map(mask).join(' ') || 'не читаются'));
         });
+        if (notes.info) lines.push('Проверка входа (user-info): ' + notes.info);
         if (notes.site) lines.push('Звонок по одним кукам: ' + notes.site);
         if (control) lines.push('Звонок без токена: ' + control);
         if (want) lines.push('Второй аккаунт: ' + (callee ? 'найден (' + calleeFrom + ')' : 'не найден, ' + (notes.screen || 'имени на странице нет')));
@@ -781,7 +818,8 @@
         ticks += 1;
         if (!searching()) return;
         if (!sure()) {
-            if (ticks <= 5 || ticks % 5 === 0) askToken();
+            var alive = tokens.some(function (item) { return !useless(item) && item.value; });
+            if (!alive && (ticks <= 5 || ticks % 5 === 0)) askToken();
             if (ticks % 3 === 0) tokens.forEach(function (item) { if (item.state === 'retry') item.state = 'new'; });
             probe();
         }
