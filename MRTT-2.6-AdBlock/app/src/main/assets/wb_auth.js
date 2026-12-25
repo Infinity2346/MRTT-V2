@@ -30,6 +30,13 @@
     var bridge = window.MrttWbAuth, pageFetch = window.fetch;
     var tokens = [], key = '', keys = [], pageUsers = [], session = null, sent = '';
     var asked = 0, asking = false, probing = false, scanned = 0, ticks = 0, control = 0;
+    // Страница может запретить соединения целиком (CSP). Тогда наши запросы
+    // не уходят вовсе, и без этой пометки видно только «нет ответа».
+    try {
+        document.addEventListener('securitypolicyviolation', function (event) {
+            notes.csp = (event.violatedDirective || '') + ' ' + mask(event.blockedURI || '');
+        });
+    } catch (_) { /* старый браузер */ }
     var want = '', callee = '', calleeFrom = '';
     var tokenMethod = 'POST', calls = {};
     var requests = {}, sockets = {}, places = {}, notes = {}, answers = {};
@@ -353,6 +360,47 @@
         chosen.user = candidates(chosen)[0];
         session = chosen;
         report();
+    }
+
+    // Канал звонков WB (wss://calls.wb.ru/v1/connect) у страницы закрывается
+    // сразу. Проверяем его сами: так видно, соединение вообще не встаёт, или WB
+    // закрывает его своим ответом, или его режет политика страницы.
+    function probeCalls() {
+        if (notes.csp && /connect-src|default-src/i.test(notes.csp)) {
+            notes.calls = 'страница запрещает соединения: ' + notes.csp;
+            return Promise.resolve();
+        }
+        notes.calls = 'проверяю';
+        return new Promise(function (done) {
+            var ws = null, finished = false;
+            function finish(text) {
+                if (finished) return;
+                finished = true;
+                notes.calls = text;
+                if (ws) { try { ws.close(); } catch (_) { /* уже закрыт */ } }
+                done();
+            }
+            try {
+                ws = new WebSocket('wss://calls.wb.ru/v1/connect');
+            } catch (e) {
+                finish('не открылся: ' + (e && e.name));
+                return;
+            }
+            ws.binaryType = 'arraybuffer';
+            var timer = setTimeout(function () { finish('молчит 8 секунд'); }, 8000);
+            ws.onopen = function () { notes.calls = 'соединение встало, жду ответ'; };
+            ws.onmessage = function (event) {
+                clearTimeout(timer);
+                var size = event.data && event.data.byteLength ? event.data.byteLength : 0;
+                finish('работает: WB прислал ' + size + ' байт');
+            };
+            ws.onerror = function () { clearTimeout(timer); finish('ошибка соединения (сеть или политика страницы)'); };
+            ws.onclose = function (event) {
+                clearTimeout(timer);
+                finish('закрылся: код ' + event.code + (event.reason ? ', причина «' + mask(event.reason) + '»' : '') +
+                    ', открывался ' + (event.wasClean ? 'да' : 'нет'));
+            };
+        });
     }
 
     // Номер аккаунта из ответа user-info (WB кладёт его под разными именами).
@@ -751,6 +799,8 @@
                     .map(function (name) { return name + '=' + mask(JSON.stringify(item.claims[name])); }).join(' ') + ', поля: ' + (Object.keys(item.claims).map(mask).join(' ') || 'не читаются'));
         });
         if (notes.info) lines.push('Проверка входа (user-info): ' + notes.info);
+        if (notes.calls) lines.push('Канал звонков WB: ' + notes.calls);
+        if (notes.csp) lines.push('Запрет страницы (CSP): ' + notes.csp);
         if (notes.site) lines.push('Звонок по одним кукам: ' + notes.site);
         if (control) lines.push('Звонок без токена: ' + control);
         if (want) lines.push('Второй аккаунт: ' + (callee ? 'найден (' + calleeFrom + ')' : 'не найден, ' + (notes.screen || 'имени на странице нет')));
@@ -802,6 +852,7 @@
         check: function () {
             tokens.forEach(function (item) { if (item.state !== 'ok') { item.state = 'new'; item.tries = 0; } });
             askCall('', '', true).then(function (status) { notes.site = status; });
+            probeCalls();
             askToken();
             scanAll().then(function () {
                 scanScreen();
