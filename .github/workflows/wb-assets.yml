@@ -1,7 +1,8 @@
 name: WB assets
 
-# Служебный запуск: скачивает файлы страницы chat.wb.ru, чтобы посмотреть, как
-# устроен их движок звонков. Сборку не выпускает и по push не запускается.
+# Служебный запуск: скачивает файлы страницы chat.wb.ru, чтобы разобрать, как
+# устроен их движок звонков. Кладёт их в ветку wb-analysis/ и уходит. Сборку не
+# выпускает; запускается изменением файла wb-assets-request.txt.
 on:
   push:
     paths: ['wb-assets-request.txt']
@@ -14,39 +15,46 @@ jobs:
   fetch:
     name: Скачать файлы страницы WB
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Скачать
-        run: |
-          rm -rf wb-assets wb-analysis
-          mkdir -p wb-assets
-          mkdir -p wb-assets
-          base=https://chat.wb.ru/web
-          for f in config.json version.json assets/calls_web_bg-5d381e14e3.wasm \
-                   assets/worker-R7A7WKX2.js assets/worker-ONGCWEJX.js; do
-            out="wb-assets/$(basename "$f")"
-            code=$(curl -sS -L --max-time 180 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36' \
-              -o "$out" -w '%{http_code}' "$base/$f" || echo 000)
-            size=$(wc -c < "$out" 2>/dev/null || echo 0)
-            echo "$f -> $code, $size байт" | tee -a wb-assets/report.txt
-          done
-          sha256sum wb-assets/* || true
-          ls -la wb-assets
-
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.ref_name }}
 
-      - name: Положить файлы в ветку для разбора
+      - name: Скачать
         run: |
+          set +e
+          B=https://chat.wb.ru/web
+          rm -rf wb-analysis
           mkdir -p wb-analysis
-          cp -f wb-assets/*.wasm wb-analysis/ || true
-          cp -f wb-assets/worker-R7A7WKX2.js wb-analysis/worker-calls.js || true
-          cp -f wb-assets/worker-ONGCWEJX.js wb-analysis/worker-core.js || true
-          cp -f wb-assets/config.json wb-analysis/config.json || true
+          {
+            echo "== config"
+            curl -sS --max-time 60 "$B/config.json" | head -c 4000
+            echo
+            echo "== version"
+            curl -sS --max-time 60 "$B/version.json" | head -c 2000
+            echo
+            echo "== wasm"
+            curl -sS --max-time 300 -o /tmp/calls.wasm -w 'code=%{http_code} size=%{size_download}\n' \
+              "$B/assets/calls_web_bg-5d381e14e3.wasm"
+            echo "== worker calls"
+            curl -sS --max-time 300 -o /tmp/worker-calls.js -w 'code=%{http_code} size=%{size_download}\n' \
+              "$B/assets/worker-R7A7WKX2.js"
+            echo "== worker core"
+            curl -sS --max-time 300 -o /tmp/worker-core.js -w 'code=%{http_code} size=%{size_download}\n' \
+              "$B/assets/worker-ONGCWEJX.js"
+            ls -la /tmp/calls.wasm /tmp/worker-calls.js /tmp/worker-core.js
+            git --version
+          } > wb-analysis/report.txt 2>&1
+          cp /tmp/calls.wasm wb-analysis/calls_web_bg.wasm 2>/dev/null
+          cp /tmp/worker-calls.js wb-analysis/worker-calls.js 2>/dev/null
+          cp /tmp/worker-core.js wb-analysis/worker-core.js 2>/dev/null
+          ls -la wb-analysis >> wb-analysis/report.txt
+
+      - name: Положить в ветку
+        run: |
           git config user.name "wb-assets"
           git config user.email "actions@users.noreply.github.com"
-          ls -la wb-analysis >> wb-analysis/report.txt
           git add -f wb-analysis
-          git commit -m "Служебный коммит: файлы страницы WB для разбора" || true
-          git push origin HEAD:refs/heads/${{ github.ref_name }} 2>&1 | tee -a wb-analysis/report.txt || true
+          git commit -m "Служебный коммит: файлы страницы WB для разбора"
+          git push origin HEAD:refs/heads/${{ github.ref_name }}
