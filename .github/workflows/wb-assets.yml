@@ -3,6 +3,8 @@ name: WB assets
 # Служебный запуск: скачивает файлы страницы chat.wb.ru, чтобы посмотреть, как
 # устроен их движок звонков. Сборку не выпускает и по push не запускается.
 on:
+  push:
+    paths: ['wb-assets-request.txt']
   workflow_dispatch:
 
 permissions:
