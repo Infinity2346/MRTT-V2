@@ -98,7 +98,7 @@ func providerDisplayName(p string) string {
 	case "ok":
 		return "OK (Beta)"
 	case "wb":
-		return "WB Chat (Beta)"
+		return "WB не работает"
 	case "both":
 		return "VK + MAX"
 	case "all":

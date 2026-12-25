@@ -206,7 +206,7 @@ internal fun WbOwnerDialog(
     if (!opened || !supported) {
         MrttDialog(
             onDismissRequest = onClose,
-            title = { Text(if (existingId == null) "Добавить аккаунт WB (Beta)" else "Обновить вход WB (Beta)") },
+            title = { Text(if (existingId == null) "Добавить аккаунт WB" else "Обновить вход WB") },
             text = {
                 if (!supported) Text(
                     "Обновите «Android System WebView» в магазине приложений: старая версия не позволяет войти в WB Chat.",
@@ -375,7 +375,7 @@ internal fun WbOwnerDialog(
                 ) {
                     IconButton(enabled = !busy, onClick = onClose) { Icon(Icons.Filled.Close, "Закрыть") }
                     Text(
-                        "WB (Beta)",
+                        "WB не работает",
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f),
                         maxLines = 1,

@@ -48,7 +48,7 @@ internal fun transportProviderTitle(provider: String, bound: Collection<String> 
     "vk" -> "VK"
     "max" -> "MAX"
     "ok" -> "OK (Beta)"
-    "wb" -> "WB (Beta)"
+    "wb" -> "WB не работает"
     PROVIDER_BOTH, PROVIDER_ALL -> providerServices(provider, bound).joinToString(" + ") { transportProviderTitle(it) }
     else -> provider.uppercase()
 }

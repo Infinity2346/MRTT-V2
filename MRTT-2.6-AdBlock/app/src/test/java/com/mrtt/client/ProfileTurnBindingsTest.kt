@@ -218,7 +218,7 @@ class ProfileTurnBindingsTest {
         assertEquals(listOf("max", "ok"), providerServices("both", listOf("ok", "max", "wb")))
         assertEquals(listOf("wb"), providerServices("wb", all))
         assertEquals(listOf("all", "vk", "wb"), listOf(all, listOf("vk", "wb"), listOf("wb")).map(::widestProvider))
-        assertEquals("WB (Beta)", transportProviderTitle("wb"))
+        assertEquals("WB не работает", transportProviderTitle("wb"))
         assertEquals(mapOf("wb" to 5), parseServiceWorkers("wb:5"))
 
         val access = """{"prov":"wb","bound":["vk","wb"]}"""
