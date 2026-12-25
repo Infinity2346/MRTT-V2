@@ -74,6 +74,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -350,6 +351,7 @@ fun MainScreen(
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle()
     val openAppSettingsRequest by TunnelManager.openAppSettingsRequest.collectAsStateWithLifecycle()
     val view = LocalView.current
+    val focusManager = LocalFocusManager.current
     val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -752,14 +754,12 @@ fun MainScreen(
             }
         }
 
-        // Шар вертится пальцем: слой лежит над содержимым, но ловит только над самим шаром.
-        PlanetDrag(
-            modifier = Modifier.matchParentSize(),
-            enabled = (tab == 0 || companion) && look.planet && activeProfile != null,
-        )
-
         fun openTab(tabId: Int) {
             if (selectedTab == tabId) return
+            // Клавиатуру убираем в момент переключения: иначе она закрывается уже на новой
+            // вкладке, отступы пересчитываются и содержимое подпрыгивает.
+            focusManager.clearFocus()
+            view.clearFocus()
             selectedTab = tabId
             if (tabId == 4) TunnelManager.clearUnreadErrors()
         }

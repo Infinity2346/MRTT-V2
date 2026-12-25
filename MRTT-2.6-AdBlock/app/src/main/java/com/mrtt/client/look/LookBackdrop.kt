@@ -11,10 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -36,6 +33,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
@@ -43,7 +41,6 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -63,8 +60,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
 import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /** Где на экране стоит кнопка: вокруг неё рисуется планета. */
 internal object LookStage {
@@ -291,6 +290,29 @@ internal object LookSpin {
     }
 }
 
+/**
+ * Вертит шар пальцем. Вешается на главный экран целиком: касание без движения
+ * остаётся нажатием (кнопка подключения, карточки), прокрутка списка тоже работает —
+ * она забирает жест раньше, и поворот тогда не начинается.
+ */
+@Composable
+internal fun Modifier.globeSpin(): Modifier {
+    val allowed = rememberMotionAllowed()
+    val scope = rememberCoroutineScope()
+    val spinner = remember { Spinner() }
+    return this.pointerInput(allowed) {
+        detectDragGestures(
+            onDragStart = { spinner.cancel() },
+            onDragEnd = { if (allowed) spinner.fling(scope) { dx, dy -> LookSpin.turn(dx, dy) } },
+            onDragCancel = { spinner.cancel() },
+        ) { change, drag ->
+            change.consume()
+            spinner.track(drag, change.uptimeMillis)
+            LookSpin.turn(drag.x, drag.y)
+        }
+    }
+}
+
 /** Инерция: после броска шар доезжает и останавливается. */
 private class Spinner {
     private var vx = 0f
@@ -327,43 +349,11 @@ private class Spinner {
     }
 }
 
-/**
- * Ловит палец поверх содержимого и вертит шар. Лежит выше экрана, но только над самим
- * шаром: списки и кнопки в остальных местах работают как раньше. Касание без движения
- * не перехватывается, поэтому кнопка подключения нажимается.
- */
-@Composable
-internal fun PlanetDrag(modifier: Modifier = Modifier, enabled: Boolean) {
-    val button = LookStage.button.value
-    if (!enabled || button == null) return
-    val allowed = rememberMotionAllowed()
-    val scope = rememberCoroutineScope()
-    val spinner = remember { Spinner() }
-    val density = LocalDensity.current
-    BoxWithConstraints(modifier) {
-        val wide = with(density) { maxWidth.toPx() }
-        val tall = with(density) { maxHeight.toPx() }
-        val radius = minOf(button.width * .74f, wide * .47f, tall * .47f)
-        val side = with(density) { (radius * 2).toDp() }
-        Box(Modifier
-            .offset { IntOffset((button.center.x - radius).roundToInt(), (button.center.y - radius).roundToInt()) }
-            .size(side)
-            .pointerInput(allowed) {
-                detectDragGestures(
-                    onDragStart = { spinner.cancel() },
-                    onDragEnd = { if (allowed) spinner.fling(scope) { dx, dy -> LookSpin.turn(dx, dy) } },
-                    onDragCancel = { spinner.cancel() },
-                ) { change, drag ->
-                    change.consume()
-                    spinner.track(drag, change.uptimeMillis)
-                    LookSpin.turn(drag.x, drag.y)
-                }
-            })
-    }
-}
+/** Контур материка и его «шапка»: по ней видно, попадает ли он в кадр. */
+private class Outline(val points: Array<GlobePoint>, val center: GlobePoint, val sinCap: Float)
 
 private class Globe(
-    val land: List<Array<GlobePoint>>,
+    val outlines: List<Outline>,
     val home: Place,
     val stops: List<Place>,
     val flags: List<ImageBitmap?>,
@@ -376,7 +366,20 @@ private class Globe(
             val stops = routePlaces(context, countries, profile.name + " " + profile.peer)
             if (stops.isEmpty()) return null
             val (lat, lon) = viewLatLon(listOf(home.point) + stops.map { it.point })
-            return Globe(WorldMap.land(context), home, stops, stops.map { loadFlag(context, it.country) }, lat, lon)
+            return Globe(outlines(context), home, stops, stops.map { loadFlag(context, it.country) }, lat, lon)
+        }
+
+        /** Контуры материков считаем один раз: при повороте остаётся только проекция. */
+        private fun outlines(context: Context): List<Outline> = WorldMap.land(context).map { points ->
+            val x = points.sumOf { it.x }; val y = points.sumOf { it.y }; val z = points.sumOf { it.z }
+            val length = sqrt(x * x + y * y + z * z).coerceAtLeast(1e-6)
+            val center = GlobePoint(x / length, y / length, z / length)
+            var cap = 0.0
+            for (point in points) {
+                val angle = acos(point.dot(center).coerceIn(-1.0, 1.0))
+                if (angle > cap) cap = angle
+            }
+            Outline(points, center, sin(cap).toFloat().coerceIn(0f, 1f))
         }
     }
 }
@@ -387,31 +390,38 @@ private fun DrawScope.planet(globe: Globe, view: GlobeView, button: Rect, radius
     val deep = if (day) Color(0xFF16243A) else Color(0xFF04080F)
     val light = center + Offset(-radius * .34f, -radius * .38f)
 
-    // Свечение вокруг шара: он читается как объём, а не как круг.
-    drawCircle(Brush.radialGradient(listOf(sea.copy(alpha = .18f * alpha), Color.Transparent), center, radius * 1.18f), radius * 1.18f, center)
-    // Тело шара: тёмная основа, сверху свет слева.
-    drawCircle(deep.copy(alpha = .50f * alpha), radius, center)
+    // Атмосфера: тонкое кольцо вокруг шара — дешевле градиента на весь экран.
+    drawCircle(ink, radius + 6.dp.toPx(), center, .10f * alpha, Stroke(9.dp.toPx()))
+    // Тело шара: тёмная основа и свет сверху слева; к краю темнеет сама.
+    drawCircle(deep.copy(alpha = .52f * alpha), radius, center)
     drawCircle(
-        Brush.radialGradient(listOf(sea.copy(alpha = .40f * alpha), sea.copy(alpha = .16f * alpha), Color.Transparent), light, radius * 1.60f),
+        Brush.radialGradient(listOf(sea.copy(alpha = .42f * alpha), sea.copy(alpha = .18f * alpha), Color.Transparent), light, radius * 1.55f),
         radius, center,
     )
     drawCircle(ink, radius, center, .22f * alpha, Stroke(1.dp.toPx()))
 
-    // Суша: дальние точки прижимаются к ободу, чтобы материки не рвались.
-    val land = Path()
-    for (outline in globe.land) {
-        if (outline.none { view.project(it).second }) continue
-        outline.forEachIndexed { index, point ->
-            val spot = center + view.clamped(point) * radius
-            if (index == 0) land.moveTo(spot.x, spot.y) else land.lineTo(spot.x, spot.y)
+    // Суша: только видимая половина и обрезка по шару. Дальние точки не прижимаются
+    // к краю, поэтому у обода больше нет прямых углов и зеркальных пятен.
+    val dir = view.direction()
+    val ball = Path().apply { addOval(Rect(center, radius)) }
+    clipPath(ball) {
+        val land = Path()
+        for (outline in globe.outlines) {
+            if (outline.center.dot(dir) < -outline.sinCap) continue
+            var pen = false
+            for (point in outline.points) {
+                val (at, front) = view.project(point)
+                if (!front) { pen = false; continue }
+                val spot = center + at * radius
+                if (pen) land.lineTo(spot.x, spot.y) else land.moveTo(spot.x, spot.y)
+                pen = true
+            }
         }
-        land.close()
+        drawPath(land, ink, .24f * alpha)
     }
-    drawPath(land, ink, .24f * alpha)
 
-    // Тень у края и блик: шар выглядит круглым при любом повороте.
-    drawCircle(Brush.radialGradient(listOf(Color.Transparent, Color.Transparent, deep.copy(alpha = .55f * alpha)), center, radius), radius, center)
-    drawCircle(Brush.radialGradient(listOf(Color.White.copy(alpha = .14f * alpha), Color.Transparent), light, radius * .72f), radius * .72f, light)
+    // Блик: маленький и дешёвый, добавляет объём.
+    drawCircle(Color.White.copy(alpha = .10f * alpha), radius * .18f, light, 1f)
 
     // Линия от моего города до городов серверов, у каждого отрезка своя доля пути.
     val points = listOf(globe.home.point) + globe.stops.map { it.point }
@@ -440,8 +450,10 @@ private fun DrawScope.planet(globe: Globe, view: GlobeView, button: Rect, radius
     fun onGlobe(point: GlobePoint, lift: Float = 1f): Offset? =
         view.project(point).takeIf { it.second }?.let { center + it.first * (radius * lift) }
 
-    // Мой город: обводка и подпись.
+    // Мой город: кольцо, мягкое пятно вокруг (край места) и подпись.
     onGlobe(globe.home.point)?.let { at ->
+        drawCircle(ink, 20.dp.toPx(), at, .10f * alpha)
+        drawCircle(ink, 20.dp.toPx(), at, .30f * alpha, Stroke(1.dp.toPx()))
         marker(at, ink, alpha)
         if (globe.home.name.isNotEmpty()) {
             cityLabel(globe.home.name, at, ink, alpha, below = true, avoid = button, region = globe.home.region)

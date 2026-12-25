@@ -325,6 +325,8 @@ internal fun routePlaces(context: Context, countries: List<String>, hint: String
 internal object MyPlace {
     private const val PREFS = "mrtt_place"
     private const val ASKED = "asked"
+    private const val STALE_MS = 10 * 60 * 1000L
+    private const val AGAIN_MS = 24 * 60 * 60 * 1000L
     private const val WAIT_MS = 8_000L
 
     private val state = MutableStateFlow<Place?>(null)
@@ -338,8 +340,9 @@ internal object MyPlace {
     fun shouldAsk(context: Context): Boolean {
         if (granted(context)) return false
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(ASKED, false)) return false
-        prefs.edit().putBoolean(ASKED, true).apply()
+        val asked = prefs.getLong(ASKED, 0L)
+        if (asked != 0L && System.currentTimeMillis() - asked < AGAIN_MS) return false
+        prefs.edit().putLong(ASKED, System.currentTimeMillis()).apply()
         return true
     }
 
@@ -352,9 +355,10 @@ internal object MyPlace {
 
     private fun current(context: Context): Pair<Double, Double>? {
         val manager = runCatching { context.getSystemService(LocationManager::class.java) }.getOrNull() ?: return null
+        // Старая точка хуже свежей: если ей больше десяти минут, спрашиваем систему заново.
         for (provider in listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
             val known = runCatching { manager.getLastKnownLocation(provider) }.getOrNull()
-            if (known != null) return known.latitude to known.longitude
+            if (known != null && System.currentTimeMillis() - known.time < STALE_MS) return known.latitude to known.longitude
         }
         // Свежая точка: одно обновление, ждём не дольше восьми секунд.
         var fix: android.location.Location? = null

@@ -65,6 +65,14 @@ import com.mrtt.client.ui.LocalWindowFold
 import com.mrtt.client.ui.ProfileFlag
 import com.mrtt.client.ui.rememberAppWindowLayout
 
+/** Последнее известное состояние главного экрана: чтобы после переключения вкладок всё стояло на месте. */
+internal object HomeCache {
+    var peer: String? = null
+    var hideAddress: Boolean = true
+    var profileId: String? = null
+    var profiles: List<ConnectionProfile>? = null
+}
+
 @Composable
 internal fun ConnectionHome(
     settingsStore: SettingsStore,
@@ -79,11 +87,19 @@ internal fun ConnectionHome(
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     var checkingStart by remember { mutableStateOf(false) }
-    val peer by settingsStore.peer.collectAsStateWithLifecycle(initialValue = null)
-    val hideAddress by settingsStore.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)
-    val loadedProfileId by settingsStore.currentProfileId.collectAsStateWithLifecycle<String?>(initialValue = null)
+    // Вкладки уничтожают содержимое при переключении, и данные приходили заново с пустого
+    // места — из-за этого карточки и подписи «подпрыгивали». Держим последнее известное.
+    val peer by settingsStore.peer.collectAsStateWithLifecycle(initialValue = HomeCache.peer)
+    val hideAddress by settingsStore.hideProfileAddress.collectAsStateWithLifecycle(initialValue = HomeCache.hideAddress)
+    val loadedProfileId by settingsStore.currentProfileId.collectAsStateWithLifecycle<String?>(initialValue = HomeCache.profileId)
     val profilesStore = remember(context) { ProfilesStore(context) }
-    val profiles by profilesStore.profiles.collectAsStateWithLifecycle<List<ConnectionProfile>?>(initialValue = null)
+    val profiles by profilesStore.profiles.collectAsStateWithLifecycle<List<ConnectionProfile>?>(initialValue = HomeCache.profiles)
+    LaunchedEffect(peer, hideAddress, loadedProfileId, profiles) {
+        peer?.let { HomeCache.peer = it }
+        HomeCache.hideAddress = hideAddress
+        loadedProfileId?.let { HomeCache.profileId = it }
+        profiles?.let { HomeCache.profiles = it }
+    }
     val boundByProfile by profilesStore.boundProvidersByProfile.collectAsStateWithLifecycle(initialValue = emptyMap())
     val profile = profiles?.firstOrNull { it.id == loadedProfileId }
     val activeBound = profile?.let { boundByProfile[it.id] }.orEmpty()
@@ -191,7 +207,8 @@ internal fun ConnectionHome(
     }
     val fold = LocalWindowFold.current
     val screen = rememberAppWindowLayout()
-    BoxWithConstraints(Modifier.fillMaxSize().padding(bottom = bottomReserve)) {
+    // Поворот шара: жест на всём главном экране, кнопка и карточки нажимаются как раньше.
+    BoxWithConstraints(Modifier.fillMaxSize().padding(bottom = bottomReserve).globeSpin()) {
         val height = maxHeight
         val width = maxWidth
         when {

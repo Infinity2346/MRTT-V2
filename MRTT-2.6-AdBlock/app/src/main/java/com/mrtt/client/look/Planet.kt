@@ -48,6 +48,9 @@ internal class GlobeView(lat: Double, lon: Double) {
         return Offset(rx.toFloat(), (-ry).toFloat()) to (depth >= 0)
     }
 
+    /** Куда смотрит камера: единичный вектор, по нему отсекаются невидимые материки. */
+    fun direction(): GlobePoint = GlobePoint(cos(phi) * cos(lambda), cos(phi) * sin(lambda), sin(phi))
+
     /** То же, но дальняя сторона прижата к краю шара: так закрашенная суша не рвётся. */
     fun clamped(p: GlobePoint): Offset {
         val (offset, front) = project(p)
