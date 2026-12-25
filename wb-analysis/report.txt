@@ -40,21 +40,21 @@ code=200 size=10016630
 code=200 size=114859
 == worker core
 code=200 size=33618
--rw-r--r-- 1 runner runner 10016630 Dec 25 13:40 /tmp/calls.wasm
--rw-r--r-- 1 runner runner   114859 Dec 25 13:40 /tmp/worker-calls.js
--rw-r--r-- 1 runner runner    33618 Dec 25 13:40 /tmp/worker-core.js
+-rw-r--r-- 1 runner runner 10016630 Dec 25 13:47 /tmp/calls.wasm
+-rw-r--r-- 1 runner runner   114859 Dec 25 13:47 /tmp/worker-calls.js
+-rw-r--r-- 1 runner runner    33618 Dec 25 13:47 /tmp/worker-core.js
 git version 2.56.1
 total 164
-drwxr-xr-x 2 runner runner   4096 Dec 25 13:40 .
-drwxr-xr-x 8 runner runner   4096 Dec 25 13:40 ..
--rw-r--r-- 1 runner runner   1408 Dec 25 13:40 report.txt
--rw-r--r-- 1 runner runner 114859 Dec 25 13:40 worker-calls.js
--rw-r--r-- 1 runner runner  33618 Dec 25 13:40 worker-core.js
+drwxr-xr-x 2 runner runner   4096 Dec 25 13:47 .
+drwxr-xr-x 8 runner runner   4096 Dec 25 13:47 ..
+-rw-r--r-- 1 runner runner   1408 Dec 25 13:47 report.txt
+-rw-r--r-- 1 runner runner 114859 Dec 25 13:47 worker-calls.js
+-rw-r--r-- 1 runner runner  33618 Dec 25 13:47 worker-core.js
 11 /tmp/names.txt
--rw-r--r-- 1 runner runner 1804090 Dec 25 13:41 /tmp/js.txt
--rw-r--r-- 1 runner runner 10016630 Dec 25 13:40 /tmp/calls.wasm
--rw-r--r-- 1 runner runner 46011019 Dec 25 13:41 /tmp/chat_web_bg-ce2f1a8024.wasm
--rw-r--r-- 1 runner runner      146 Dec 25 13:41 /tmp/chat_web_bg.wasm
--rw-r--r-- 1 runner runner  1915902 Dec 25 13:41 /tmp/chat_web_push_bg-ca31a37ef0.wasm
+-rw-r--r-- 1 runner runner 1804090 Dec 25 13:47 /tmp/js.txt
+-rw-r--r-- 1 runner runner 10016630 Dec 25 13:47 /tmp/calls.wasm
+-rw-r--r-- 1 runner runner 46011019 Dec 25 13:47 /tmp/chat_web_bg-ce2f1a8024.wasm
+-rw-r--r-- 1 runner runner      146 Dec 25 13:47 /tmp/chat_web_bg.wasm
+-rw-r--r-- 1 runner runner  1915902 Dec 25 13:47 /tmp/chat_web_push_bg-ca31a37ef0.wasm
 408777 /tmp/str.txt
 314 wb-analysis/endpoints.txt
