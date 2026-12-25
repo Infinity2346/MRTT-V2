@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   fetch:
@@ -18,6 +18,7 @@ jobs:
     steps:
       - name: Скачать
         run: |
+          rm -rf wb-assets wb-analysis
           mkdir -p wb-assets
           base=https://chat.wb.ru/web
           for f in config.json version.json assets/calls_web_bg-5d381e14e3.wasm \
@@ -31,9 +32,19 @@ jobs:
           sha256sum wb-assets/* || true
           ls -la wb-assets
 
-      - name: Отдать файлы
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v5
         with:
-          name: wb-assets
-          path: wb-assets
-          if-no-files-found: warn
+          ref: ${{ github.ref_name }}
+
+      - name: Положить файлы в ветку для разбора
+        run: |
+          mkdir -p wb-analysis
+          cp -f wb-assets/*.wasm wb-analysis/ || true
+          cp -f wb-assets/worker-R7A7WKX2.js wb-analysis/worker-calls.js || true
+          cp -f wb-assets/worker-ONGCWEJX.js wb-analysis/worker-core.js || true
+          cp -f wb-assets/config.json wb-analysis/config.json || true
+          git config user.name "wb-assets"
+          git config user.email "actions@users.noreply.github.com"
+          git add -f wb-analysis
+          git diff --cached --quiet || git commit -m "Служебный коммит: файлы страницы WB для разбора"
+          git push origin HEAD:${{ github.ref_name }}
