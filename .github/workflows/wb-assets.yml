@@ -20,6 +20,7 @@ jobs:
         run: |
           rm -rf wb-assets wb-analysis
           mkdir -p wb-assets
+          mkdir -p wb-assets
           base=https://chat.wb.ru/web
           for f in config.json version.json assets/calls_web_bg-5d381e14e3.wasm \
                    assets/worker-R7A7WKX2.js assets/worker-ONGCWEJX.js; do
@@ -27,7 +28,7 @@ jobs:
             code=$(curl -sS -L --max-time 180 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36' \
               -o "$out" -w '%{http_code}' "$base/$f" || echo 000)
             size=$(wc -c < "$out" 2>/dev/null || echo 0)
-            echo "$f -> $code, $size байт"
+            echo "$f -> $code, $size байт" | tee -a wb-assets/report.txt
           done
           sha256sum wb-assets/* || true
           ls -la wb-assets
@@ -45,6 +46,7 @@ jobs:
           cp -f wb-assets/config.json wb-analysis/config.json || true
           git config user.name "wb-assets"
           git config user.email "actions@users.noreply.github.com"
+          ls -la wb-analysis >> wb-analysis/report.txt
           git add -f wb-analysis
-          git diff --cached --quiet || git commit -m "Служебный коммит: файлы страницы WB для разбора"
-          git push origin HEAD:${{ github.ref_name }}
+          git commit -m "Служебный коммит: файлы страницы WB для разбора" || true
+          git push origin HEAD:refs/heads/${{ github.ref_name }} 2>&1 | tee -a wb-analysis/report.txt || true
