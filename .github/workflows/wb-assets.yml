@@ -87,6 +87,25 @@ jobs:
           grep -oE '(wss?|https?)://[A-Za-z0-9._/-]+' /tmp/js.txt | sort | uniq -c | sort -rn | head -200 > $A/js-urls.txt
           rm -f $A/*.wasm
 
+      - name: Проба канала звонков
+        run: |
+          set +e
+          {
+            echo "== dns"
+            getent hosts calls.wb.ru calls-n1.wb.ru chat.wb.ru
+            echo "== https calls.wb.ru"
+            curl -sS -o /dev/null -w 'code=%{http_code} connect=%{time_connect} t=%{time_total}\n' --max-time 25 https://calls.wb.ru/
+            echo "== рукопожатие wss://calls.wb.ru/v1/connect"
+            curl -sS -i --max-time 25 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+              -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+              https://calls.wb.ru/v1/connect 2>&1 | head -25
+            echo "== узел медиа calls-n1.wb.ru:4443"
+            curl -sS -o /dev/null -w 'code=%{http_code} connect=%{time_connect}\n' --max-time 25 https://calls-n1.wb.ru:4443/v1/media
+            echo "== ссылка звонков chat.wb.ru/v3/calls"
+            curl -sS -o /dev/null -w 'code=%{http_code}\n' --max-time 25 https://chat.wb.ru/v3/calls
+          } > wb-analysis/probe.txt 2>&1
+          cat wb-analysis/probe.txt
+
       - name: Положить в ветку
         run: |
           git config user.name "wb-assets"
