@@ -51,6 +51,42 @@ jobs:
           cp /tmp/worker-core.js wb-analysis/worker-core.js 2>/dev/null
           ls -la wb-analysis >> wb-analysis/report.txt
 
+      - name: Найти адреса нового стека
+        run: |
+          set +e
+          B=https://chat.wb.ru/web
+          A=wb-analysis
+          curl -sS --max-time 60 "$B/" -o /tmp/page.html
+          grep -o 'assets/[A-Za-z0-9_.-]*\.\(js\|wasm\)' /tmp/page.html | sort -u > /tmp/names.txt
+          wc -l /tmp/names.txt >> $A/report.txt
+          cp /tmp/names.txt $A/asset-names.txt
+          : > /tmp/js.txt
+          n=0
+          while read -r name; do
+            case "$name" in *.js) ;; *) continue ;; esac
+            n=$((n+1)); [ $n -gt 25 ] && break
+            curl -sS --max-time 60 "$B/$name" -o /tmp/a.js
+            cat /tmp/a.js >> /tmp/js.txt
+          done < /tmp/names.txt
+          ls -l /tmp/js.txt >> $A/report.txt
+          # имена wasm лежат внутри js
+          grep -o '[A-Za-z0-9_-]\+\.wasm' /tmp/js.txt | sort -u > /tmp/wasms.txt
+          cp /tmp/wasms.txt $A/wasm-names.txt
+          m=0
+          while read -r w; do
+            m=$((m+1)); [ $m -gt 4 ] && break
+            curl -sS --max-time 300 "$B/assets/$w" -o /tmp/$w
+          done < /tmp/wasms.txt
+          ls -l /tmp/*.wasm >> $A/report.txt
+          { for f in /tmp/*.wasm; do echo "=== $f"; strings -n 4 "$f"; done; } > /tmp/str.txt
+          wc -l /tmp/str.txt >> $A/report.txt
+          grep -E '/v3/|/api/|wss?://|https://|calls\.wb|calls-n|turn|relay|iceServers|tokenProvider|carriers' /tmp/str.txt \
+            | grep -vE 'rustc/|^\s*$' | sort -u | head -4000 > $A/endpoints.txt
+          wc -l $A/endpoints.txt >> $A/report.txt
+          # адреса из js тоже пригодятся
+          grep -oE '(wss?|https?)://[A-Za-z0-9._/-]+' /tmp/js.txt | sort | uniq -c | sort -rn | head -200 > $A/js-urls.txt
+          rm -f $A/*.wasm
+
       - name: Положить в ветку
         run: |
           git config user.name "wb-assets"
