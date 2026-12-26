@@ -52,11 +52,11 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.jcraft.jsch.JSchException
 import com.mrtt.client.ManagedServer
+import com.mrtt.client.SettingsStore
 import com.mrtt.client.TunnelManager
 import com.mrtt.client.createAuthWebView
 import com.mrtt.client.createIsolatedAuthWebView
 import com.mrtt.client.destroyIsolatedAuthProfile
-import com.mrtt.client.settings.SettingsStore
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
