@@ -10,7 +10,9 @@ require (
 	github.com/pion/dtls/v3 v3.1.14
 	github.com/pion/logging v0.2.4
 	github.com/pion/transport/v4 v4.0.2
+	github.com/coder/websocket v1.8.15
 	github.com/pion/turn/v5 v5.0.12
+	github.com/pion/webrtc/v4 v4.2.31
 	golang.org/x/crypto v0.54.0
 	golang.org/x/net v0.57.0
 	golang.org/x/sys v0.47.0

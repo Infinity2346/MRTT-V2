@@ -304,7 +304,11 @@ func WorkerGroup(
 			urls       []string
 			err        error
 		)
-		if activeTurnBinding != nil {
+		if wbUser, wbPass, wbURLs, ok := wbChatLocalCreds(); ok {
+			// Звонок WB Chat уже поднят: воркеры идут через локальный TURN,
+			// серверные креды не нужны.
+			user, pass, urls = wbUser, wbPass, wbURLs
+		} else if activeTurnBinding != nil {
 			user, pass, urls, err = activeTurnBinding.requestCallCredentials(ctx, false, groupID-1)
 		} else {
 			user, pass, urls, err = GetCreds(ctx, hash, credStreamID)
@@ -532,7 +536,10 @@ func WorkerGroup(
 				credsSnapshot := *creds
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
-				if activeTurnBinding != nil {
+				if u, p, urls, wbOK := wbChatLocalCreds(); wbOK {
+					credsSnapshot.User, credsSnapshot.Pass, credsSnapshot.TurnURLs = u, p, urls
+					credsSnapshot.Service, credsSnapshot.CallSlot = "wbchat", groupID-1
+				} else if activeTurnBinding != nil {
 					if u, p, urls, leaseErr := activeTurnBinding.requestCallCredentials(sessionCtx, false, groupID-1); leaseErr == nil {
 						credsSnapshot.User, credsSnapshot.Pass, credsSnapshot.TurnURLs = u, p, urls
 					}

@@ -247,6 +247,12 @@ func main() {
 
 	videoCA := flag.String("video-ca", "", "создать сертификат для вырезания рекламы из плеера Kodik в этой папке и выйти")
 
+	// WB Chat как транспорт: телефон звонит серверному аккаунту, воркеры идут
+	// в полосах звонка через локальный TURN (см. wbchat.go).
+	wbChatSession := flag.String("wbchat-session", "", "вход WB Chat телефона: base64 {user_id, access_token, validation_key}")
+	wbChatCallee := flag.String("wbchat-callee", "", "номер серверного аккаунта WB Chat, которому звоним")
+	wbChatLanes := flag.Int("wbchat-lanes", 4, "сколько полос WebRTC держать в звонке WB Chat")
+
 	flag.Parse()
 	setDeviceInfo(*deviceInfoFlag)
 	if *httpProbe == "" && !*pingOnly && !*diagOnly {
@@ -266,6 +272,15 @@ func main() {
 			log.Fatal(err)
 		}
 		return
+	}
+	if strings.TrimSpace(*wbChatSession) != "" {
+		if strings.TrimSpace(*wbChatCallee) == "" {
+			log.Fatal("[WB ЧАТ] Нужен -wbchat-callee: номер серверного аккаунта")
+		}
+		log.Printf("[WB ЧАТ] Поднимаю звонок транспорта")
+		if err := runWBChatCarrier(ctx, *wbChatSession, *wbChatCallee, *wbChatLanes); err != nil {
+			log.Fatalf("[WB ЧАТ] %v", err)
+		}
 	}
 	binding, err := loadTurnBinding(*peerAddr, parseDNSFallback(*dnsFallback))
 	if err != nil {
