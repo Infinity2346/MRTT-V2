@@ -8,7 +8,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.34
 	github.com/pion/dtls/v3 v3.1.14
 	github.com/pion/transport/v4 v4.0.2
-	github.com/pion/turn/v5 v5.0.12
+	github.com/pion/turn/v5 v5.1.5
 	github.com/pion/webrtc/v4 v4.2.31
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 	golang.org/x/crypto v0.51.0

@@ -1118,11 +1118,11 @@ func (c *wbChatCarrier) startLocalTURN() (*wbChatTURN, error) {
 	pass := hex.EncodeToString(raw[:])
 	server, err := turn.NewServer(turn.ServerConfig{
 		Realm: "mrtt",
-		AuthHandler: func(username, realm string, _ net.Addr) ([]byte, bool) {
-			if username != user {
-				return nil, false
+		AuthHandler: func(ra *turn.RequestAttributes) (string, []byte, bool) {
+			if ra == nil || ra.Username != user {
+				return "", nil, false
 			}
-			return turn.GenerateAuthKey(user, realm, pass), true
+			return user, turn.GenerateAuthKey(user, ra.Realm, pass), true
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{{
 			PacketConn:            packet,
