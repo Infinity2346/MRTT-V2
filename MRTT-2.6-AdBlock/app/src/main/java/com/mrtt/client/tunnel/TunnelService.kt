@@ -127,6 +127,8 @@ class TunnelService : Service() {
                         val socksPassword = intent.getStringExtra("socks_password")
                             ?: store.socksPassword.first()
                         
+                        val wbCallSession = store.wbCallSession.first()
+                        val wbCallCallee = store.wbCallCallee.first()
                         val params = TunnelParams(
                             peer = peerWithPort,
                             profileId = connection.id,
@@ -152,7 +154,9 @@ class TunnelService : Service() {
                             turnTransport = store.turnTransport.first(),
                             turnHosts = store.turnHosts.first(),
                             diagKey = connection.diagKey,
-                            diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
+                            diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort),
+                            wbChatSession = wbCallSession,
+                            wbChatCallee = wbCallCallee
                         )
                         launch(Dispatchers.Main) {
                             startTunnel(
@@ -238,6 +242,8 @@ class TunnelService : Service() {
                 val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
                 val serverRawPort = if (manualPortsEnabled) store.serverRawPort.first() else 56003
                 val peerWithPort = if (basePeer.isBlank()) basePeer else PeerAddress.ensurePort(basePeer, serverDtlsPort)
+                val wbCallSession = store.wbCallSession.first()
+                val wbCallCallee = store.wbCallCallee.first()
                 val params = TunnelParams(
                     peer = peerWithPort,
                     profileId = connection.id,
@@ -262,7 +268,9 @@ class TunnelService : Service() {
                     turnTransport = store.turnTransport.first(),
                     turnHosts = store.turnHosts.first(),
                     diagKey = connection.diagKey,
-                    diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
+                    diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort),
+                    wbChatSession = wbCallSession,
+                    wbChatCallee = wbCallCallee
                 )
                 if (params.peer.isNotEmpty() && params.connectionPassword.isNotBlank()) {
                     launch(Dispatchers.Main) {

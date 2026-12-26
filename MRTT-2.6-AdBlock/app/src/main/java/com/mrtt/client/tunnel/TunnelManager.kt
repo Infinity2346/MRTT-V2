@@ -592,6 +592,14 @@ object TunnelManager {
                 cmd.add("-password")
                 cmd.add(params.connectionPassword)
 
+                // WB Chat как транспорт: воркеры пойдут в полосах звонка.
+                if (params.wbChatSession.isNotEmpty() && params.wbChatCallee.isNotEmpty()) {
+                    cmd.add("-wbchat-session")
+                    cmd.add(params.wbChatSession)
+                    cmd.add("-wbchat-callee")
+                    cmd.add(params.wbChatCallee)
+                }
+
                 // Captcha mode: wv или rjs
                 cmd.add("-captcha-mode")
                 cmd.add(params.captchaMode)
@@ -3002,6 +3010,9 @@ data class TunnelParams(
     val diagKey: String = "",
     /** Порты сервера для проверки: "dtls=56000,direct=56002,raw=56003". */
     val diagPorts: String = "",
+    /** WB Chat как транспорт: вход WB телефона (base64) и номер серверного аккаунта. */
+    val wbChatSession: String = "",
+    val wbChatCallee: String = "",
     val profileId: String = "",
 ) {
     /** Go поднимает локальный SOCKS5 (userspace WG) вместо Android GoBackend — верно и для socks, и для rawtun. */

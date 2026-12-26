@@ -99,6 +99,10 @@ class SettingsStore(context: Context) {
         private val TURN_TRANSPORT = stringPreferencesKey("turn_transport")
         /** Свои TURN-адреса вместо адресов VK: IP или IP:порт через запятую. */
         private val TURN_HOSTS = stringPreferencesKey("turn_hosts")
+        /** Вход WB телефона для звонка-транспорта: base64 JSON {user_id, access_token, validation_key}. */
+        private val WB_CALL_SESSION = stringPreferencesKey("wb_call_session")
+        /** Номер серверного аккаунта WB Chat, которому звонит телефон. */
+        private val WB_CALL_CALLEE = stringPreferencesKey("wb_call_callee")
         private val SNI = stringPreferencesKey("sni")
 
         private val DEPLOY_IP = stringPreferencesKey("deploy_ip")
@@ -600,6 +604,9 @@ class SettingsStore(context: Context) {
             prefs[WORKERS_PER_HASH] ?: 9, savedWorkers(prefs, profileId), prefs[transportProviderKey(profileId)])
     }
     val turnHosts: Flow<String> = dataStore.data.map { it[TURN_HOSTS] ?: "" }
+    /** Вход WB телефона и номер серверного аккаунта для звонка-транспорта. */
+    val wbCallSession: Flow<String> = dataStore.data.map { it[WB_CALL_SESSION] ?: "" }
+    val wbCallCallee: Flow<String> = dataStore.data.map { it[WB_CALL_CALLEE] ?: "" }
     val sni: Flow<String> = dataStore.data.map { it[SNI] ?: "" }
 
     val deployIp: Flow<String> = dataStore.data.map { it[DEPLOY_IP] ?: "" }
@@ -1068,6 +1075,19 @@ class SettingsStore(context: Context) {
 
     suspend fun saveTurnHosts(hosts: String) {
         dataStore.edit { prefs -> prefs[TURN_HOSTS] = sanitizeTurnHosts(hosts).trim() }
+    }
+
+    /** Запоминает вход WB телефона для звонка-транспорта (или стирает, если пусто). */
+    suspend fun saveWbCallAccount(session: String, callee: String) {
+        dataStore.edit { prefs ->
+            if (session.isBlank() || callee.isBlank()) {
+                prefs.remove(WB_CALL_SESSION)
+                prefs.remove(WB_CALL_CALLEE)
+            } else {
+                prefs[WB_CALL_SESSION] = session
+                prefs[WB_CALL_CALLEE] = callee
+            }
+        }
     }
 
     suspend fun saveGlobalVkHashes(hashes: String) {
