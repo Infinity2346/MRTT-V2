@@ -43,6 +43,18 @@ jobs:
             MRTT-2.6-AdBlock/go_client/go.sum
             MRTT-2.6-AdBlock/mdtt/go.sum
 
+      # go.sum заполняется здесь: новые зависимости (pion/webrtc для WB Chat)
+      # описаны в go.mod, а хэши считает tidy на раннере — в песочнице агента
+      # доступа к прокси модулей нет.
+      - name: Resolve Go dependencies
+        working-directory: MRTT-2.6-AdBlock
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod tidy
+          ( cd go_client && go mod tidy )
+          ( cd mdtt && go mod tidy )
+
       - name: Install Android SDK packages
         shell: bash
         run: |

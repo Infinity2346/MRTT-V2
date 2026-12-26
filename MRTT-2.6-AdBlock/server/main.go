@@ -368,9 +368,6 @@ func main() {
 
 	go statsLoop(ctx, *configDir)
 	go runWorkerSummary(ctx)
-	// WB Chat: звонок как транспорт. Включается сам, если в аккаунтах есть
-	// вход в WB Chat (транспорт wb) — см. server/wbchat.go.
-	go startWBChatCalls(ctx, accountProvider)
 	go expiredPasswordJanitor(ctx, time.Minute)
 
 	if !*noWeb {
@@ -482,6 +479,10 @@ func main() {
 			log.Fatalf("[RAW] %v", err)
 		}
 		defer router.file.Close()
+		// WB Chat: звонок как транспорт. Включается сам, если в аккаунтах есть
+		// вход в WB Chat (транспорт wb): сервер принимает звонок телефона и
+		// отдаёт полосы тому же обработчику, что и UDP-воркеры.
+		go startWBChatCalls(ctx, accountProvider, cert, router)
 		if *instance == "" {
 			// Cascade exits route raw clients by their config; a panel instance routes on its own.
 			exitsFile = filepath.Join(*configDir, "exits.json")

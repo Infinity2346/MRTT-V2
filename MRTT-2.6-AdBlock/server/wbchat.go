@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -554,11 +555,15 @@ type wbChatServer struct {
 	session wbChatSession
 	caller  string
 	lanes   *wbChatLanes
+
+	cert   tls.Certificate
+	router *rawRouter
 }
 
-func newWBChatServer(account maxAccount) *wbChatServer {
+func newWBChatServer(account maxAccount, cert tls.Certificate, router *rawRouter) *wbChatServer {
 	caller := account.CalleeID
-	return &wbChatServer{account: account, session: wbChatSessionFromAccount(account), caller: caller}
+	return &wbChatServer{account: account, session: wbChatSessionFromAccount(account), caller: caller,
+		cert: cert, router: router}
 }
 
 // run держит realtime-канал и принимает по одному звонку за раз.
@@ -642,7 +647,7 @@ func (s *wbChatServer) serveCall(ctx context.Context, rt *wbChatRT, api *wbChatA
 	if accepted.Version == "" {
 		accepted.Version = state.Version
 	}
-	lanes := newWBChatLanes(rt, call, s.session.UserID, s.caller)
+	lanes := newWBChatLanes(rt, call, s.session.UserID, s.caller, s.cert, s.router)
 	s.lanes = lanes
 	defer func() {
 		lanes.close()
@@ -685,7 +690,7 @@ func wbChatICEHosts(call wbChatCall) string {
 // ==================== запуск ====================
 
 // startWBChatCalls поднимает приём звонков для каждого аккаунта WB.
-func startWBChatCalls(ctx context.Context, provider *accountBindingProvider) {
+func startWBChatCalls(ctx context.Context, provider *accountBindingProvider, cert tls.Certificate, router *rawRouter) {
 	if provider == nil || provider.store == nil {
 		return
 	}
@@ -701,7 +706,7 @@ func startWBChatCalls(ctx context.Context, provider *accountBindingProvider) {
 		if err != nil || !account.validWB() {
 			continue
 		}
-		server := newWBChatServer(account)
+		server := newWBChatServer(account, cert, router)
 		go server.run(ctx)
 	}
 }
