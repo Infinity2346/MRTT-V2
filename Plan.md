@@ -3,6 +3,28 @@
 Старый `PLAN.md` удалён: его незакрытые пункты перенесены сюда (раздел «Остальное»).
 Новое — сверху.
 
+## WB-звонок как транспорт (по образцу ToTS)
+
+Раньше WB работал как обычный TURN: сервер брал у звонка адреса relay и отдавал их
+телефону. WB такие адреса больше не выдаёт (`Token validation failed`) — путь закрыт.
+В ToTS (`Endlad2/ToTS`, `Providers/wb_chat.rs`) звонок WB Chat используется иначе:
+трафик идёт **внутри** звонка, между двумя аккаунтами WB Chat, по нескольким «полосам»
+(WebRTC), а сигналинг — по realtime-каналу `chat.wb.ru`.
+
+**Этап 1 — сделано в коде (сборка 163):**
+
+- [x] `server/wbchat.go`: вход серверным аккаунтом WB Chat (Bearer + `x-wbid-sdk-validation-key`),
+      HTTP-вызовы `calls:acceptCall` / `calls:endCall` / `calls:cancelCall`.
+- [x] Realtime-канал: WebSocket `wss://chat.wb.ru/realtime-svc/connection/websocket`,
+      подпротокол `centrifuge-protobuf`, свой protobuf-кодек (connect/subscribe/publish),
+      подписка на `#wbp2pcall:<номер>`.
+- [x] Приём звонка от телефона: событие `call.incoming`, проверка звонящего, `acceptCall`,
+      подписка на канал звонка, запись в журнал ICE-серверов и полос.
+- [x] `server/wbchat_peer.go`: разбор SDP полос (метка `totsLane`, медиа-типы), закрытие по
+      `ended/declined/cancelled/timeout`.
+- [ ] Этап 2: WebRTC-полосы (pion/webrtc) — ответный SDP, DataChannel, подача в `handleConnRaw`.
+- [ ] Этап 3: сторона телефона в `go_client` (своя сессия WB, `calls:initiateCall`, полосы).
+
 ## Воркеры набираются быстро, мёртвые не висят, мусор не копится
 
 **Сделано в коде, ждёт проверки на телефоне:**
