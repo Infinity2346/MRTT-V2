@@ -127,8 +127,16 @@ class TunnelService : Service() {
                         val socksPassword = intent.getStringExtra("socks_password")
                             ?: store.socksPassword.first()
                         
-                        val wbCallSession = store.wbCallSession.first()
-                        val wbCallCallee = store.wbCallCallee.first()
+                        // Пара для звонка WB Chat: вход телефона (последний добавленный
+                        // аккаунт) и номер серверного аккаунта.
+                        val wbPair = wbChatPair(store.wbAccountsJson.first())
+                        val wbCallSession = wbPair?.first.orEmpty()
+                        val wbCallCallee = wbPair?.second.orEmpty()
+                        if (wbPair == null && connection.transport == "wb") {
+                            TunnelManager.addRawDiagLog(
+                                "[WB ЧАТ] Входов WB меньше двух: звонок не поднять. Добавьте второй аккаунт WB."
+                            )
+                        }
                         val params = TunnelParams(
                             peer = peerWithPort,
                             profileId = connection.id,
@@ -245,8 +253,9 @@ class TunnelService : Service() {
                 val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
                 val serverRawPort = if (manualPortsEnabled) store.serverRawPort.first() else 56003
                 val peerWithPort = if (basePeer.isBlank()) basePeer else PeerAddress.ensurePort(basePeer, serverDtlsPort)
-                val wbCallSession = store.wbCallSession.first()
-                val wbCallCallee = store.wbCallCallee.first()
+                val wbPair = wbChatPair(store.wbAccountsJson.first())
+                val wbCallSession = wbPair?.first.orEmpty()
+                val wbCallCallee = wbPair?.second.orEmpty()
                 val params = TunnelParams(
                     peer = peerWithPort,
                     profileId = connection.id,

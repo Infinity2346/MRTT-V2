@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -112,9 +111,6 @@ internal fun WbOwnerDialog(
     var session by remember { mutableStateOf<WbSession?>(null) }
     // Звонок WB Chat как транспорт: этот вход остаётся на телефоне, и телефон
     // звонит серверному аккаунту (номер — «Кому звонить»).
-    // Второй аккаунт обычно и есть тот, с которого звонит телефон: его вход
-    // остаётся в приложении. Для первого галочка выключена.
-    var phoneCall by remember(existingId) { mutableStateOf(hasSecond) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var popupContainerRef by remember { mutableStateOf<FrameLayout?>(null) }
@@ -252,30 +248,9 @@ internal fun WbOwnerDialog(
                         },
                         shape = MaterialTheme.shapes.small,
                     )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Checkbox(
-                            checked = phoneCall,
-                            enabled = calleeId.isNotEmpty() && !busy,
-                            onCheckedChange = { phoneCall = it },
-                        )
-                        Text(
-                            "Звонить с телефона этим входом",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
                     Text(
-                        if (calleeId.isEmpty()) {
-                            "Звонок с телефона: укажите номер серверного аккаунта выше. " +
-                                "Этот вход останется в приложении, туннель пойдёт в полосах звонка WB Chat."
-                        } else {
-                            "Звонок с телефона: вход остаётся в приложении, телефон звонит серверному аккаунту. " +
-                                "Второй аккаунт (серверный) должен быть добавлен отдельно."
-                        },
+                        "Вход сохраняется и в приложении: с последнего добавленного аккаунта " +
+                            "телефон звонит серверному, и трафик идёт в полосах звонка WB Chat.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -382,26 +357,24 @@ internal fun WbOwnerDialog(
                 } finally {
                     bytes.fill(0)
                 }
-                if (phoneCall && calleeId.isNotEmpty()) {
-                    val cleanCookies = readWbCookies(cookieManagerRef)
-                    val key = ready.validationKey.ifEmpty {
-                        cleanCookies.split(';').map(String::trim)
-                            .firstOrNull { it.startsWith("wbid-sdk-validation-key=") }?.substringAfter('=').orEmpty()
-                    }
-                    val sessionJson = JSONObject()
-                        .put("version", 1)
-                        .put("user_id", ready.userId)
-                        .put("access_token", ready.token)
-                        .apply { if (key.isNotEmpty()) put("validation_key", key) }
-                    val encoded = android.util.Base64.encodeToString(
-                        sessionJson.toString().toByteArray(),
-                        android.util.Base64.NO_WRAP,
-                    )
-                    SettingsStore(context).saveWbCallAccount(encoded, calleeId)
-                    TunnelManager.noteWbLogin("Вход телефона для звонка WB Chat сохранён")
-                } else {
-                    SettingsStore(context).saveWbCallAccount("", "")
+                // Вход остаётся и в приложении: с последнего добавленного аккаунта
+                // телефон звонит серверному, и туннель идёт в полосах звонка.
+                val cleanCookies = readWbCookies(cookieManagerRef)
+                val key = ready.validationKey.ifEmpty {
+                    cleanCookies.split(';').map(String::trim)
+                        .firstOrNull { it.startsWith("wbid-sdk-validation-key=") }?.substringAfter('=').orEmpty()
                 }
+                val sessionJson = JSONObject()
+                    .put("version", 1)
+                    .put("user_id", ready.userId)
+                    .put("access_token", ready.token)
+                    .apply { if (key.isNotEmpty()) put("validation_key", key) }
+                val encoded = android.util.Base64.encodeToString(
+                    sessionJson.toString().toByteArray(),
+                    android.util.Base64.NO_WRAP,
+                )
+                SettingsStore(context).saveWbAccount(ready.userId, encoded)
+                TunnelManager.noteWbLogin("Вход WB сохранён для звонка с телефона")
                 onSaved()
                 onClose()
             } catch (e: CancellationException) {

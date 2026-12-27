@@ -15,6 +15,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -103,6 +105,8 @@ class SettingsStore(context: Context) {
         private val WB_CALL_SESSION = stringPreferencesKey("wb_call_session")
         /** Номер серверного аккаунта WB Chat, которому звонит телефон. */
         private val WB_CALL_CALLEE = stringPreferencesKey("wb_call_callee")
+        /** Входы WB, снятые при добавлении аккаунтов: [{user_id, session}], последний — телефон. */
+        private val WB_ACCOUNTS = stringPreferencesKey("wb_accounts")
         private val SNI = stringPreferencesKey("sni")
 
         private val DEPLOY_IP = stringPreferencesKey("deploy_ip")
@@ -607,6 +611,8 @@ class SettingsStore(context: Context) {
     /** Вход WB телефона и номер серверного аккаунта для звонка-транспорта. */
     val wbCallSession: Flow<String> = dataStore.data.map { it[WB_CALL_SESSION] ?: "" }
     val wbCallCallee: Flow<String> = dataStore.data.map { it[WB_CALL_CALLEE] ?: "" }
+    /** Все снятые входы WB: из них берётся пара «телефон → сервер» для звонка. */
+    val wbAccountsJson: Flow<String> = dataStore.data.map { it[WB_ACCOUNTS] ?: "[]" }
     val sni: Flow<String> = dataStore.data.map { it[SNI] ?: "" }
 
     val deployIp: Flow<String> = dataStore.data.map { it[DEPLOY_IP] ?: "" }
@@ -1077,6 +1083,36 @@ class SettingsStore(context: Context) {
         dataStore.edit { prefs -> prefs[TURN_HOSTS] = sanitizeTurnHosts(hosts).trim() }
     }
 
+    /**
+     * Запоминает вход WB, снятый при добавлении аккаунта. Вход нужен не только
+     * серверу: с последнего добавленного аккаунта телефон звонит сам, поэтому
+     * храним все (не больше четырёх), а пару выбираем при запуске туннеля.
+     */
+    suspend fun saveWbAccount(userId: String, session: String) {
+        if (userId.isEmpty() || session.isEmpty()) return
+        dataStore.edit { prefs ->
+            val current = runCatching { JSONArray(prefs[WB_ACCOUNTS] ?: "[]") }.getOrDefault(JSONArray())
+            val kept = (0 until current.length()).mapNotNull { index -> current.optJSONObject(index) }
+                .filter { it.optString("user_id") != userId }
+            val next = JSONArray()
+            kept.takeLast(3).forEach { next.put(it) }
+            next.put(JSONObject().put("user_id", userId).put("session", session))
+            prefs[WB_ACCOUNTS] = next.toString()
+        }
+    }
+
+    /** Забывает вход WB: аккаунт удалили или он больше не нужен. */
+    suspend fun forgetWbAccount(userId: String) {
+        dataStore.edit { prefs ->
+            val current = runCatching { JSONArray(prefs[WB_ACCOUNTS] ?: "[]") }.getOrDefault(JSONArray())
+            val next = JSONArray()
+            (0 until current.length()).mapNotNull { index -> current.optJSONObject(index) }
+                .filter { it.optString("user_id") != userId }
+                .forEach { next.put(it) }
+            prefs[WB_ACCOUNTS] = next.toString()
+        }
+    }
+
     /** Запоминает вход WB телефона для звонка-транспорта (или стирает, если пусто). */
     suspend fun saveWbCallAccount(session: String, callee: String) {
         dataStore.edit { prefs ->
@@ -1473,6 +1509,20 @@ class SettingsStore(context: Context) {
             }
         }
     }
+}
+
+/**
+ * Пара для звонка WB Chat: вход телефона (последний добавленный аккаунт) и номер
+ * серверного аккаунта (любой другой). Меньше двух входов — звонить некому.
+ */
+internal fun wbChatPair(json: String): Pair<String, String>? {
+    val entries = runCatching { JSONArray(json) }.getOrNull() ?: return null
+    val saved = (0 until entries.length()).mapNotNull { index -> entries.optJSONObject(index) }
+        .filter { it.optString("session").isNotEmpty() && it.optString("user_id").isNotEmpty() }
+    if (saved.size < 2) return null
+    val phone = saved.last()
+    val callee = saved.dropLast(1).lastOrNull { it.optString("user_id") != phone.optString("user_id") } ?: return null
+    return phone.optString("session") to callee.optString("user_id")
 }
 
 /** Извлекает хеш из VK ссылки */

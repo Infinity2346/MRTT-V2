@@ -278,17 +278,39 @@ func main() {
 			log.Printf("[WB ЧАТ] Нет номера серверного аккаунта: звонок не поднимаю")
 		} else {
 			log.Printf("[WB ЧАТ] Поднимаю звонок транспорта")
-			if err := runWBChatCarrier(ctx, *wbChatSession, *wbChatCallee, *wbChatLanes); err != nil {
-				// Звонок — не единственный путь: если он не поднялся, туннель
-				// продолжает работать обычными кредами, а звонок повторяем.
-				log.Printf("[WB ЧАТ] Звонок не поднялся: %v", err)
-				go retryWBChatCarrier(ctx, *wbChatSession, *wbChatCallee, *wbChatLanes)
+			var wbErr error
+			for attempt := 0; attempt < 5; attempt++ {
+				if attempt > 0 {
+					log.Printf("[WB ЧАТ] Пробую ещё раз (%d из 5)", attempt+1)
+					select {
+					case <-ctx.Done():
+						log.Fatalf("[WB ЧАТ] Остановлено")
+					case <-time.After(8 * time.Second):
+					}
+				}
+				if wbErr = runWBChatCarrier(ctx, *wbChatSession, *wbChatCallee, *wbChatLanes); wbErr == nil {
+					break
+				}
+				log.Printf("[WB ЧАТ] Звонок не поднялся: %v", wbErr)
+			}
+			if wbErr != nil {
+				// Без звонка WB-транспорту нечем работать: старый путь WB закрыт,
+				// поэтому лучше сразу назвать причину, чем ждать 401 от привязки.
+				log.Fatalf("[WB ЧАТ] Звонок не поднялся: %v", wbErr)
 			}
 		}
 	}
-	binding, err := loadTurnBinding(*peerAddr, parseDNSFallback(*dnsFallback))
-	if err != nil {
-		log.Fatal(err)
+	// Со звонком WB Chat креды даёт локальный TURN в полосах, а старый путь WB
+	// (выдача адресов TURN через звонок) закрыт и только ругается 401.
+	var binding *turnBinding
+	if wbChatTURNGlobal.Load() != nil {
+		log.Printf("[WB ЧАТ] Креды берём из звонка, серверная привязка не нужна")
+	} else {
+		loaded, loadErr := loadTurnBinding(*peerAddr, parseDNSFallback(*dnsFallback))
+		if loadErr != nil {
+			log.Fatal(loadErr)
+		}
+		binding = loaded
 	}
 	activeTurnBinding = binding
 	if binding != nil {
