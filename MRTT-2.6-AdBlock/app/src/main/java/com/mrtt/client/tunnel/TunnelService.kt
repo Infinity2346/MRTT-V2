@@ -132,7 +132,8 @@ class TunnelService : Service() {
                         val wbPair = wbChatPair(store.wbAccountsJson.first())
                         val wbCallSession = wbPair?.first.orEmpty()
                         val wbCallCallee = wbPair?.second.orEmpty()
-                        if (wbPair == null && connection.transport == "wb") {
+                        val preferred = store.transportProvider(connection.id).first()
+                        if (wbPair == null && preferred == "wb") {
                             TunnelManager.addRawDiagLog(
                                 "[WB ЧАТ] Входов WB меньше двух: звонок не поднять. Добавьте второй аккаунт WB."
                             )
