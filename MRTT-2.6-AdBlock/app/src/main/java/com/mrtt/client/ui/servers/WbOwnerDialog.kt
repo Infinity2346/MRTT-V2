@@ -112,7 +112,9 @@ internal fun WbOwnerDialog(
     var session by remember { mutableStateOf<WbSession?>(null) }
     // Звонок WB Chat как транспорт: этот вход остаётся на телефоне, и телефон
     // звонит серверному аккаунту (номер — «Кому звонить»).
-    var phoneCall by remember { mutableStateOf(false) }
+    // Второй аккаунт обычно и есть тот, с которого звонит телефон: его вход
+    // остаётся в приложении. Для первого галочка выключена.
+    var phoneCall by remember(existingId) { mutableStateOf(hasSecond) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var popupContainerRef by remember { mutableStateOf<FrameLayout?>(null) }

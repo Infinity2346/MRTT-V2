@@ -158,6 +158,9 @@ class TunnelService : Service() {
                             wbChatSession = wbCallSession,
                             wbChatCallee = wbCallCallee
                         )
+                        if (wbCallSession.isNotEmpty() && wbCallCallee.isNotEmpty()) {
+                            TunnelManager.addRawDiagLog("[WB ЧАТ] Звонок с телефона включён, серверный аккаунт $wbCallCallee")
+                        }
                         launch(Dispatchers.Main) {
                             startTunnel(
                                 params,

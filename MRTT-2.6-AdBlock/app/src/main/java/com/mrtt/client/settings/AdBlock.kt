@@ -1,5 +1,6 @@
 package com.mrtt.client
 
+import com.mrtt.client.network.ParallelDownload
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -530,27 +531,44 @@ internal class AdBlock(private val dir: File) {
         for (route in routes) for (url in part.urls) {
             var connection: HttpURLConnection? = null
             try {
-                connection = route(URI.create(url).toURL())
+                val target = URI.create(url).toURL()
+                connection = route(target)
                 connection.connectTimeout = 12_000
                 connection.readTimeout = 60_000
                 connection.useCaches = false
                 connection.setRequestProperty("User-Agent", "MRTT-AdBlock")
-                if (connection.responseCode != 200) throw java.io.IOException("HTTP ${connection.responseCode}")
-                val rules = linkedSetOf<String>()
-                var bytes = 0L
-                connection.inputStream.use { input ->
-                    input.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                val code = connection.responseCode
+                if (code != 200 && code != 206) throw java.io.IOException("HTTP $code")
+                // Тело скачаем кусками в несколько соединений: один поток к GitHub
+                // упирается в 350–450 КБ/с, и это не вина телефона.
+                connection.disconnect()
+                connection = null
+                listsDir.mkdirs()
+                val raw = File.createTempFile("adblock-raw-", ".tmp", listsDir)
+                try {
+                    ParallelDownload.toFile(
+                        connect = route,
+                        url = target,
+                        target = raw,
+                        maxBytes = MAX_DOWNLOAD_BYTES,
+                        connections = PARALLEL_CONNECTIONS,
+                    )
+                    val rules = linkedSetOf<String>()
+                    var bytes = 0L
+                    raw.bufferedReader(Charsets.UTF_8).useLines { lines ->
                         lines.forEach { line ->
                             bytes += line.length + 1
                             check(bytes <= MAX_DOWNLOAD_BYTES) { "Список слишком большой" }
                             ListParser.parse(line, part.wildcard)?.let(rules::add)
                         }
                     }
+                    check(rules.size >= MIN_SOURCE_RULES) { "Список ${part.name} неполный (${rules.size} правил)" }
+                    check(rules.size <= MAX_SOURCE_RULES) { "Список ${part.name} слишком большой (${rules.size} правил)" }
+                    save(part, rules)
+                    return
+                } finally {
+                    raw.delete()
                 }
-                check(rules.size >= MIN_SOURCE_RULES) { "Список ${part.name} неполный (${rules.size} правил)" }
-                check(rules.size <= MAX_SOURCE_RULES) { "Список ${part.name} слишком большой (${rules.size} правил)" }
-                save(part, rules)
-                return
             } catch (e: java.io.IOException) {
                 lastError = e
             } catch (e: IllegalStateException) {
@@ -687,6 +705,8 @@ internal class AdBlock(private val dir: File) {
         private const val MAX_SOURCE_RULES = 300_000
         private const val MAX_RULES = 600_000
         private const val PARALLEL_DOWNLOADS = 3
+        /** Соединений на один файл: куски по 4 МиБ качаются параллельно. */
+        private const val PARALLEL_CONNECTIONS = 8
         private const val STATE_FORMAT = 2
         private const val MAX_CUSTOM = 500
         private const val MAX_CUSTOM_LISTS = 20

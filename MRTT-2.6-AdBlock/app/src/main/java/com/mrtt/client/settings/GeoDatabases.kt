@@ -2,6 +2,7 @@ package com.mrtt.client
 
 import android.content.Context
 import android.util.AtomicFile
+import com.mrtt.client.network.ParallelDownload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -235,27 +236,23 @@ internal class GeoDatabases(context: Context) {
                         }
                         check(connection.contentLengthLong <= MAX_BYTES) { "Геобаза слишком большая" }
                         val expected = connection.contentLengthLong
+                        // Заголовки уже прочитаны — соединение проверки больше не нужно,
+                        // а тело поедет в несколько соединений сразу.
+                        connection.disconnect()
                         var lastProgress = 0L
-                        val copied = temp.outputStream().use { output ->
-                            connection.inputStream.use { input ->
-                                val buffer = ByteArray(16384)
-                                var total = 0L
-                                while (true) {
-                                    currentCoroutineContext().ensureActive()
-                                    val count = input.read(buffer)
-                                    if (count < 0) break
-                                    total += count
-                                    check(total <= MAX_BYTES) { "Геобаза слишком большая" }
-                                    output.write(buffer, 0, count)
-                                    val now = android.os.SystemClock.elapsedRealtime()
-                                    if (expected > 0 && now - lastProgress >= 100) {
-                                        lastProgress = now
-                                        progress((total.toFloat() / expected).coerceIn(0f, 1f))
-                                    }
+                        val copied = ParallelDownload.toFile(
+                            connect = connect,
+                            url = target,
+                            target = temp,
+                            maxBytes = MAX_BYTES,
+                            progress = { done ->
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                if (expected > 0 && now - lastProgress >= 100) {
+                                    lastProgress = now
+                                    progress((done.toFloat() / expected).coerceIn(0f, 1f))
                                 }
-                                total
-                            }
-                        }
+                            },
+                        )
                         currentCoroutineContext().ensureActive()
                         check(expected < 0 || expected == copied) { "Геобаза загрузилась не полностью" }
                         if (installedFile.length() == copied && installedFile.isFile &&

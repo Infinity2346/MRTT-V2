@@ -275,11 +275,15 @@ func main() {
 	}
 	if strings.TrimSpace(*wbChatSession) != "" {
 		if strings.TrimSpace(*wbChatCallee) == "" {
-			log.Fatal("[WB ЧАТ] Нужен -wbchat-callee: номер серверного аккаунта")
-		}
-		log.Printf("[WB ЧАТ] Поднимаю звонок транспорта")
-		if err := runWBChatCarrier(ctx, *wbChatSession, *wbChatCallee, *wbChatLanes); err != nil {
-			log.Fatalf("[WB ЧАТ] %v", err)
+			log.Printf("[WB ЧАТ] Нет номера серверного аккаунта: звонок не поднимаю")
+		} else {
+			log.Printf("[WB ЧАТ] Поднимаю звонок транспорта")
+			if err := runWBChatCarrier(ctx, *wbChatSession, *wbChatCallee, *wbChatLanes); err != nil {
+				// Звонок — не единственный путь: если он не поднялся, туннель
+				// продолжает работать обычными кредами, а звонок повторяем.
+				log.Printf("[WB ЧАТ] Звонок не поднялся: %v", err)
+				go retryWBChatCarrier(ctx, *wbChatSession, *wbChatCallee, *wbChatLanes)
+			}
 		}
 	}
 	binding, err := loadTurnBinding(*peerAddr, parseDNSFallback(*dnsFallback))

@@ -1167,3 +1167,24 @@ func runWBChatCarrier(ctx context.Context, rawSession, callee string, laneCount 
 	wbChatTURNGlobal.Store(local)
 	return nil
 }
+
+// retryWBChatCarrier повторяет звонок, пока он не поднимется: сеть могла
+// подвести, а WB — не принять сразу.
+func retryWBChatCarrier(ctx context.Context, rawSession, callee string, laneCount int) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Second):
+		}
+		if wbChatTURNGlobal.Load() != nil {
+			return
+		}
+		log.Printf("[WB ЧАТ] Пробую звонок ещё раз")
+		if err := runWBChatCarrier(ctx, rawSession, callee, laneCount); err != nil {
+			log.Printf("[WB ЧАТ] Звонок снова не поднялся: %v", err)
+			continue
+		}
+		return
+	}
+}
