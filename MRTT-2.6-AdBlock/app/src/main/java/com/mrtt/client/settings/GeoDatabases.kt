@@ -244,7 +244,7 @@ internal class GeoDatabases(context: Context) {
                             connect = connect,
                             url = target,
                             target = temp,
-                            maxBytes = MAX_BYTES,
+                            maxBytes = MAX_BYTES.toLong(),
                             progress = { done ->
                                 val now = android.os.SystemClock.elapsedRealtime()
                                 if (expected > 0 && now - lastProgress >= 100) {

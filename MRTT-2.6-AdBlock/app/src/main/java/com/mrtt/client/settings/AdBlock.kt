@@ -546,13 +546,16 @@ internal class AdBlock(private val dir: File) {
                 listsDir.mkdirs()
                 val raw = File.createTempFile("adblock-raw-", ".tmp", listsDir)
                 try {
-                    ParallelDownload.toFile(
-                        connect = route,
-                        url = target,
-                        target = raw,
-                        maxBytes = MAX_DOWNLOAD_BYTES,
-                        connections = PARALLEL_CONNECTIONS,
-                    )
+                    // Скачивание уже идёт на рабочем потоке — ждём его здесь.
+                    kotlinx.coroutines.runBlocking {
+                        ParallelDownload.toFile(
+                            connect = route,
+                            url = target,
+                            target = raw,
+                            maxBytes = MAX_DOWNLOAD_BYTES,
+                            connections = PARALLEL_CONNECTIONS,
+                        )
+                    }
                     val rules = linkedSetOf<String>()
                     var bytes = 0L
                     raw.bufferedReader(Charsets.UTF_8).useLines { lines ->
