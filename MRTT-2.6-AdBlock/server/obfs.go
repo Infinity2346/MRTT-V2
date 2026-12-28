@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
@@ -27,7 +28,16 @@ type ObfsConfig struct {
 	PaddingMax  int
 }
 
-var aeadCache sync.Map
+// aeadSlot — закэшированный шифр вместе с ключом: сравнение без аллокаций.
+// Прежний sync.Map по string(key) аллоцировал строку на каждый пакет, а через
+// этот путь идёт весь трафик каждого клиента.
+type aeadSlot struct {
+	key  [wrapKeyLen]byte
+	aead cipher.AEAD
+}
+
+var aeadCurrent atomic.Pointer[aeadSlot]
+
 var wrapCredentialBindings sync.Map
 
 var (
@@ -118,30 +128,30 @@ func getAEAD(key []byte) (cipher.AEAD, error) {
 	if len(key) != wrapKeyLen {
 		return nil, fmt.Errorf("obfs: key must be %d bytes", wrapKeyLen)
 	}
-	keyStr := string(key)
-	if val, ok := aeadCache.Load(keyStr); ok {
-		return val.(cipher.AEAD), nil
+	if slot := aeadCurrent.Load(); slot != nil && bytes.Equal(slot.key[:], key) {
+		return slot.aead, nil
 	}
 	aead, err := chacha20poly1305.New(key)
 	if err != nil {
 		return nil, err
 	}
-	aeadCache.Store(keyStr, aead)
+	slot := &aeadSlot{aead: aead}
+	copy(slot.key[:], key)
+	aeadCurrent.Store(slot)
 	return aead, nil
 }
 
 func evictAEAD(key []byte) {
-	if len(key) == wrapKeyLen {
-		aeadCache.Delete(string(key))
+	if slot := aeadCurrent.Load(); slot != nil && len(key) == wrapKeyLen && bytes.Equal(slot.key[:], key) {
+		aeadCurrent.Store(nil)
 	}
 }
 
 type ObfsState struct {
-	mu         sync.Mutex
 	initSeq    uint16
 	initTs     uint32
-	count      uint64
-	videoCount uint64
+	count      atomic.Uint64
+	videoCount atomic.Uint64
 	dual       atomic.Bool
 }
 
@@ -200,7 +210,6 @@ func NewObfsState() (*ObfsState, error) {
 	return &ObfsState{
 		initSeq: binary.BigEndian.Uint16(buf[0:2]),
 		initTs:  binary.BigEndian.Uint32(buf[2:6]),
-		count:   0,
 	}, nil
 }
 
@@ -258,17 +267,14 @@ func sealObfsPacketTo(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *
 	ssrc, pt := cfg.SSRC, cfg.PayloadType
 	dual := state.dual.Load()
 	step := uint32(960)
-	state.mu.Lock()
-	c := state.count
+	var c uint64
 	if dual && len(payload) >= obfsVideoThreshold {
 		ssrc ^= obfsVideoSSRCMask
 		pt, step = 96, 3000
-		c = state.videoCount
-		state.videoCount++
+		c = state.videoCount.Add(1) - 1
 	} else {
-		state.count++
+		c = state.count.Add(1) - 1
 	}
-	state.mu.Unlock()
 
 	seq := state.initSeq + uint16(c)
 	ts := state.initTs + uint32(c)*step + uint32(c>>16)

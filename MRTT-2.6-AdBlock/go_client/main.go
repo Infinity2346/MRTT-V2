@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -109,6 +111,7 @@ func sanitizeHashCheckMessage(message string) string {
 
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	tuneRuntime()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -583,6 +586,7 @@ func main() {
 	}()
 	go stats.RunLoop(shutdownCh)
 	go logThroughput(ctx, stats)
+	go logMemory(ctx)
 	diagCfg.TunnelReceiving = tunnelReceivingRecently
 	go diagWatchdog(ctx, diagCfg, stats, &pauseFlag, *diagAuto, *diagTrigger)
 
@@ -748,6 +752,68 @@ func logThroughput(ctx context.Context, stats *Stats) {
 			log.Printf("[СКОРОСТЬ] отдача %.2f Мбит/с, приём %.2f Мбит/с",
 				8*float64(up-lastUp)/seconds/1e6, 8*float64(down-lastDown)/seconds/1e6)
 			lastUp, lastDown, last = up, down, now
+		}
+	}
+}
+
+// tuneRuntime настраивает сборщик мусора под телефон.
+//
+// На сервере это давно сделано (server/runtime_tune.go), а клиент жил на
+// дефолтном GOGC=100: живая куча ~30-40 МБ, значит сборка запускалась часто и
+// ела процессор прямо в потоке пакетов. GOGC=200 вдвое реже, а предел памяти
+// по реальному объёму ОЗУ телефона не даёт куче расти бесконечно.
+// Значения из окружения всегда главнее.
+func tuneRuntime() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(200)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		if limit := deviceMemoryLimit(); limit > 0 {
+			debug.SetMemoryLimit(limit)
+		}
+	}
+}
+
+// deviceMemoryLimit — 8 % ОЗУ телефона в пределах [48 МБ, 128 МБ]. Читаем
+// /proc/meminfo: на Android он есть всегда, а runtime сам объём ОЗУ не отдаёт.
+func deviceMemoryLimit() int64 {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 96 << 20
+	}
+	const minLimit, maxLimit = int64(48 << 20), int64(128 << 20)
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			break
+		}
+		kb, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || kb <= 0 {
+			break
+		}
+		limit := kb * 1024 / 12 // ~8 %
+		return min(max(limit, minLimit), maxLimit)
+	}
+	return 96 << 20
+}
+
+// logMemory пишет в журнал, сколько памяти держит процесс и как часто её
+// собирают. Без этих цифр «жрёт RAM» не с чем сравнивать.
+func logMemory(ctx context.Context) {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			log.Printf("[ПАМЯТЬ] занято %.1f МБ, система %.1f МБ, сборок %d, горутин %d",
+				float64(m.HeapAlloc)/(1<<20), float64(m.Sys)/(1<<20), m.NumGC, runtime.NumGoroutine())
 		}
 	}
 }

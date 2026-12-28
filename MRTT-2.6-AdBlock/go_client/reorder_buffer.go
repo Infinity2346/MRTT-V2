@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 	"time"
 )
 
@@ -11,26 +12,47 @@ const (
 	dlReorderSize     = 2048
 	dlReorderMask     = dlReorderSize - 1
 	dlReorderMaxAhead = 512
-	dlReorderMaxWait  = 25 * time.Millisecond
+	// dlReorderMaxWait — сколько ждать пропавший пакет для QUIC и прочего UDP.
+	// Пропуск для QUIC — обычная потеря: он её быстро закрывает, а видео ещё и
+	// держит буфер плеера.
+	dlReorderMaxWait = 25 * time.Millisecond
+	// Для TCP пропуск стоит дорого: ядро ждёт SACK/повтор 200–300 мс и делит
+	// окно пополам. Поэтому пауза подбирается сама по счётчику опоздавших:
+	// если пакеты стабильно приходят уже после пропуска — это наш страйп по
+	// релеям с разной задержкой, ждём глубже; если не приходят вовсе — это
+	// настоящая потеря, и ждать зря незачем (см. Plan.md, «YouTube летает,
+	// а файлы ползут»).
+	dlReorderMaxWaitTCP     = 55 * time.Millisecond
+	dlReorderMaxWaitTCPDeep = 90 * time.Millisecond
+	dlReorderMaxWaitTCPFast = 40 * time.Millisecond
 )
 
 type dlReorderSlot struct {
 	pkt      []byte // full buffer from pktPool (payload starts at dlReorderHdrLen)
 	seq      uint32
 	present  bool
+	tcp      bool // внутри кадра TCP — его пропуск стоит дороже
 	queuedAt time.Time
 }
 
 // dlReorderBuffer reassembles out-of-order TCP/QUIC downlink packets striped
 // across multiple TURN workers by mrtt-server (0xF1 || uint32 seq || IP packet).
 // In-order packets are emitted with zero added latency; lost packets are skipped
-// after dlReorderMaxWait (40ms) or dlReorderMaxAhead (96 packets) so TCP never stalls.
+// after the protocol's wait (TCP waits longer) or dlReorderMaxAhead packets.
 type dlReorderBuffer struct {
-	inited   bool
-	nextSeq  uint32
-	pending  int
-	waitFrom time.Time
-	slots    [dlReorderSize]dlReorderSlot
+	inited     bool
+	nextSeq    uint32
+	pending    int
+	pendingTCP int
+	waitFrom   time.Time
+	slots      [dlReorderSize]dlReorderSlot
+
+	// Счётчики для журнала: без них не видно, сколько пакетов выбрасывается
+	// из-за опоздания, и любые правки скорости делаются на глаз.
+	pushed    atomic.Uint64
+	skipped   atomic.Uint64
+	late      atomic.Uint64
+	duplicate atomic.Uint64
 }
 
 func newDLReorderBuffer() *dlReorderBuffer {
@@ -41,21 +63,83 @@ func seqDiff(a, b uint32) int32 {
 	return int32(a - b)
 }
 
+// innerIsTCP сообщает, что внутри страйп-кадра лежит TCP-сегмент. Нужно только
+// для выбора паузы ожидания, поэтому читается пара полей заголовка.
+func innerIsTCP(payload []byte) bool {
+	if len(payload) < 20 {
+		return false
+	}
+	switch payload[0] >> 4 {
+	case 4:
+		ihl := int(payload[0]&0x0f) * 4
+		if ihl < 20 || len(payload) < ihl {
+			return false
+		}
+		return payload[9] == 6
+	case 6:
+		return payload[6] == 6
+	}
+	return false
+}
+
+// wait — пауза ожидания для текущей головы сборки: если ждёт хотя бы один
+// TCP-пакет, ждём по-максимуму, чтобы не рождать повторную передачу.
+func (rb *dlReorderBuffer) wait() time.Duration {
+	if rb.pendingTCP > 0 {
+		return rb.tcpWait()
+	}
+	return dlReorderMaxWait
+}
+
+// tcpWait подбирает паузу для TCP по доле пакетов, которые пришли уже после
+// пропуска: высокая доля — это перестановки между релеями, низкая — потери.
+func (rb *dlReorderBuffer) tcpWait() time.Duration {
+	pushed := rb.pushed.Load()
+	if pushed < 1000 {
+		return dlReorderMaxWaitTCP
+	}
+	late := rb.late.Load()
+	switch {
+	case late*200 > pushed: // больше 0.5 % опаздывают
+		return dlReorderMaxWaitTCPDeep
+	case late*1000 < pushed: // почти не опаздывают: ждать нечего
+		return dlReorderMaxWaitTCPFast
+	default:
+		return dlReorderMaxWaitTCP
+	}
+}
+
+// take очищает слот и снимает его из счётчика TCP.
+func (rb *dlReorderBuffer) take(s *dlReorderSlot) []byte {
+	buf := s.pkt
+	if s.tcp {
+		rb.pendingTCP--
+	}
+	s.pkt = nil
+	s.present = false
+	s.tcp = false
+	rb.pending--
+	return buf
+}
+
 func (rb *dlReorderBuffer) push(pkt []byte, now time.Time, emit func(payload []byte, rawBuf []byte)) {
 	if len(pkt) < dlReorderHdrLen+20 || pkt[0] != dlReorderMagic {
 		emit(pkt, pkt)
 		return
 	}
 	seq := binary.BigEndian.Uint32(pkt[1:5])
+	tcp := innerIsTCP(pkt[dlReorderHdrLen:])
 	if !rb.inited {
 		rb.inited = true
 		rb.nextSeq = seq + 1
+		rb.pushed.Add(1)
 		emit(pkt[dlReorderHdrLen:], pkt)
 		return
 	}
 	diff := seqDiff(seq, rb.nextSeq)
 	if diff == 0 {
 		rb.nextSeq++
+		rb.pushed.Add(1)
 		emit(pkt[dlReorderHdrLen:], pkt)
 		rb.drainReady(emit)
 		return
@@ -64,8 +148,10 @@ func (rb *dlReorderBuffer) push(pkt []byte, now time.Time, emit func(payload []b
 		// Late or duplicate packet: if slightly late (after a timeout skip), still
 		// deliver so TCP can accept it cleanly instead of wasting a retransmit.
 		if diff > -128 {
+			rb.late.Add(1)
 			emit(pkt[dlReorderHdrLen:], pkt)
 		} else {
+			rb.duplicate.Add(1)
 			putPktBuf(pkt)
 		}
 		return
@@ -74,6 +160,7 @@ func (rb *dlReorderBuffer) push(pkt []byte, now time.Time, emit func(payload []b
 	if diff >= dlReorderSize {
 		rb.flushAll(emit)
 		rb.nextSeq = seq + 1
+		rb.pushed.Add(1)
 		emit(pkt[dlReorderHdrLen:], pkt)
 		return
 	}
@@ -84,20 +171,25 @@ func (rb *dlReorderBuffer) push(pkt []byte, now time.Time, emit func(payload []b
 	idx := seq & dlReorderMask
 	if rb.slots[idx].present {
 		if rb.slots[idx].seq == seq {
+			rb.duplicate.Add(1)
 			putPktBuf(pkt)
 			return
 		}
 		// Evict stale occupant before writing.
-		putPktBuf(rb.slots[idx].pkt)
-		rb.pending--
+		putPktBuf(rb.take(&rb.slots[idx]))
 	}
 	rb.slots[idx] = dlReorderSlot{
 		pkt:      pkt,
 		seq:      seq,
 		present:  true,
+		tcp:      tcp,
 		queuedAt: now,
 	}
 	rb.pending++
+	if tcp {
+		rb.pendingTCP++
+	}
+	rb.pushed.Add(1)
 	if rb.waitFrom.IsZero() {
 		rb.waitFrom = now
 	}
@@ -112,10 +204,7 @@ func (rb *dlReorderBuffer) drainReady(emit func(payload []byte, rawBuf []byte)) 
 		if !s.present || s.seq != rb.nextSeq {
 			break
 		}
-		buf := s.pkt
-		s.pkt = nil
-		s.present = false
-		rb.pending--
+		buf := rb.take(s)
 		rb.nextSeq++
 		drained = true
 		emit(buf[dlReorderHdrLen:], buf)
@@ -133,13 +222,11 @@ func (rb *dlReorderBuffer) advanceTo(target uint32, emit func(payload []byte, ra
 		idx := rb.nextSeq & dlReorderMask
 		s := &rb.slots[idx]
 		if s.present && s.seq == rb.nextSeq {
-			buf := s.pkt
-			s.pkt = nil
-			s.present = false
-			rb.pending--
+			buf := rb.take(s)
 			rb.nextSeq++
 			emit(buf[dlReorderHdrLen:], buf)
 		} else {
+			rb.skipped.Add(1)
 			rb.nextSeq++
 		}
 	}
@@ -157,12 +244,20 @@ func (rb *dlReorderBuffer) flushAll(emit func(payload []byte, rawBuf []byte)) {
 		}
 	}
 	rb.advanceTo(maxSeq+1, emit)
-	rb.pending = 0
+	// Что осталось за дырками — возвращаем в пул, иначе счётчики и память врут.
+	for i := 0; i < dlReorderSize; i++ {
+		if rb.slots[i].present {
+			if buf := rb.take(&rb.slots[i]); buf != nil {
+				putPktBuf(buf)
+			}
+		}
+	}
+	rb.pending, rb.pendingTCP = 0, 0
 	rb.waitFrom = time.Time{}
 }
 
 func (rb *dlReorderBuffer) flushExpired(now time.Time, emit func(payload []byte, rawBuf []byte)) {
-	if rb.pending == 0 || rb.waitFrom.IsZero() || now.Sub(rb.waitFrom) < dlReorderMaxWait {
+	if rb.pending == 0 || rb.waitFrom.IsZero() || now.Sub(rb.waitFrom) < rb.wait() {
 		return
 	}
 	// Skip the missing nextSeq and drain every contiguous packet right after it.
@@ -171,10 +266,14 @@ func (rb *dlReorderBuffer) flushExpired(now time.Time, emit func(payload []byte,
 		s := &rb.slots[idx]
 		if s.present && s.seq == rb.nextSeq {
 			rb.drainReady(emit)
-			if rb.pending == 0 || now.Sub(rb.waitFrom) < dlReorderMaxWait {
+			if rb.pending == 0 || now.Sub(rb.waitFrom) < rb.wait() {
 				return
 			}
+			// Голова ушла, но ждать всё ещё нельзя — смотрим следующий номер,
+			// не сдвигая nextSeq вручную (иначе пропустили бы живой пакет).
+			continue
 		}
+		rb.skipped.Add(1)
 		rb.nextSeq++
 	}
 	rb.waitFrom = time.Time{}

@@ -16,7 +16,17 @@ var pktPool = sync.Pool{
 	},
 }
 
+// pktPoolCap — потолок пула: sync.Pool не ограничивает размер, и под пиком он
+// раздувается до пика трафика и не отдаёт память между сборками. Лишние буферы
+// отдаём сборщику — ровно как сделано на сервере (server/buffers.go).
+const pktPoolCap = 8192
+
+var pktPooled atomic.Int64
+
 func getPktBuf(size int) []byte {
+	if pktPooled.Load() > 0 {
+		pktPooled.Add(-1)
+	}
 	b := pktPool.Get().([]byte)
 	if cap(b) < size {
 		b = make([]byte, size)
@@ -28,6 +38,10 @@ func putPktBuf(b []byte) {
 	if cap(b) < 2048 {
 		return
 	}
+	if pktPooled.Load() >= pktPoolCap {
+		return
+	}
+	pktPooled.Add(1)
 	pktPool.Put(b[:cap(b)])
 }
 
@@ -135,6 +149,7 @@ type Dispatcher struct {
 	httpProxy        atomic.Pointer[tunnelFetchProxy]
 	started          time.Time
 	tunFile          packetDevice // не nil в -mode rawtun: сырые IP-пакеты вместо локального WG-loopback
+	dlReorder        *dlReorderBuffer // сборка страйп-кадров даунлинка (счётчики для журнала)
 	ready            chan struct{}
 	firstWorkerReady chan struct{}
 	firstWorkerAt    time.Time
@@ -238,10 +253,12 @@ func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) 
 	}
 
 	d.stripeIn = d.newStripeIn()
+	d.dlReorder = newDLReorderBuffer()
 	stats.attachDispatcher(d)
-	d.wg.Add(2)
+	d.wg.Add(3)
 	go d.readLoop()
 	go d.writeLoop()
+	go d.reorderLogLoop()
 	return d
 }
 
@@ -263,10 +280,12 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 	}
 
 	d.stripeIn = d.newStripeIn()
+	d.dlReorder = newDLReorderBuffer()
 	stats.attachDispatcher(d)
-	d.wg.Add(2)
+	d.wg.Add(3)
 	go d.readLoop()
 	go d.writeLoop()
+	go d.reorderLogLoop()
 	return d
 }
 
@@ -667,7 +686,10 @@ func (d *Dispatcher) writeLoop() {
 	case <-d.ready:
 	}
 
-	reorder := newDLReorderBuffer()
+	reorder := d.dlReorder
+	if reorder == nil {
+		reorder = newDLReorderBuffer()
+	}
 	var flushTimer *time.Timer
 	var flushCh <-chan time.Time
 	armFlush := func() {
@@ -757,6 +779,45 @@ func (d *Dispatcher) writeLoop() {
 			} else {
 				deliver(pkt, pkt)
 			}
+		}
+	}
+}
+
+// reorderLogLoop пишет в журнал, сколько даунлинк-пакетов сборщик не дождался.
+//
+// Это главный прибор для «файл качается медленно, а видео летает»: каждый
+// пропуск — это дырка для внутреннего TCP (повторная передача и половина окна),
+// а для QUIC — обычная потеря. Если процент пропусков растёт, виноват наш
+// страйп по релеям с разной задержкой, а не сайт.
+func (d *Dispatcher) reorderLogLoop() {
+	defer d.wg.Done()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	var lastPushed, lastSkipped, lastLate, lastDup uint64
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-ticker.C:
+			rb := d.dlReorder
+			if rb == nil {
+				continue
+			}
+			pushed, skipped := rb.pushed.Load(), rb.skipped.Load()
+			late, dup := rb.late.Load(), rb.duplicate.Load()
+			dPushed := pushed - lastPushed
+			dSkipped := skipped - lastSkipped
+			lastPushed, lastSkipped = pushed, skipped
+			lastLate, lastDup = late, dup
+			if dPushed == 0 && dSkipped == 0 {
+				continue
+			}
+			percent := 0.0
+			if dPushed > 0 {
+				percent = 100 * float64(dSkipped) / float64(dPushed)
+			}
+			log.Printf("[ПОРЯДОК] принято %d, пропущено %d (%.2f%%), опоздало %d, повторов %d",
+				dPushed, dSkipped, percent, late, dup)
 		}
 	}
 }

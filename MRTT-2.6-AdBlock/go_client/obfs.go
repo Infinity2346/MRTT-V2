@@ -18,6 +18,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
@@ -31,7 +32,18 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-var aeadCache sync.Map
+// aeadSlot — закэшированный шифр вместе с ключом, которым он создан.
+//
+// Раньше кэш был sync.Map по string(key): на КАЖДЫЙ пакет делалась аллокация
+// строки из ключа плюс бокс в any. Ключ один на сессию, поэтому достаточно
+// одной ячейки: сравнение ключа идёт bytes.Equal без аллокаций, а чтение —
+// через atomic без блокировок.
+type aeadSlot struct {
+	key  [wrapKeyLen]byte
+	aead cipher.AEAD
+}
+
+var aeadCurrent atomic.Pointer[aeadSlot]
 
 const replayWindowSpan = uint64(4096 * 961)
 
@@ -102,16 +114,22 @@ func getAEAD(key []byte) (cipher.AEAD, error) {
 	if len(key) != wrapKeyLen {
 		return nil, fmt.Errorf("obfs: key must be %d bytes", wrapKeyLen)
 	}
-	keyStr := string(key)
-	if val, ok := aeadCache.Load(keyStr); ok {
-		return val.(cipher.AEAD), nil
+	if slot := aeadCurrent.Load(); slot != nil && bytes.Equal(slot.key[:], key) {
+		return slot.aead, nil
 	}
 	aead, err := chacha20poly1305.New(key)
 	if err != nil {
 		return nil, err
 	}
-	aeadCache.Store(keyStr, aead)
+	slot := &aeadSlot{aead: aead}
+	copy(slot.key[:], key)
+	aeadCurrent.Store(slot)
 	return aead, nil
+}
+
+// forgetAEAD сбрасывает кэш шифра (например, при смене ключа сессии).
+func forgetAEAD() {
+	aeadCurrent.Store(nil)
 }
 
 // ─── Configuration ───
@@ -159,11 +177,10 @@ func normalizeObfsMode(mode string) string {
 
 // ObfsState tracks monotonically increasing RTP sequence number and timestamp using a 48-bit packet counter.
 type ObfsState struct {
-	mu         sync.Mutex
 	initSeq    uint16
 	initTs     uint32
-	count      uint64
-	videoCount uint64
+	count      atomic.Uint64
+	videoCount atomic.Uint64
 	dual       atomic.Bool
 }
 
@@ -205,7 +222,6 @@ func NewObfsState() (*ObfsState, error) {
 	return &ObfsState{
 		initSeq: binary.BigEndian.Uint16(buf[0:2]),
 		initTs:  binary.BigEndian.Uint32(buf[2:6]),
-		count:   0,
 	}, nil
 }
 
@@ -278,17 +294,16 @@ func sealObfsPacketTo(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *
 	ssrc, pt := cfg.SSRC, cfg.PayloadType
 	dual := state.dual.Load()
 	step := uint32(960)
-	state.mu.Lock()
-	c := state.count
+	// Счётчики — атомарные: мьютекс на каждый пакет был общим для приёма и
+	// отправки одного воркера, то есть давал контеншн прямо в горячем пути.
+	var c uint64
 	if dual && len(payload) >= obfsVideoThreshold {
 		ssrc ^= obfsVideoSSRCMask
 		pt, step = 96, 3000
-		c = state.videoCount
-		state.videoCount++
+		c = state.videoCount.Add(1) - 1
 	} else {
-		state.count++
+		c = state.count.Add(1) - 1
 	}
-	state.mu.Unlock()
 
 	seq := state.initSeq + uint16(c)
 	ts := state.initTs + uint32(c)*step + uint32(c>>16)

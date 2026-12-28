@@ -73,3 +73,48 @@ func TestReorderBufferOutOfOrderAndLoss(t *testing.T) {
 		t.Fatalf("expected 201..205 after expiry flush, got %v", got)
 	}
 }
+
+func makeStripedTCPTestPkt(seq uint32) []byte {
+	buf := getPktBuf(dlReorderHdrLen + 40)
+	buf[0] = dlReorderMagic
+	binary.BigEndian.PutUint32(buf[1:5], seq)
+	buf[5] = 0x45                                   // IPv4, IHL 5
+	buf[5+9] = 6                                    // protocol TCP
+	binary.BigEndian.PutUint32(buf[5+20:5+24], seq) // «номер» для сверки
+	return buf
+}
+
+// Для TCP пропуск стоит повторной передачи, поэтому сборщик ждёт дольше, чем
+// для QUIC: дырка в 30 мс ещё не повод выбрасывать пакет.
+func TestReorderBufferTCPWaitsLonger(t *testing.T) {
+	rb := newDLReorderBuffer()
+	now := time.Now()
+	emitted := 0
+	emit := func(payload []byte, rawBuf []byte) {
+		emitted++
+		putPktBuf(rawBuf)
+	}
+
+	rb.push(makeStripedTCPTestPkt(1), now, emit) // инициализация, уходит сразу
+	if emitted != 1 {
+		t.Fatalf("первый пакет должен уйти сразу, ушло %d", emitted)
+	}
+	if !innerIsTCP(makeStripedTCPTestPkt(2)[dlReorderHdrLen:]) {
+		t.Fatal("innerIsTCP не увидел TCP")
+	}
+	// Дырка на seq=2, следом 3 и 4.
+	rb.push(makeStripedTCPTestPkt(3), now, emit)
+	rb.push(makeStripedTCPTestPkt(4), now, emit)
+
+	rb.flushExpired(now.Add(30*time.Millisecond), emit)
+	if emitted != 1 {
+		t.Fatalf("TCP-пакет выброшен раньше %v: ушло %d", dlReorderMaxWaitTCP, emitted)
+	}
+	rb.flushExpired(now.Add(dlReorderMaxWaitTCPDeep+10*time.Millisecond), emit)
+	if emitted != 3 {
+		t.Fatalf("после паузы должны уйти 3 и 4, ушло %d", emitted)
+	}
+	if rb.skipped.Load() != 1 {
+		t.Fatalf("пропусков должно быть 1, got %d", rb.skipped.Load())
+	}
+}
