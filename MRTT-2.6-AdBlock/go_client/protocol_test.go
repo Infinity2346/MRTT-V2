@@ -42,7 +42,7 @@ func TestNativeRawConfigKeepsPanelRouting(t *testing.T) {
 		if err != nil {
 			return
 		}
-		if string(buf[:n]) != "GETCONF_RAW:device|password|app-routing2" {
+		if string(buf[:n]) != "GETCONF_RAW:device|password|app-routing2|R1" {
 			_ = peer.Close()
 			return
 		}

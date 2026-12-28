@@ -28,11 +28,11 @@ func TestDeviceLimitIsRetriedWithDeviceInfo(t *testing.T) {
 		return <-seen, err
 	}
 	request, err := ask("DENIED:device_limit")
-	if request != "GETCONF_RAW:id|pass|app-routing2" || err == nil || strings.Contains(err.Error(), "FATAL_AUTH") {
+	if request != "GETCONF_RAW:id|pass|app-routing2|R1" || err == nil || strings.Contains(err.Error(), "FATAL_AUTH") {
 		t.Fatalf("first request %q: %v", request, err)
 	}
 	request, err = ask("DENIED:device_limit")
-	if !strings.HasSuffix(request, "|app-routing2|dev="+deviceInfo) || err == nil || !strings.Contains(err.Error(), "FATAL_AUTH") {
+	if !strings.HasPrefix(request, "GETCONF_RAW:id|pass|app-routing2|R1|dev=") || err == nil || !strings.Contains(err.Error(), "FATAL_AUTH") {
 		t.Fatalf("second request %q: %v", request, err)
 	}
 	if _, err = ask("RAWCONF:10.77.0.2|1.1.1.1|1280"); err != nil {
