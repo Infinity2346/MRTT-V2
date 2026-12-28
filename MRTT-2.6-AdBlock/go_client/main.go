@@ -582,6 +582,7 @@ func main() {
 		close(shutdownCh)
 	}()
 	go stats.RunLoop(shutdownCh)
+	go logThroughput(ctx, stats)
 	diagCfg.TunnelReceiving = tunnelReceivingRecently
 	go diagWatchdog(ctx, diagCfg, stats, &pauseFlag, *diagAuto, *diagTrigger)
 
@@ -724,5 +725,29 @@ func main() {
 		// перезапуск их не исправит, и код остаётся прежним (0).
 		disp.Shutdown()
 		os.Exit(3)
+	}
+}
+
+// logThroughput пишет в журнал реальную скорость туннеля раз в 30 секунд:
+// по этим числам видно, где теряется скорость — в туннеле или у сайта.
+func logThroughput(ctx context.Context, stats *Stats) {
+	lastUp, lastDown := stats.TotalBytesUp.Load(), stats.TotalBytesDown.Load()
+	last := time.Now()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			up, down := stats.TotalBytesUp.Load(), stats.TotalBytesDown.Load()
+			seconds := now.Sub(last).Seconds()
+			if seconds <= 0 {
+				continue
+			}
+			log.Printf("[СКОРОСТЬ] отдача %.2f Мбит/с, приём %.2f Мбит/с",
+				8*float64(up-lastUp)/seconds/1e6, 8*float64(down-lastDown)/seconds/1e6)
+			lastUp, lastDown, last = up, down, now
+		}
 	}
 }

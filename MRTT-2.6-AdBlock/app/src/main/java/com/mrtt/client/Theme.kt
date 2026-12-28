@@ -50,15 +50,6 @@ val MRTTTypography = Typography(
     labelSmall = TextStyle(fontFamily = AppFontFamily, fontWeight = FontWeight.Medium, fontSize = 11.sp, lineHeight = 16.sp, letterSpacing = 0.5.sp),
 )
 
-/** С крупным шрифтом длинные слова переносятся по слогам с дефисом, а не рвутся где попало. */
-private val LargeTypography = MRTTTypography.run {
-    fun TextStyle.hyphenated() = copy(hyphens = androidx.compose.ui.text.style.Hyphens.Auto,
-        lineBreak = androidx.compose.ui.text.style.LineBreak.Paragraph, localeList = androidx.compose.ui.text.intl.LocaleList("ru"))
-    copy(headlineSmall = headlineSmall.hyphenated(), titleLarge = titleLarge.hyphenated(), titleMedium = titleMedium.hyphenated(),
-        titleSmall = titleSmall.hyphenated(), bodyLarge = bodyLarge.hyphenated(), bodyMedium = bodyMedium.hyphenated(),
-        bodySmall = bodySmall.hyphenated(), labelLarge = labelLarge.hyphenated())
-}
-
 // ═══ Светлая палитра — «Раф на кокосовом молоке» ═══
 private val LightColorScheme = lightColorScheme(
     primary = Color(0xFF6D4C41),
@@ -303,9 +294,17 @@ fun MRTTTheme(
         }
     }
 
+    // Системный «размер шрифта» на телефонах доходит до 1.3–2.0, и интерфейс
+    // расползался: заголовки уезжали в две строки, подписи вкладок обрезались.
+    // Держим масштаб в разумных пределах и не увеличиваем типографику второй раз.
+    val systemDensity = androidx.compose.ui.platform.LocalDensity.current
+    val appDensity = androidx.compose.ui.unit.Density(
+        systemDensity.density,
+        systemDensity.fontScale.coerceIn(0.85f, 1.15f),
+    )
     MaterialTheme(
         colorScheme = colorScheme,
-        typography = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.3f) LargeTypography else MRTTTypography,
+        typography = MRTTTypography,
         shapes = androidx.compose.material3.Shapes(
             extraSmall = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
             small = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
@@ -314,7 +313,10 @@ fun MRTTTheme(
             extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
         ),
         content = {
-            androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides colorScheme.onBackground) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides appDensity,
+                androidx.compose.material3.LocalContentColor provides colorScheme.onBackground,
+            ) {
                 content()
             }
         },
