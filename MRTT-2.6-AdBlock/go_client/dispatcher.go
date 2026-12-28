@@ -793,7 +793,7 @@ func (d *Dispatcher) reorderLogLoop() {
 	defer d.wg.Done()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	var lastPushed, lastSkipped, lastLate, lastDup uint64
+	var lastPushed, lastSkipped uint64
 	for {
 		select {
 		case <-d.ctx.Done():
@@ -808,7 +808,6 @@ func (d *Dispatcher) reorderLogLoop() {
 			dPushed := pushed - lastPushed
 			dSkipped := skipped - lastSkipped
 			lastPushed, lastSkipped = pushed, skipped
-			lastLate, lastDup = late, dup
 			if dPushed == 0 && dSkipped == 0 {
 				continue
 			}
