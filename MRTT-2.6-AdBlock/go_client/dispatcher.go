@@ -794,6 +794,7 @@ func (d *Dispatcher) reorderLogLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	var lastPushed, lastSkipped uint64
+	warnedNoStripe := false
 	for {
 		select {
 		case <-d.ctx.Done():
@@ -809,6 +810,13 @@ func (d *Dispatcher) reorderLogLoop() {
 			dSkipped := skipped - lastSkipped
 			lastPushed, lastSkipped = pushed, skipped
 			if dPushed == 0 && dSkipped == 0 {
+				// Трафик идёт, а нумерованных кадров нет: сервер шлёт каждый
+				// поток одним relay. Именно так скачивание и упирается в один
+				// TURN, поэтому об этом стоит сказать в журнале один раз.
+				if !warnedNoStripe && d.stats.TotalBytesDown.Load() > 0 {
+					warnedNoStripe = true
+					log.Printf("[ПОРЯДОК] нумерованной раздачи нет: сервер шлёт пакеты без номеров (каждый поток идёт одним relay)")
+				}
 				continue
 			}
 			percent := 0.0

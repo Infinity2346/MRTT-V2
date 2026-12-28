@@ -661,6 +661,13 @@ func tryEnqueueAny(workers []*downlinkWorker, start int, now int64, pkt []byte, 
 		return -1
 	}
 	first := nextLiveLeastLoaded(workers, start, now)
+	if first >= 0 && !workers[first].stripe.usable(now) {
+		// Релей, чьи пакеты опаздывают (клиент сообщил stripeSlow), в раздачу
+		// не берём: из-за него весь поток ждёт отставший пакет.
+		if alt := nextLiveLeastLoaded(workers, start+1, now); alt >= 0 && workers[alt].stripe.usable(now) {
+			first = alt
+		}
+	}
 	if first >= 0 && workers[first].tryEnqueue(pkt, prio) {
 		return first
 	}
@@ -949,10 +956,15 @@ func (r *rawRouter) pickDownlinkConn(dst string, pktSize int) *downlinkWorker {
 
 func (r *rawRouter) enableReorder(ip string) {
 	r.mu.Lock()
-	if cs := r.sessions[ip]; cs != nil {
+	first := false
+	if cs := r.sessions[ip]; cs != nil && !cs.supportsReorder {
 		cs.supportsReorder = true
+		first = true
 	}
 	r.mu.Unlock()
+	if first {
+		log.Printf("[RAW] Раздача с номерами (0xF1) включена для %s: поток идёт по всем воркерам, клиент собирает по порядку", ip)
+	}
 }
 
 func (r *rawRouter) register(ip string, conn net.Conn, deviceID string) *downlinkWorker {
@@ -1414,6 +1426,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			_ = clientConn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
 			_, _ = clientConn.Write([]byte("RAW_DISCONNECTED"))
 			return
+		}
+		if nn >= 7 && nn <= 80 && (*b)[0] == 'A' && string((*b)[:5]) == "AUTH:" && strings.HasSuffix(string((*b)[:nn]), "|R1") {
+			// Воркер авторизуется уже после конфига и тоже сообщает, что умеет
+			// собирать раздачу по номерам.
+			router.enableReorder(assignedIP)
+			continue
 		}
 		if string((*b)[:min(nn, 32)]) == stripeHello {
 			dlWorker.stripe.ready.Store(true)

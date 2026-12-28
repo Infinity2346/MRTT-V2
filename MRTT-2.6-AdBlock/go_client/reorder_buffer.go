@@ -11,7 +11,10 @@ const (
 	dlReorderHdrLen   = 5
 	dlReorderSize     = 2048
 	dlReorderMask     = dlReorderSize - 1
-	dlReorderMaxAhead = 512
+	// dlReorderMaxAhead — сколько пакетов вперёд буфер терпит, прежде чем
+	// подвинуть голову. При MTU 1300 это ~1.3 МБ, то есть ~130 мс на 100 Мбит/с:
+	// столько разброса между relay буфер должен выдерживать без потерь.
+	dlReorderMaxAhead = 1024
 	// dlReorderMaxWait — сколько ждать пропавший пакет для QUIC и прочего UDP.
 	// Пропуск для QUIC — обычная потеря: он её быстро закрывает, а видео ещё и
 	// держит буфер плеера.

@@ -171,10 +171,17 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 
 // requestRawConfigBeside — othersAlive сообщает, работают ли другие потоки.
 func requestRawConfigBeside(conn net.Conn, deviceID, password string, routing bool, othersAlive func() bool) (ip, dnsCSV string, mtu int, rule string, err error) {
+	// R1 — «клиент умеет нумерованную раздачу даунлинка» (кадры 0xF1 со сборкой
+	// по номерам). Без этого флага сервер раздаёт каждый TCP/QUIC-поток одному
+	// relay и переключает его каждые 128 КБ — для скачивания это перестановки и
+	// обвал окна. Раньше флаг уходил только в AUTH, а в raw-режиме AUTH не
+	// отправляется вовсе: конфиг идёт GETCONF_RAW. Из-за этого раздача с
+	// номерами не включалась никогда.
 	payload := fmt.Sprintf("GETCONF_RAW:%s|%s", deviceID, password)
 	if routing {
 		payload += "|app-routing2"
 	}
+	payload += "|R1"
 	named := deviceInfo != "" && nameDeviceInRequest.Load()
 	if named {
 		payload += "|dev=" + deviceInfo
