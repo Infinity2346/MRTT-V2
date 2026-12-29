@@ -830,7 +830,14 @@ func RunSession(
 				putPktBuf(pkt)
 				continue
 			}
-			if tp.RawMode && (n < 20 || pkt[0]>>4 != 4) {
+			// Кадр нумерованной раздачи (0xF1) — не IP-пакет и не служебная
+			// строка. Раньше он попадал в ветку служебных кадров ниже и молча
+			// выбрасывался: сборщик в writeLoop его не видел, и при включённой
+			// раздаче весь даунлинк пропадал («интернета нет»). Такой кадр
+			// пропускаем общим путём в ReturnCh, где его разбирает
+			// dlReorderBuffer.
+			numberedFrame := tp.RawMode && n >= dlReorderHdrLen+20 && pkt[0] == dlReorderMagic
+			if !numberedFrame && tp.RawMode && (n < 20 || pkt[0]>>4 != 4) {
 				switch string(pkt[:min(n, 32)]) {
 				case stripeHello:
 					slot.stripe.ready.Store(true)

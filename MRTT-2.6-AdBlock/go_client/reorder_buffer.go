@@ -263,21 +263,32 @@ func (rb *dlReorderBuffer) flushExpired(now time.Time, emit func(payload []byte,
 	if rb.pending == 0 || rb.waitFrom.IsZero() || now.Sub(rb.waitFrom) < rb.wait() {
 		return
 	}
-	// Skip the missing nextSeq and drain every contiguous packet right after it.
+	// Паузу выждали один раз — дальше дыры пропускаем, пока не разгрузим весь
+	// буфер. Иначе сборка двигалась бы по одному пакету за паузу (десяток
+	// пакетов в секунду) и поток фактически вставал.
 	for rb.pending > 0 {
 		idx := rb.nextSeq & dlReorderMask
 		s := &rb.slots[idx]
-		if s.present && s.seq == rb.nextSeq {
-			rb.drainReady(emit)
-			if rb.pending == 0 || now.Sub(rb.waitFrom) < rb.wait() {
-				return
-			}
-			// Голова ушла, но ждать всё ещё нельзя — смотрим следующий номер,
-			// не сдвигая nextSeq вручную (иначе пропустили бы живой пакет).
+		if !s.present || s.seq != rb.nextSeq {
+			rb.skipped.Add(1)
+			rb.nextSeq++
 			continue
 		}
-		rb.skipped.Add(1)
+		buf := rb.take(s)
 		rb.nextSeq++
+		emit(buf[dlReorderHdrLen:], buf)
 	}
+	// Всё, что осталось (опоздавшие копии), отдаём в пул, чтобы счётчики и
+	// память не врали.
+	for i := 0; i < dlReorderSize; i++ {
+		if !rb.slots[i].present {
+			continue
+		}
+		if buf := rb.slots[i].pkt; buf != nil {
+			putPktBuf(buf)
+		}
+		rb.slots[i] = dlReorderSlot{}
+	}
+	rb.pending, rb.pendingTCP = 0, 0
 	rb.waitFrom = time.Time{}
 }
