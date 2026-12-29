@@ -56,6 +56,38 @@ type dlReorderBuffer struct {
 	skipped   atomic.Uint64
 	late      atomic.Uint64
 	duplicate atomic.Uint64
+
+	// Окно отчёта о потерях для сервера: он по нему подбирает темп отправки в
+	// каждый relay (server/raw.go, paceLoop). Без этого relay режет пачки, и
+	// скорость упирается в единицы Мбит/с при любом числе воркеров.
+	lossLo, lossHi    uint32
+	lossArrived       uint64
+	lossAt            time.Time
+	lossPermille      atomic.Int64
+	lossPkts          atomic.Int64
+}
+
+// noteLoss копит статистику окна 250 мс: сколько номеров раздачи дошло и
+// сколько по номерам должно было дойти. Разница — то, что relay выбросил.
+func (rb *dlReorderBuffer) noteLoss(seq uint32, now time.Time) {
+	if rb.lossAt.IsZero() || now.Sub(rb.lossAt) >= 250*time.Millisecond {
+		// Окно закрылось: сравниваем, сколько номеров покрыл диапазон, с тем,
+		// сколько пакетов реально пришло (опоздавшие считаются пришедшими,
+		// поэтому перестановки не выглядят потерями).
+		if span := uint64(rb.lossHi-rb.lossLo) + 1; rb.lossAt != 0 && span > rb.lossArrived {
+			rb.lossPermille.Store(int64((span - rb.lossArrived) * 1000 / span))
+			rb.lossPkts.Store(int64(rb.lossArrived))
+		}
+		rb.lossAt, rb.lossLo, rb.lossHi = now, seq, seq
+		rb.lossArrived = 1
+		return
+	}
+	rb.lossArrived++
+	if seq > rb.lossHi && seq-rb.lossHi < 1<<20 {
+		rb.lossHi = seq
+	} else if seq < rb.lossLo {
+		rb.lossLo = seq
+	}
 }
 
 func newDLReorderBuffer() *dlReorderBuffer {
@@ -131,6 +163,7 @@ func (rb *dlReorderBuffer) push(pkt []byte, now time.Time, emit func(payload []b
 		return
 	}
 	seq := binary.BigEndian.Uint32(pkt[1:5])
+	rb.noteLoss(seq, now)
 	tcp := innerIsTCP(pkt[dlReorderHdrLen:])
 	if !rb.inited {
 		rb.inited = true

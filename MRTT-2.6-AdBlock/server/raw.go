@@ -42,6 +42,19 @@ import (
 const (
 	downlinkMaxDwellMS     = 100
 	downlinkPrioThreshold  = 128
+	// Темп отправки в один relay. VK/OK ограничивают каждую аллокацию TURN
+	// примерно 1.5-2 Мбит/с и режут всё, что приходит сверх нормы пачкой:
+	// без темпа relay выбрасывает большую часть пакетов, TCP считает это
+	// потерями и сваливается на единицы Мбит/с при любом числе воркеров.
+	// Поэтому каждый воркер отправляет с ровным шагом, а телефон раз в 250 мс
+	// сообщает, сколько пакетов не дошло — по этому отчёту темп снижается на
+	// 15 % при потерях и поднимается на 2 %, пока потерь нет.
+	lossReportPrefix   = "\x02LOSS:"
+	paceStartPerWorker = 320_000 // байт/с на воркер (~2.6 Мбит/с)
+	paceMinPerWorker   = 48_000
+	paceMaxPerWorker   = 2_400_000
+	paceTick           = 200 * time.Millisecond
+
 	downlinkPrioBuf        = 96
 	downlinkWorkerBuf      = 192
 	downlinkOrderedBuf     = 256
@@ -96,6 +109,7 @@ type downlinkWorker struct {
 	failed    atomic.Bool
 	lastRx    atomic.Int64 // unix ms последнего пакета от клиента (данные или keepalive)
 	sentBytes atomic.Int64 // байт отправлено клиенту через этот поток
+	rate      atomic.Int64 // байт/с для этого потока; 0 — без ограничения
 	stripe    stripePeer   // телефон на этом потоке умеет собирать раздачу (stripe.go)
 }
 
@@ -157,6 +171,7 @@ func (w *downlinkWorker) run() {
 		}
 	}()
 	var lastDeadlineMS int64
+	var nextSend time.Time
 	for {
 		var pkt []byte
 		select {
@@ -176,6 +191,16 @@ func (w *downlinkWorker) run() {
 		}
 		now := time.Now()
 		nowMS := now.UnixMilli()
+		// Ровный шаг: пакеты уходят не пачкой, а с интервалом len/rate.
+		// Так relay не превышает свою норму и не выбрасывает пачку целиком.
+		if rate := w.rate.Load(); rate > 0 {
+			// Больше 50 мс не ждём: долг за простой не копим, а просто
+			// начинаем шаг заново от текущего момента.
+			if wait := time.Until(nextSend); wait > 0 && wait <= 50*time.Millisecond {
+				time.Sleep(wait)
+			}
+			nextSend = time.Now().Add(time.Duration(int64(len(pkt)) * int64(time.Second) / rate))
+		}
 		var err error
 		if nowMS-lastDeadlineMS >= 500 {
 			err = w.conn.SetWriteDeadline(now.Add(5 * time.Second))
@@ -321,6 +346,12 @@ type rawClientSessions struct {
 	stripeLast       *downlinkWorker
 	stripeRun        int
 	stripeIn         *stripeAssembler // раздача от телефона
+
+	// Обратная связь по скорости: телефон сообщает долю не дошедших пакетов,
+	// сервер подстраивает темп каждого воркера (paceLoop).
+	paceRate     atomic.Int64
+	lossPermille atomic.Int64
+	lossPkts     atomic.Int64
 }
 
 // enqueueStriped раздаёт большой TCP/QUIC-поток по всем живым воркерам,
@@ -554,6 +585,7 @@ func newRawRouter() (*rawRouter, error) {
 
 	r := &rawRouter{file: tunFile, sessions: make(map[string]*rawClientSessions)}
 	go r.downlinkLoop()
+	go r.paceLoop()
 	log.Printf("[RAW] TUN %s поднят (%s), MTU %d", rawIfaceName, rawServerCIDR, rawMTU)
 	return r, nil
 }
@@ -564,6 +596,62 @@ func (r *rawRouter) hasSession(dst string) bool {
 	ok := cs != nil && len(cs.workers) > 0
 	r.mu.RUnlock()
 	return ok
+}
+
+// noteLoss принимает отчёт телефона о доле не дошедших пакетов раздачи.
+func (r *rawRouter) noteLoss(ip string, permille, pkts int) {
+	if permille < 0 {
+		permille = 0
+	}
+	if permille > 1000 {
+		permille = 1000
+	}
+	if pkts < 0 {
+		pkts = 0
+	}
+	r.mu.Lock()
+	if cs := r.sessions[ip]; cs != nil {
+		cs.lossPermille.Store(int64(permille))
+		cs.lossPkts.Store(int64(pkts))
+	}
+	r.mu.Unlock()
+}
+
+// paceLoop подстраивает темп отправки под то, что реально пропускает relay:
+// при потерях выше 5 % скорость воркера падает на 15 %, пока потерь почти нет —
+// растёт на 2 %. Так очередь копится у нас, а не теряется у relay пачками.
+func (r *rawRouter) paceLoop() {
+	t := time.NewTicker(paceTick)
+	defer t.Stop()
+	for range t.C {
+		r.mu.Lock()
+		for ip, cs := range r.sessions {
+			per := cs.paceRate.Load()
+			if per == 0 {
+				per = paceStartPerWorker
+			}
+			loss := cs.lossPermille.Load()
+			pkts := cs.lossPkts.Load()
+			cs.lossPermille.Store(0)
+			cs.lossPkts.Store(0)
+			switch {
+			case pkts < 20:
+				// Слишком мало данных для вывода — темп не трогаем.
+			case loss > 50:
+				per = per * 85 / 100
+				log.Printf("[ТЕМП] %s: потери %d‰ из %d пакетов — снижаю до %.0f Кбит/с на поток",
+					ip, loss, pkts, float64(per*8)/1000)
+			case loss < 10:
+				per = per * 102 / 100
+			}
+			per = min(max(per, paceMinPerWorker), paceMaxPerWorker)
+			cs.paceRate.Store(per)
+			for _, w := range cs.workers {
+				w.rate.Store(per)
+			}
+		}
+		r.mu.Unlock()
+	}
 }
 
 func (r *rawRouter) downlinkLoop() {
@@ -975,6 +1063,10 @@ func (r *rawRouter) register(ip string, conn net.Conn, deviceID string) *downlin
 		cs = &rawClientSessions{}
 		r.sessions[ip] = cs
 	}
+	if cs.paceRate.Load() == 0 {
+		cs.paceRate.Store(paceStartPerWorker)
+	}
+	w.rate.Store(cs.paceRate.Load())
 	cs.workers = append(cs.workers, w)
 	r.mu.Unlock()
 	return w
@@ -1379,6 +1471,14 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 				session.heard.Store(true)
 			}
 			answerKeepalive(clientConn, nn) // keepalive
+			continue
+		}
+		// Отчёт телефона о потерях: "\x02LOSS:<промилле>:<пакетов>".
+		if nn > len(lossReportPrefix) && nn < 32 && bytes.HasPrefix((*b)[:nn], []byte(lossReportPrefix)) {
+			var permille, pkts int
+			if _, err := fmt.Sscanf(string((*b)[len(lossReportPrefix):nn]), "%d:%d", &permille, &pkts); err == nil {
+				router.noteLoss(assignedIP, permille, pkts)
+			}
 			continue
 		}
 		if rawConfig != "" && configRetries > 0 &&

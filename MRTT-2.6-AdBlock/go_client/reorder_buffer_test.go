@@ -118,3 +118,29 @@ func TestReorderBufferTCPWaitsLonger(t *testing.T) {
 		t.Fatalf("пропусков должно быть 1, got %d", rb.skipped.Load())
 	}
 }
+
+// По отчёту о потерях сервер подбирает темп отправки в каждый relay, поэтому
+// счётчик должен считать именно недошедшее, а не перестановки.
+func TestReorderBufferLossWindow(t *testing.T) {
+	rb := newDLReorderBuffer()
+	t0 := time.Now()
+
+	// Первое окно: номера 0..9 идут подряд — потерь нет.
+	for seq := uint32(0); seq < 10; seq++ {
+		rb.noteLoss(seq, t0)
+	}
+	// Второе окно: 10, 11, 14 — 12 и 13 не дошли.
+	late := t0.Add(300 * time.Millisecond)
+	for _, seq := range []uint32{10, 11, 14} {
+		rb.noteLoss(seq, late)
+	}
+	// Третье окно закрывает предыдущее.
+	rb.noteLoss(15, late.Add(300*time.Millisecond))
+
+	if got := rb.lossPkts.Load(); got != 3 {
+		t.Fatalf("дошло пакетов: got %d, want 3", got)
+	}
+	if got := rb.lossPermille.Load(); got != 400 {
+		t.Fatalf("потери: got %d‰, want 400‰ (2 из 5)", got)
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -255,10 +256,11 @@ func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) 
 	d.stripeIn = d.newStripeIn()
 	d.dlReorder = newDLReorderBuffer()
 	stats.attachDispatcher(d)
-	d.wg.Add(3)
+	d.wg.Add(4)
 	go d.readLoop()
 	go d.writeLoop()
 	go d.reorderLogLoop()
+	go d.lossReportLoop()
 	return d
 }
 
@@ -282,10 +284,11 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 	d.stripeIn = d.newStripeIn()
 	d.dlReorder = newDLReorderBuffer()
 	stats.attachDispatcher(d)
-	d.wg.Add(3)
+	d.wg.Add(4)
 	go d.readLoop()
 	go d.writeLoop()
 	go d.reorderLogLoop()
+	go d.lossReportLoop()
 	return d
 }
 
@@ -789,6 +792,57 @@ func (d *Dispatcher) writeLoop() {
 // пропуск — это дырка для внутреннего TCP (повторная передача и половина окна),
 // а для QUIC — обычная потеря. Если процент пропусков растёт, виноват наш
 // страйп по релеям с разной задержкой, а не сайт.
+// lossReportLoop сообщает серверу, сколько пакетов раздачи не дошло за
+// последнее окно. Сервер по этому отчёту подбирает темп отправки в каждый
+// relay (server/raw.go, paceLoop): без обратной связи relay выбрасывает
+// пачки сверх своей нормы, и скорость упирается в единицы Мбит/с.
+func (d *Dispatcher) lossReportLoop() {
+	defer d.wg.Done()
+	t := time.NewTicker(250 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-t.C:
+		}
+		if d.dlReorder == nil {
+			continue
+		}
+		pkts := d.dlReorder.lossPkts.Load()
+		if pkts <= 0 {
+			continue
+		}
+		// Хвост из пробелов — чтобы кадр не был короче обычного медиапакета.
+		frame := []byte(fmt.Sprintf("\x02LOSS:%d:%d", d.dlReorder.lossPermille.Load(), pkts))
+		for len(frame) < 28 {
+			frame = append(frame, ' ')
+		}
+		d.mu.Lock()
+		var slot *WorkerSlot
+		bestLoad := 0
+		for _, w := range d.workers {
+			if w.suspect.Load() {
+				continue
+			}
+			if l := w.load(); slot == nil || l < bestLoad {
+				slot, bestLoad = w, l
+			}
+		}
+		d.mu.Unlock()
+		if slot == nil {
+			continue
+		}
+		buf := getPktBuf(len(frame))
+		copy(buf, frame)
+		select {
+		case slot.PrioCh <- buf:
+		default:
+			putPktBuf(buf)
+		}
+	}
+}
+
 func (d *Dispatcher) reorderLogLoop() {
 	defer d.wg.Done()
 	ticker := time.NewTicker(30 * time.Second)
@@ -823,8 +877,8 @@ func (d *Dispatcher) reorderLogLoop() {
 			if dPushed > 0 {
 				percent = 100 * float64(dSkipped) / float64(dPushed)
 			}
-			log.Printf("[ПОРЯДОК] принято %d, пропущено %d (%.2f%%), опоздало %d, повторов %d",
-				dPushed, dSkipped, percent, late, dup)
+			log.Printf("[ПОРЯДОК] принято %d, пропущено %d (%.2f%%), опоздало %d, повторов %d, потери по номерам %d‰",
+				dPushed, dSkipped, percent, late, dup, rb.lossPermille.Load())
 		}
 	}
 }
