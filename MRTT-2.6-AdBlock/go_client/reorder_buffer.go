@@ -74,7 +74,7 @@ func (rb *dlReorderBuffer) noteLoss(seq uint32, now time.Time) {
 		// Окно закрылось: сравниваем, сколько номеров покрыл диапазон, с тем,
 		// сколько пакетов реально пришло (опоздавшие считаются пришедшими,
 		// поэтому перестановки не выглядят потерями).
-		if span := uint64(rb.lossHi-rb.lossLo) + 1; rb.lossAt != 0 && span > rb.lossArrived {
+		if span := uint64(rb.lossHi-rb.lossLo) + 1; !rb.lossAt.IsZero() && span > rb.lossArrived {
 			rb.lossPermille.Store(int64((span - rb.lossArrived) * 1000 / span))
 			rb.lossPkts.Store(int64(rb.lossArrived))
 		}
