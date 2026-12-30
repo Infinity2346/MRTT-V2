@@ -454,6 +454,19 @@ jobs:
               "${APP_VERSION}" "${GITHUB_RUN_NUMBER}" > "$notes"
           fi
 
+          # Пока сборка ждёт раннер, main может уйти вперёд. Публикуем только
+          # по проверенному тегу сборки, не поручая Releases API создавать его.
+          ref="refs/tags/$TAG"
+          remote_tag="$(git ls-remote --refs origin "$ref")"
+          if [ -z "$remote_tag" ]; then
+            git push origin "$GITHUB_SHA:$ref"
+            remote_tag="$(git ls-remote --refs origin "$ref")"
+          fi
+          if [ "$remote_tag" != "$GITHUB_SHA"$'\t'"$ref" ]; then
+            echo "::error::Expected $ref to point to $GITHUB_SHA; refusing to publish"
+            exit 1
+          fi
+
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             rel_out="$(gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber 2>&1)" || {
               echo "::error title=Release upload failed::$(printf '%s' "$rel_out" | tr '\n' '|' | cut -c1-2000)"
@@ -464,7 +477,7 @@ jobs:
           else
             rel_out="$(gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
               --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
+              --verify-tag \
               --title "MRTT ${APP_VERSION} · сборка ${GITHUB_RUN_NUMBER}" \
               --notes-file "$notes" \
               --latest 2>&1)" || {
