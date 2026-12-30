@@ -107,7 +107,7 @@ jobs:
           run_check "bash-cascade-exit" bash -n app/src/main/assets/cascade-exit.sh || failed=1
           # Описание релиза собирается скриптом — проверяем, что он собирается и работает.
           run_check "release-notes" python3 -m py_compile scripts/release_notes.py || failed=1
-          run_check "release-notes-smoke" bash -c 'python3 scripts/release_notes.py --version 2.6.1 --code 1 --build 1 --out /tmp/notes-smoke.md >/dev/null && grep -q "Что изменено" /tmp/notes-smoke.md' || failed=1
+          run_check "release-notes-smoke" bash -c 'python3 scripts/release_notes.py --out /tmp/notes-smoke.md && grep -q "Что изменено" /tmp/notes-smoke.md' || failed=1
           exit "$failed"
 
       - name: Build native llama-server for local GGUF inference (Qwen3 0.6B)
@@ -171,8 +171,6 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"
           unset KEYSTORE_BASE64
           expected_sha="1ce048e3577e855207db3791350a1d30f91ca2b887d612e55ba9265eb4a5df7a"
-          echo "SIGNING_SHA256=$expected_sha" >> "$GITHUB_ENV"
-          echo 'SIGNING_SOURCE=GitHub Secrets (Android 9+ rotation)' >> "$GITHUB_ENV"
           mkdir -p dist
           rm -f dist/*
           version="$(sed -nE 's/^ *versionName = "([^"]+)".*/\1/p' MRTT-2.6-AdBlock/app/build.gradle.kts)"
@@ -438,21 +436,8 @@ jobs:
           else
             echo '{}' > "$RUNNER_TEMP/changes.json"
           fi
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=10" \
-            > "$RUNNER_TEMP/history.json" || echo '[]' > "$RUNNER_TEMP/history.json"
           python3 MRTT-2.6-AdBlock/scripts/release_notes.py \
-            --version "${APP_VERSION}" \
-            --code "${APP_VERSION_CODE}" \
-            --build "${GITHUB_RUN_NUMBER}" \
-            --branch "${GITHUB_REF_NAME}" \
-            --sha "${GITHUB_SHA}" \
-            --tag "${TAG}" \
-            --repo "$GITHUB_REPOSITORY" \
             --changes "$RUNNER_TEMP/changes.json" \
-            --history "$RUNNER_TEMP/history.json" \
-            --sums dist/SHA256SUMS.txt \
-            --signing-source "${SIGNING_SOURCE}" \
-            --signing-sha "${SIGNING_SHA256}" \
             --out "$RUNNER_TEMP/notes.md" || echo "::warning title=Release notes::скрипт описания не отработал, будет короткое описание"
 
       - name: Publish & verify GitHub Release
