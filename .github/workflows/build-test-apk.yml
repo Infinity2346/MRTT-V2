@@ -107,7 +107,7 @@ jobs:
           run_check "bash-cascade-exit" bash -n app/src/main/assets/cascade-exit.sh || failed=1
           # Описание релиза собирается скриптом — проверяем, что он собирается и работает.
           run_check "release-notes" python3 -m py_compile scripts/release_notes.py || failed=1
-          run_check "release-notes-smoke" bash -c 'python3 scripts/release_notes.py --out /tmp/notes-smoke.md && grep -q "Что изменено" /tmp/notes-smoke.md' || failed=1
+          run_check "release-notes-smoke" bash -c 'TAG=mrtt-1.0-1 APP_VERSION=1.0 python3 scripts/release_notes.py --out /tmp/notes-smoke.md && grep -q "mrtt-1.0-1/MRTT-1.0-universal.apk" /tmp/notes-smoke.md' || failed=1
           exit "$failed"
 
       - name: Build native llama-server for local GGUF inference (Qwen3 0.6B)
