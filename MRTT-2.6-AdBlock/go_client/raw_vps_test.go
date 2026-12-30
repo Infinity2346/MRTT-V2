@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,9 +46,20 @@ func TestRawWorkerDisconnectReleasesTURN(t *testing.T) {
 		if _, err := conn.Write([]byte("RAWCONF:10.77.66.2|1.1.1.1|1280")); err != nil {
 			return
 		}
-		if n, err := conn.Read(buffer[:]); err == nil {
-			disconnected <- string(buffer[:n])
-			_, _ = conn.Write([]byte("RAW_DISCONNECTED"))
+		// Перед прощанием в соединении законно могут оказаться служебные кадры
+		// (WORKERINFO, keepalive): их отправляет отдельная горутина, и порядок
+		// с прощанием не гарантирован. Ждём именно DISCONNECT_RAW.
+		for attempt := 0; attempt < 8; attempt++ {
+			n, err := conn.Read(buffer[:])
+			if err != nil {
+				return
+			}
+			frame := string(buffer[:n])
+			if strings.HasPrefix(frame, "DISCONNECT_RAW:") {
+				disconnected <- frame
+				_, _ = conn.Write([]byte("RAW_DISCONNECTED"))
+				return
+			}
 		}
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
