@@ -27,7 +27,7 @@ android {
     val expectedSignerSha256 = (
         providers.gradleProperty("expectedSignerSha256").orNull
             ?: localProperties.getProperty("EXPECTED_SIGNER_SHA256")
-            ?: "6717d872efa174e1a54e1a1b751e0af70ed98bce804689b17146af3589b2c617"
+            ?: "1ce048e3577e855207db3791350a1d30f91ca2b887d612e55ba9265eb4a5df7a"
         ).replace(":", "").trim().lowercase()
         .takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
         ?: ""

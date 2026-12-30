@@ -157,7 +157,7 @@ def build_notes(args: argparse.Namespace, changes: dict, history: dict) -> str:
     out.append("")
 
     out.append("### Подпись APK")
-    out.append("- Схемы: **v1 (JAR) + v2 + v3**")
+    out.append("- **v3 с ротацией ключа (Android 9+)**. Установите APK поверх официальной версии, не удаляя приложение.")
     out.append(f"- Источник ключа: `{args.signing_source}`")
     out.append(f"- SHA-256 сертификата: `{args.signing_sha}`")
     out.append(

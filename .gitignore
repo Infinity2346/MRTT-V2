@@ -1,1 +1,5 @@
 wb-analysis/*.wasm
+
+*.p12
+*.jks
+*.keystore

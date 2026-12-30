@@ -110,62 +110,6 @@ jobs:
           run_check "release-notes-smoke" bash -c 'python3 scripts/release_notes.py --version 2.6.1 --code 1 --build 1 --out /tmp/notes-smoke.md >/dev/null && grep -q "Что изменено" /tmp/notes-smoke.md' || failed=1
           exit "$failed"
 
-      - name: Prepare signing key
-        shell: bash
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          FALLBACK_KEYSTORE: signing/mrtt-beta.p12
-          FALLBACK_STORE_PASSWORD: mrtt-beta-key-change-me
-        run: |
-          set -euo pipefail
-          umask 077
-          keystore="$RUNNER_TEMP/mrtt-release.p12"
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            SIGNING_SOURCE="repository secret keystore"
-            printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$keystore"
-            echo "::add-mask::$KEYSTORE_PASSWORD"
-            echo "::add-mask::$KEY_PASSWORD"
-          elif [ -f "$FALLBACK_KEYSTORE" ]; then
-            SIGNING_SOURCE="persistent repository keystore (signing/mrtt-beta.p12)"
-            cp "$FALLBACK_KEYSTORE" "$keystore"
-            KEYSTORE_PASSWORD="$FALLBACK_STORE_PASSWORD"
-            KEY_ALIAS="mrtt-beta"
-            KEY_PASSWORD="$FALLBACK_STORE_PASSWORD"
-          else
-            echo "::error::No signing keystore available"
-            exit 1
-          fi
-          export KEYSTORE_PASSWORD
-          cert_info="$(keytool -list -v -keystore "$keystore" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" 2>&1)" || {
-            echo "::error::keytool failed to read signing keystore ($SIGNING_SOURCE)"
-            exit 1
-          }
-          cert_sha256="$(printf '%s\n' "$cert_info" | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1)"
-          if [ -z "$cert_sha256" ]; then
-            echo "::error::Could not extract SHA-256 fingerprint from signing keystore"
-            exit 1
-          fi
-          echo "::notice title=Signing key::$SIGNING_SOURCE (SHA-256: $cert_sha256)"
-          {
-            echo "CLEAN_KEYSTORE=$keystore"
-            echo "CLEAN_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
-            echo "CLEAN_KEY_ALIAS=$KEY_ALIAS"
-            echo "CLEAN_KEY_PASSWORD=$KEY_PASSWORD"
-            echo "SIGNING_SOURCE=$SIGNING_SOURCE"
-            echo "SIGNING_SHA256=$cert_sha256"
-          } >> "$GITHUB_ENV"
-          expected_signer_hex="$(printf '%s' "$cert_sha256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          printf '%s\n' \
-            "sdk.dir=$ANDROID_HOME" \
-            "KEYSTORE_FILE=$keystore" \
-            "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" \
-            "KEY_ALIAS=$KEY_ALIAS" \
-            "KEY_PASSWORD=$KEY_PASSWORD" \
-            "EXPECTED_SIGNER_SHA256=$expected_signer_hex" > MRTT-2.6-AdBlock/local.properties
-
       - name: Build native llama-server for local GGUF inference (Qwen3 0.6B)
         working-directory: MRTT-2.6-AdBlock
         shell: bash
@@ -212,15 +156,27 @@ jobs:
                   emit(f"Unit test failed ({os.path.basename(xml)})", data)
           PY
 
-      - name: Verify signed release APKs (v1 + v2 + v3 + integrity)
+      - name: Sign and verify APKs with Android 9+ key rotation
         shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          : "${KEYSTORE_BASE64:?Missing signing keystore}" "${KEYSTORE_PASSWORD:?Missing password}" "${KEY_ALIAS:?Missing alias}" "${KEY_PASSWORD:?Missing key password}"
+          keystore="$(mktemp "$RUNNER_TEMP/mrtt.XXXXXX")"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"
+          unset KEYSTORE_BASE64
+          expected_sha="1ce048e3577e855207db3791350a1d30f91ca2b887d612e55ba9265eb4a5df7a"
+          echo "SIGNING_SHA256=$expected_sha" >> "$GITHUB_ENV"
+          echo 'SIGNING_SOURCE=GitHub Secrets (Android 9+ rotation)' >> "$GITHUB_ENV"
           mkdir -p dist
           rm -f dist/*
           version="$(sed -nE 's/^ *versionName = "([^"]+)".*/\1/p' MRTT-2.6-AdBlock/app/build.gradle.kts)"
           code="$((1000 + GITHUB_RUN_NUMBER))"
-          expected_sha="$(printf '%s' "$SIGNING_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
           echo "APP_VERSION=$version" >> "$GITHUB_ENV"
           echo "APP_VERSION_CODE=$code" >> "$GITHUB_ENV"
           BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
@@ -247,20 +203,21 @@ jobs:
               exit 1
             fi
 
-            # 2. Always align and sign cleanly with the official Android SDK apksigner (v1+v2+v3)
+            # 2. Always align and sign cleanly with the official Android SDK apksigner (v3)
             #    so final APKs never suffer from AGP zipflinger incremental-signing quirks.
             za_make="$("$ZIPALIGN" -f -P 16 4 "$apk" "$out.aligned" 2>&1)" || {
               echo "::error title=zipalign failed::$base: $(printf '%s' "$za_make" | tr '\n' '|' | cut -c1-2000)"
               exit 1
             }
             sign_out="$("$APKSIGNER" sign \
-              --ks "$CLEAN_KEYSTORE" \
-              --ks-pass "env:CLEAN_KEYSTORE_PASSWORD" \
-              --ks-key-alias "$CLEAN_KEY_ALIAS" \
-              --key-pass "env:CLEAN_KEY_PASSWORD" \
-              --v1-signer-name CERT \
-              --v1-signing-enabled true \
-              --v2-signing-enabled true \
+              --ks "$keystore" \
+              --ks-pass "env:KEYSTORE_PASSWORD" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "env:KEY_PASSWORD" \
+              --lineage signing/lineage.bin \
+              --rotation-min-sdk-version 28 \
+              --v1-signing-enabled false \
+              --v2-signing-enabled false \
               --v3-signing-enabled true \
               --v4-signing-enabled false \
               --out "$out" "$out.aligned" 2>&1)" || {
@@ -269,89 +226,19 @@ jobs:
             }
             rm -f "$out.aligned" "${out}.idsig"
 
-            # 3. Verify v1 (JAR), v2, v3, and Android 16 (API 36) signatures + certificate digest.
-            certs_v1="$("$APKSIGNER" verify --min-sdk-version 21 --max-sdk-version 23 --verbose --print-certs "$out" 2>&1)" || {
-              echo "::error title=apksigner v1 verify failed::$out: $(printf '%s' "$certs_v1" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-            grep -Fxq 'Verified using v1 scheme (JAR signing): true' <<< "$certs_v1" || {
-              echo "::error title=Missing v1 signature::$out: $(printf '%s' "$certs_v1" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-            grep -Fxq "Signer #1 certificate SHA-256 digest: $expected_sha" <<< "$certs_v1" || {
-              echo "::error title=v1 signer digest mismatch::$out (expected $expected_sha)"
-              exit 1
-            }
-
-            certs_v2="$("$APKSIGNER" verify --min-sdk-version 24 --max-sdk-version 27 --verbose --print-certs "$out" 2>&1)" || {
-              echo "::error title=apksigner v2 verify failed::$out: $(printf '%s' "$certs_v2" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-            grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$certs_v2" || {
-              echo "::error title=Missing v2 signature::$out: $(printf '%s' "$certs_v2" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-            grep -Fxq "Signer #1 certificate SHA-256 digest: $expected_sha" <<< "$certs_v2" || {
-              echo "::error title=v2 signer digest mismatch::$out (expected $expected_sha)"
-              exit 1
-            }
-
-            certs_v3="$("$APKSIGNER" verify --min-sdk-version 28 --verbose --print-certs "$out" 2>&1)" || {
-              echo "::error title=apksigner v3 verify failed::$out: $(printf '%s' "$certs_v3" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-            grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs_v3" || {
-              echo "::error title=Missing v3 signature::$out: $(printf '%s' "$certs_v3" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-            grep -Fxq "Signer #1 certificate SHA-256 digest: $expected_sha" <<< "$certs_v3" || {
-              echo "::error title=v3 signer digest mismatch::$out (expected $expected_sha)"
-              exit 1
-            }
-
-            certs_36="$("$APKSIGNER" verify --min-sdk-version 36 --max-sdk-version 36 --verbose "$out" 2>&1)" || {
-              echo "::error title=apksigner API 36 verify failed::$out: $(printf '%s' "$certs_36" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-            grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs_36" || {
-              echo "::error title=Missing v3 signature on API 36::$out: $(printf '%s' "$certs_36" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-
-            # 3b. Cross-verify v1/v2/v3 with other installed Android SDK build-tools versions (34/35/37).
-            for bt_ver in 34.0.0 35.0.0 37.0.0; do
-              alt_apksigner="$ANDROID_HOME/build-tools/$bt_ver/apksigner"
-              [ -x "$alt_apksigner" ] || continue
-              for range in "21:23:v1" "24:27:v2" "28::v3"; do
-                min_v="${range%%:*}"
-                rest="${range#*:}"
-                max_v="${rest%%:*}"
-                scheme="${rest#*:}"
-                extra_args=(--min-sdk-version "$min_v" --verbose --print-certs)
-                [ -n "$max_v" ] && extra_args+=(--max-sdk-version "$max_v")
-                alt_out="$("$alt_apksigner" verify "${extra_args[@]}" "$out" 2>&1)" || {
-                  echo "::error title=apksigner $bt_ver $scheme verify failed::$out: $(printf '%s' "$alt_out" | tr '\n' '|' | cut -c1-2000)"
-                  exit 1
-                }
-                grep -Eq "Verified using ${scheme} scheme[^:]*: true" <<< "$alt_out" || {
-                  echo "::error title=apksigner $bt_ver missing $scheme::$out"
-                  exit 1
-                }
-                grep -Fq "$expected_sha" <<< "$alt_out" || {
-                  echo "::error title=apksigner $bt_ver $scheme digest mismatch::$out (expected $expected_sha)"
-                  exit 1
-                }
-              done
+            # Rotation from API 28: never sign with the exposed legacy key.
+            for api in 28 32 33 36; do
+              certs="$("$APKSIGNER" verify --min-sdk-version "$api" --max-sdk-version "$api" --verbose --print-certs "$out")"
+              grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$certs"
+              grep -Eq "^(Signer #1|V3[.]0 Signer):? certificate SHA-256 digest: $expected_sha$" <<< "$certs"
             done
-
-            js_out="$(jarsigner -verify "$out" 2>&1)" || {
-              echo "::error title=jarsigner verify failed::$out: $(printf '%s' "$js_out" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
-            grep -Fq 'jar verified.' <<< "$js_out" || {
-              echo "::error title=jarsigner missing jar verified::$out: $(printf '%s' "$js_out" | tr '\n' '|' | cut -c1-2000)"
-              exit 1
-            }
+            lineage="$("$APKSIGNER" lineage --in "$out" --print-certs -v)"
+            grep -Fxq 'Signer #1 in lineage certificate SHA-256 digest: 6717d872efa174e1a54e1a1b751e0af70ed98bce804689b17146af3589b2c617' <<< "$lineage"
+            grep -Fxq "Signer #2 in lineage certificate SHA-256 digest: $expected_sha" <<< "$lineage"
+            for bt_ver in 34.0.0 35.0.0 37.0.0; do
+              alt="$ANDROID_HOME/build-tools/$bt_ver/apksigner"
+              if [ -x "$alt" ]; then "$alt" verify --min-sdk-version 28 "$out"; fi
+            done
 
             # 4. Verify zipalign on final signed APK.
             za_out="$("$ZIPALIGN" -c -P 16 4 "$out" 2>&1)" || {
@@ -366,7 +253,7 @@ jobs:
               exit 1
             fi
 
-            # 6. Verify ZipFile.testzip(), LFH/CD parity, StreamingZipInflater simulation, APK Sig Block v2+v3, META-INF CERT.*, resources.arsc alignment, asset SHA-256 parity, and 16 KB ELF alignment.
+            # 6. Verify ZipFile.testzip(), LFH/CD parity, StreamingZipInflater simulation, APK Sig Block v3, resources.arsc alignment, asset SHA-256 parity, and 16 KB ELF alignment.
             py_err="$(python3 - "$out" "MRTT-2.6-AdBlock/app/src/main/assets" 2>&1 <<'PY'
           import hashlib, os, struct, sys, zipfile, zlib
 
@@ -411,13 +298,6 @@ jobs:
               if len(all_names) != len(set(all_names)):
                   sys.exit("Duplicate ZIP entries found in APK")
               names = set(all_names)
-              if "META-INF/MANIFEST.MF" not in names:
-                  sys.exit("Missing META-INF/MANIFEST.MF (v1 JAR signature)")
-              if "META-INF/CERT.SF" not in names:
-                  sys.exit(f"Missing META-INF/CERT.SF (found: {sorted(n for n in names if n.startswith('META-INF/') and n.endswith('.SF'))})")
-              if not any(n in names for n in ("META-INF/CERT.RSA", "META-INF/CERT.EC", "META-INF/CERT.DSA")):
-                  sys.exit("Missing META-INF/CERT.RSA|.EC|.DSA (v1 JAR signature)")
-
               if "resources.arsc" not in names:
                   sys.exit("Missing resources.arsc")
               ri = apk.getinfo("resources.arsc")
@@ -458,7 +338,7 @@ jobs:
                           if not dec.eof or out_len != zi.file_size or (crc & 0xFFFFFFFF) != zi.CRC:
                               sys.exit(f"StreamingZipInflater check failed on {zi.filename}: eof={dec.eof} len={out_len}/{zi.file_size} crc={crc&0xFFFFFFFF:#x}/{zi.CRC:#x}")
 
-                  # Verify APK Sig Block 42 contains both v2 (0x7109871a) and v3 (0xf05368c0) scheme IDs.
+                  # Verify APK Sig Block 42 contains v3 (0xf05368c0) scheme IDs.
                   file_len = os.fstat(raw_f.fileno()).st_size
                   tail_len = min(file_len, 65557)
                   raw_f.seek(file_len - tail_len)
@@ -479,8 +359,8 @@ jobs:
                       plen, pid = struct.unpack_from("<QI", body, pos)
                       scheme_ids.add(pid)
                       pos += 8 + plen
-                  if 0x7109871A not in scheme_ids or 0xF05368C0 not in scheme_ids:
-                      sys.exit(f"APK Sig Block missing v2/v3 IDs: {[hex(x) for x in sorted(scheme_ids)]}")
+                  if 0xF05368C0 not in scheme_ids:
+                      sys.exit(f"APK Sig Block missing v3 IDs: {[hex(x) for x in sorted(scheme_ids)]}")
 
               for rel, (exp_size, exp_sha) in sorted(disk_assets.items()):
                   entry = f"assets/{rel}"
@@ -513,7 +393,7 @@ jobs:
               exit 1
             }
 
-            badging="$("$AAPT2" dump badging "$out" | head -n 5)"
+            badging="$("$AAPT2" dump badging "$out" | sed -n '1,5p')"
             echo "$out -> $(printf '%s' "$badging" | head -n 1)"
             printf '%s\n' "$badging" | grep -q "^package: name='app\.mrtt' versionCode='${code}' versionName='${version}'" || {
               echo "::error::Unexpected package/version in $out: $badging"
@@ -528,7 +408,7 @@ jobs:
           fi
           (cd dist && sha256sum ./*.apk | sed 's| \./| |' > SHA256SUMS.txt && ls -lh)
           sizes="$(stat -c '%n=%sB' dist/*.apk | tr '\n' ' ')"
-          echo "::notice title=Verified APKs (v1+v2+v3)::$(tr '\n' ';' < dist/SHA256SUMS.txt | cut -c1-3200) | sizes: $sizes"
+          echo "::notice title=Verified APKs (v3)::$(tr '\n' ';' < dist/SHA256SUMS.txt | cut -c1-3200) | sizes: $sizes"
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -632,14 +512,6 @@ jobs:
           for apk in "$dl"/*.apk; do
             unzip -tq "$apk" >/dev/null 2>&1 || {
               echo "::error title=Post-publish ZIP corrupt::$(basename "$apk")"
-              exit 1
-            }
-            "$APKSIGNER" verify --min-sdk-version 21 --max-sdk-version 23 "$apk" >/dev/null 2>&1 || {
-              echo "::error title=Post-publish v1 verify failed::$(basename "$apk")"
-              exit 1
-            }
-            "$APKSIGNER" verify --min-sdk-version 24 --max-sdk-version 27 "$apk" >/dev/null 2>&1 || {
-              echo "::error title=Post-publish v2 verify failed::$(basename "$apk")"
               exit 1
             }
             "$APKSIGNER" verify --min-sdk-version 28 "$apk" >/dev/null 2>&1 || {

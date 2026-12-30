@@ -31,56 +31,16 @@
 | `KEY_ALIAS` | алиас ключа |
 | `KEY_PASSWORD` | пароль ключа |
 
-Если секретов нет, сборка падает с ошибкой `No signing keystore available`. Запасного ключа
-из репозитория больше нет — специально, чтобы форки не могли подписывать сборки чужим ключом.
+Без секретов релиз не подписывается. Храните резервную копию ключа и пароля отдельно от GitHub.
 
-### Почему нельзя просто удалить старый ключ
+### Обновление с прежней подписи
 
-Подпись APK — это сертификат, а не «кто выложил файл». Если ключ хоть раз попал в публичный
-git, он считается скомпрометированным: любой, у кого есть копия, может подписать APK, и
-Android примет его как обновление к вашей сборке. Удаление файла из репозитория закрывает
-утечку на будущее, но не отменяет прошлую.
+Старый ключ был публичным. Первое обновление скачивайте только из официального релиза.
+В `signing/lineage.bin` хранится публичное подтверждение перехода к новому сертификату,
+не закрытый ключ. Все следующие APK подписываются новым ключом по схеме v3 с
+`--rotation-min-sdk-version 28`. Для проверки цепочки: `apksigner lineage --in app.apk --print-certs -v`.
 
-### Как вынести ключ в секреты (тот же ключ, обновления не ломаются)
-
-```bash
-base64 -w0 signing/mrtt-beta.p12 > /tmp/ks.b64
-gh secret set KEYSTORE_BASE64   < /tmp/ks.b64
-gh secret set KEYSTORE_PASSWORD --body "ПАРОЛЬ_ХРАНИЛИЩА"
-gh secret set KEY_ALIAS         --body "АЛИАС"
-gh secret set KEY_PASSWORD      --body "ПАРОЛЬ_КЛЮЧА"
-rm -f /tmp/ks.b64
-```
-
-После этого `signing/*.p12` удаляются из репозитория, а `*.p12`, `*.jks`, `*.keystore`
-добавляются в `.gitignore`. Секреты GitHub нельзя прочитать обратно, поэтому держите копию
-keystore в двух надёжных местах офлайн.
-
-### Как сменить ключ и не сломать обновления (ротация v3)
-
-Android 9+ умеет менять ключ подписи, если новый ключ подтверждён старым — это
-`apksigner rotate` (lineage). Приложение требует Android 9 и новее, поэтому обновление с
-прежней сборки проходит как обычно, на всех поддерживаемых устройствах.
-
-```bash
-keytool -genkeypair -v -keystore mrtt-release.jks -alias mrtt -keyalg RSA -keysize 4096 \
-  -validity 10000 -storetype PKCS12 -storepass 'НОВЫЙ_ПАРОЛЬ' -keypass 'НОВЫЙ_ПАРОЛЬ' \
-  -dname "CN=MRTT, O=MRTT, C=RU"
-
-apksigner rotate --out lineage.bin \
-  --old-signer --ks signing/mrtt-beta.p12 --ks-pass pass:'СТАРЫЙ_ПАРОЛЬ' --ks-key-alias mrtt-beta \
-  --new-signer --ks mrtt-release.jks --ks-pass pass:'НОВЫЙ_ПАРОЛЬ' --ks-key-alias mrtt
-```
-
-Дальше в CI:
-
-1. `KEYSTORE_BASE64` = новый keystore, `KEYSTORE_PASSWORD` / `KEY_ALIAS` / `KEY_PASSWORD` — от
-   нового ключа;
-2. `KEYSTORE_LINEAGE_BASE64` = `lineage.bin`;
-3. подпись выполняется как `apksigner sign --ks … --lineage lineage.bin …`.
-
-Проверка после первой такой сборки: в описании релиза отпечаток сертификата станет новым, а
-`apksigner verify --print-certs` на APK покажет новый ключ и цепочку ротации.
+SHA-256 нового сертификата: `1ce048e3577e855207db3791350a1d30f91ca2b887d612e55ba9265eb4a5df7a`.
 
 ## Проверка скачанного APK
 
