@@ -1,46 +1,23 @@
-<div align="center">
+[← MRTT V2](../README.md)　/　Исходный код
 
-<img src="docs/icon.svg" width="128" alt="MRTT">
+# Клиент и сервер
 
-# MRTT
+MRTT V2 — независимый форк [ttrroyy/MRTT](https://github.com/ttrroyy/MRTT). Готовые APK этой версии доступны в [релизах MRTT V2](https://github.com/Infinity2346/MRTT-V2/releases/latest).
 
-**Туннель через TURN-серверы звонков VK и MAX**
+| Каталог | Назначение |
+| :--- | :--- |
+| [app](app/) | Android-клиент на Kotlin и Jetpack Compose |
+| [go_client](go_client/) | Сетевое ядро клиента на Go |
+| [server](server/) | Сервер и панель управления |
+| [mdtt](mdtt/) | DNS-туннель для серверной привязки |
+| [scripts](scripts/) | Сборка, проверки и описание релизов |
 
-![Android](https://img.shields.io/badge/Android-3DDC84?style=for-the-badge&logo=android&logoColor=white)
-![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)
-![Go](https://img.shields.io/badge/Go-00ADD8?style=for-the-badge&logo=go&logoColor=white)
+[Архитектура](../docs/architecture.md) · [Сборка APK](../.github/workflows/build-test-apk.yml) · [Подпись](../SECURITY.md) · [Участие](../CONTRIBUTING.md)
 
-[![Downloads](https://img.shields.io/github/downloads/ttrroyy/mrtt/total?label=downloads-total&color=brightgreen)](https://github.com/ttrroyy/mrtt/releases)
+## Авторы и лицензии
 
-</div>
+В основе MRTT — [qWDTT](https://github.com/SpaceNeuroX/proxy-turn-vk-android), [WDTT](https://github.com/amurcanov/proxy-turn-vk-android) и [CSQTT](https://github.com/amurcanov/csqtt). Для сетевых протоколов используются библиотеки [Pion](https://github.com/pion).
 
-Android-клиент и сервер для туннеля через звонки. Клиент поднимает VPN на устройстве и передаёт трафик через TURN-серверы звонков VK или MAX, а сервер на VPS принимает его и выпускает в интернет. Для провайдера соединение выглядит как обычный звонок.
+[GNU GPL v3](LICENSE). Файлы с отдельными лицензионными заголовками сохраняют свои лицензии. Шрифт Geologica — [SIL OFL 1.1](app/src/main/assets/licenses/Geologica-OFL.txt).
 
-## Особенности
-
-**Два режима.** В клиентском режиме приложение само входит в твой аккаунт VK или MAX. В режиме серверной привязки аккаунт VK или MAX привязывается к VPS, и тогда конфиги можно раздавать другим людям: своего аккаунта им не нужно. Доступ к TURN в этом режиме всегда идёт через DNS-туннель MDTT. В обоих режимах нет анонимной авторизации.
-
-**Деплой сервера.** Сервер ставится на VPS прямо из приложения. После установки создайте конфиг, чтобы получить ссылку на подключение. Поддерживает ссылки `mrtt://` и подписки `mrttsub://`, группы профилей, серверная и клиентская маршрутизация, управление устройствами и трафиком.
-
-**Каскад.** Трафик можно выпустить в интернет через второй VPS.
-
-## Лицензия
-
-[GNU GPL v3](LICENSE). Файлы с отдельными лицензионными заголовками сохраняют свои лицензии. Шрифт Geologica распространяется по [SIL Open Font License 1.1](app/src/main/assets/licenses/Geologica-OFL.txt).
-
-## CSQTT 2.5.0 и 2.1.9
-
-В [Releases](https://github.com/ttrroyy/mrtt/releases) сохранены сборки CSQTT 2.5.0 Legacy и 2.1.9 Legacy: клиент, сервер и деплой работают так же, как в оригинале. Они распространяются по лицензии PolyForm Noncommercial 1.0.0, см. `LICENSE` в соответствующих тегах.
-
-## Благодарности
-
-- [qWDTT](https://github.com/SpaceNeuroX/proxy-turn-vk-android): ядро клиента и сервера, на котором основан MRTT
-- [WDTT](https://github.com/amurcanov/proxy-turn-vk-android): исходный проект, из которого вырос qWDTT
-- [CSQTT](https://github.com/amurcanov/csqtt): туннель через TURN-серверы звонков VK
-- [pion](https://github.com/pion): TURN, DTLS и SRTP на Go
-
-## Обсуждение и поддержка
-
-[Группа в Telegram](https://t.me/raw_comm)
-
-Понравилось - ставь ⭐ репозиторию: это помогает другим найти проект.
+Старые сборки CSQTT 2.5.0 и 2.1.9 Legacy в [релизах оригинала](https://github.com/ttrroyy/MRTT/releases) распространяются по PolyForm Noncommercial 1.0.0. См. `LICENSE` в соответствующих тегах.
