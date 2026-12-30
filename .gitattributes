@@ -1,0 +1,19 @@
+# Текстовые файлы: нормальные переводы строк в git, как есть в рабочей копии.
+* text=auto eol=lf
+
+# Бинарники — без diff и без слияния построчно.
+*.png  binary
+*.jpg  binary
+*.webp binary
+*.ttf  binary
+*.otf  binary
+*.so   binary
+*.p12  binary
+*.jks  binary
+*.apk  binary
+*.zip  binary
+*.tsv  text eol=lf
+*.list text eol=lf
+
+# Сгенерированное не показываем в статистике репозитория.
+*.pb.go linguist-generated=true

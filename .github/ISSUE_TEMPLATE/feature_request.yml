@@ -1,0 +1,32 @@
+name: Идея или улучшение
+description: Что можно сделать лучше — по делу и с обоснованием
+title: "[Идея] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какая проблема
+      description: Что не устраивает сейчас, в каких условиях
+      placeholder: "На 20 воркерах скорость 4 МБ/с, хотелось бы 10 без роста батареи"
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как это можно решить
+      description: Если есть примеры из других проектов — ссылки приветствуются
+  - type: dropdown
+    id: area
+    attributes:
+      label: Область
+      options: ["Скорость туннеля", "Стабильность", "AdBlock", "DNS и маршрутизация", "Интерфейс", "Сервер и панель", "Документация", "Другое"]
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Проверено
+      options:
+        - label: Поискал похожие issue и не нашёл
+        - label: Понимаю, что скорость ограничена relay (~2 Мбит/с на воркер)

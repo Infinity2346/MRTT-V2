@@ -1,0 +1,67 @@
+name: Ошибка в приложении или сервере
+description: Что-то не работает — опишите и приложите журнал
+title: "[Ошибка] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Перед отправкой загляните в [диагностику](../blob/main/docs/troubleshooting.md):
+        половина проблем разбирается по трём строкам журнала.
+  - type: input
+    id: build
+    attributes:
+      label: Сборка приложения
+      description: Номер сборки из «О приложении» или из имени APK
+      placeholder: "181"
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Сборка сервера
+      description: Если обновляли сервер отдельно — укажите номер
+      placeholder: "181 / не знаю"
+  - type: input
+    id: device
+    attributes:
+      label: Устройство и Android
+      placeholder: "OnePlus CPH2645, Android 15"
+    validations:
+      required: true
+  - type: dropdown
+    id: service
+    attributes:
+      label: Сервис
+      options: ["VK", "MAX", "OK (Beta)", "WB (Beta)", "VK Teams", "Яндекс Маяк", "несколько"]
+    validations:
+      required: true
+  - type: input
+    id: workers
+    attributes:
+      label: Сколько воркеров
+      placeholder: "100"
+  - type: textarea
+    id: what
+    attributes:
+      label: Что происходит
+      description: Что делали, что ожидали, что получилось
+      placeholder: |
+        Скачиваю файл 200 МБ, скорость ~1 МБ/с.
+        В журнале: [ПОРЯДОК] принято 15234, пропущено 41 ...
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Журнал
+      description: Приложите файл журнала или вставьте ключевые строки (в нём нет паролей и ключей)
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Проверено
+      options:
+        - label: Обновил и приложение, и сервер до одной сборки
+        - label: Пробовал другое число воркеров
+        - label: Пробовал другой сервис звонков

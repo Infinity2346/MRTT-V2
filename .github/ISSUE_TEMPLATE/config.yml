@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Вопрос по использованию
+    url: https://github.com/Infinity2346/MRTT-V2/blob/main/docs/faq.md
+    about: Частые вопросы: скорость, воркеры, обновление сервера, баны, iPhone
+  - name: Проблема с сетью или скоростью
+    url: https://github.com/Infinity2346/MRTT-V2/blob/main/docs/troubleshooting.md
+    about: Разбор по строкам журнала: что смотреть и что делать
+  - name: Уязвимость
+    url: https://github.com/Infinity2346/MRTT-V2/security/advisories/new
+    about: Только приватно, не через публичный issue
