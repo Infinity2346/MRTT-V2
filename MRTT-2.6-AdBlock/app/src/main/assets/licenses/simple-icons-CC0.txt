@@ -1,0 +1,3 @@
+Phone brand logos (res/drawable/ic_brand_*.xml): Simple Icons 16.41.0,
+https://github.com/simple-icons/simple-icons, CC0 1.0 Universal.
+The logos remain trademarks of their respective owners.

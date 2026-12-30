@@ -1,0 +1,120 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// An account with the VK session takes its token on this VPS (act=web_token with the cookies),
+// never the token taken on the admin's device, and takes a new one once VK refuses the cached one.
+func TestVKSessionAccountTakesItsOwnToken(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "key")
+	if err := os.WriteFile(key, []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openMAXAccountStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.importAccount("vk-owner", strings.NewReader(
+		`{"transport":"vk","token":"device-ip-token","device_id":"owner-device","cookies":"remixsid=session-1; remixlang=0"}`,
+	)); err != nil {
+		t.Fatal(err)
+	}
+	if store.importAccount("bad", strings.NewReader(
+		`{"transport":"vk","token":"t","device_id":"d","cookies":"remixsid=x\r\nX-Evil: 1"}`)) == nil {
+		t.Fatal("cookies with a line break accepted")
+	}
+	var issued, rejectFirst atomic.Int32
+	rejectFirst.Store(1)
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		switch {
+		case r.URL.Path == "/web_token":
+			if r.Header.Get("Cookie") != "remixsid=session-1; remixlang=0" || r.Form.Get("app_id") != "6287487" {
+				t.Error("web_token without the session")
+			}
+			fmt.Fprintf(w, `{"type":"okay","data":{"access_token":"vps-token-%d"}}`, issued.Add(1))
+		case r.URL.Path == "/token":
+			token := r.Form.Get("access_token")
+			if token == "device-ip-token" {
+				t.Error("the token of the admin's device was used")
+			}
+			if token == "vps-token-1" && rejectFirst.Load() == 1 {
+				io.WriteString(w, `{"error":{"error_code":5,"error_msg":"User authorization failed: access_token was given to another ip address"}}`)
+				return
+			}
+			io.WriteString(w, `{"response":{"token":"signed-vk-call-token"}}`)
+		default:
+			switch r.Form.Get("method") {
+			case "auth.anonymLogin":
+				io.WriteString(w, `{"session_key":"vk-call-session"}`)
+			case "vchat.startConversation":
+				io.WriteString(w, `{"id":"0e99a16f-d56b-403e-ad5e-a5387514bc58"}`)
+			case "vchat.getConversationParams":
+				io.WriteString(w, `{"turn_server":{"url":"turn:relay.example.test:3478","username":"vk-relay","password":"temporary"}}`)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}
+	}))
+	defer fake.Close()
+	p := newAccountBindingProvider(store)
+	p.vkAPI, p.calls = fake.URL+"/token", fake.URL+"/calls"
+	p.vkTokens.login = func(string) string { return fake.URL + "/web_token" }
+	grant := bindingGrant{Provider: "vk", Account: "vk-owner", Peer: "vpn.example.test:56000", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	if lease, err := p.lease(context.Background(), grant); err != nil || lease.Username != "vk-relay" {
+		t.Fatalf("lease with the session failed: %v", err)
+	}
+	if issued.Load() != 2 {
+		t.Fatalf("took %d tokens, want a fresh one after VK refused the first", issued.Load())
+	}
+	rejectFirst.Store(0)
+	if _, err := p.lease(context.Background(), grant); err != nil || issued.Load() != 2 {
+		t.Fatalf("the session token is not reused: %v, %d", err, issued.Load())
+	}
+}
+
+func TestVKSessionTokenRefreshesWhenCookiesChange(t *testing.T) {
+	var calls atomic.Int32
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"type":"okay","data":{"access_token":"tok-%d-%s"}}`, calls.Add(1), r.Header.Get("Cookie"))
+	}))
+	defer fake.Close()
+
+	p := &accountBindingProvider{http: fake.Client()}
+	p.vkTokens.login = func(string) string { return fake.URL }
+
+	tok1, err := p.vkSessionToken(context.Background(), "vk-1", "remixsid=acc1", false)
+	if err != nil || !strings.Contains(tok1, "acc1") {
+		t.Fatalf("first token failed: %q, %v", tok1, err)
+	}
+	tok1Cached, err := p.vkSessionToken(context.Background(), "vk-1", "remixsid=acc1", false)
+	if err != nil || tok1Cached != tok1 || calls.Load() != 1 {
+		t.Fatalf("expected cached token, got %q (calls=%d, err=%v)", tok1Cached, calls.Load(), err)
+	}
+	// Replacing the same account ID with another VK session must bypass the old cached token.
+	tok2, err := p.vkSessionToken(context.Background(), "vk-1", "remixsid=acc2", false)
+	if err != nil || !strings.Contains(tok2, "acc2") || calls.Load() != 2 {
+		t.Fatalf("expected refreshed token for new cookies, got %q (calls=%d, err=%v)", tok2, calls.Load(), err)
+	}
+	// A distinct account ID has its own independent cache entry.
+	tokOther, err := p.vkSessionToken(context.Background(), "vk-2", "remixsid=acc1", false)
+	if err != nil || !strings.Contains(tokOther, "acc1") || calls.Load() != 3 {
+		t.Fatalf("expected independent cache for vk-2, got %q (calls=%d, err=%v)", tokOther, calls.Load(), err)
+	}
+}

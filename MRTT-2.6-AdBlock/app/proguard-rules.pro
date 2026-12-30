@@ -1,0 +1,21 @@
+-keep class com.jcraft.jsch.** { *; }
+-keep class com.mwiede.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+-dontwarn com.mwiede.jsch.**
+-keep class org.bouncycastle.** { *; }
+-dontwarn org.bouncycastle.**
+
+# CameraX (инициализируется через рефлексию по meta-data) и ML Kit Barcode Scanning (JNI Barhopper)
+-keep class androidx.camera.** { *; }
+-keep class * implements androidx.camera.core.CameraXConfig$Provider { *; }
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.mlkit.vision.common.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
+-keep class com.google.android.libraries.barhopper.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_barcode.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_barcode_bundled.** { *; }
+-keep class com.google.photos.vision.barhopper.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.libraries.barhopper.**
+-dontwarn com.google.android.gms.**
+-dontwarn androidx.camera.**

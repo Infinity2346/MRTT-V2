@@ -1,0 +1,115 @@
+name: WB assets
+
+# Служебный запуск: скачивает файлы страницы chat.wb.ru (wasm остаётся на раннере,
+# в ветку не кладём — он весит 10 МБ и нужен только для разбора), чтобы разобрать, как
+# устроен их движок звонков. Кладёт их в ветку wb-analysis/ и уходит. Сборку не
+# выпускает; запускается изменением файла wb-assets-request.txt.
+on:
+  push:
+    paths: ['wb-assets-request.txt']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    name: Скачать файлы страницы WB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Скачать
+        run: |
+          set +e
+          B=https://chat.wb.ru/web
+          rm -rf wb-analysis
+          mkdir -p wb-analysis
+          {
+            echo "== config"
+            curl -sS --max-time 60 "$B/config.json" | head -c 4000
+            echo
+            echo "== version"
+            curl -sS --max-time 60 "$B/version.json" | head -c 2000
+            echo
+            echo "== wasm"
+            curl -sS --max-time 300 -o /tmp/calls.wasm -w 'code=%{http_code} size=%{size_download}\n' \
+              "$B/assets/calls_web_bg-5d381e14e3.wasm"
+            echo "== worker calls"
+            curl -sS --max-time 300 -o /tmp/worker-calls.js -w 'code=%{http_code} size=%{size_download}\n' \
+              "$B/assets/worker-R7A7WKX2.js"
+            echo "== worker core"
+            curl -sS --max-time 300 -o /tmp/worker-core.js -w 'code=%{http_code} size=%{size_download}\n' \
+              "$B/assets/worker-ONGCWEJX.js"
+            ls -la /tmp/calls.wasm /tmp/worker-calls.js /tmp/worker-core.js
+            git --version
+          } > wb-analysis/report.txt 2>&1
+          cp /tmp/worker-calls.js wb-analysis/worker-calls.js 2>/dev/null
+          cp /tmp/worker-core.js wb-analysis/worker-core.js 2>/dev/null
+          ls -la wb-analysis >> wb-analysis/report.txt
+
+      - name: Найти адреса нового стека
+        run: |
+          set +e
+          B=https://chat.wb.ru/web
+          A=wb-analysis
+          curl -sS --max-time 60 "$B/" -o /tmp/page.html
+          grep -o 'assets/[A-Za-z0-9_.-]*\.\(js\|wasm\)' /tmp/page.html | sort -u > /tmp/names.txt
+          wc -l /tmp/names.txt >> $A/report.txt
+          cp /tmp/names.txt $A/asset-names.txt
+          : > /tmp/js.txt
+          n=0
+          while read -r name; do
+            case "$name" in *.js) ;; *) continue ;; esac
+            n=$((n+1)); [ $n -gt 25 ] && break
+            curl -sS --max-time 60 "$B/$name" -o /tmp/a.js
+            cat /tmp/a.js >> /tmp/js.txt
+          done < /tmp/names.txt
+          ls -l /tmp/js.txt >> $A/report.txt
+          # имена wasm лежат внутри js
+          grep -o '[A-Za-z0-9_-]\+\.wasm' /tmp/js.txt | sort -u > /tmp/wasms.txt
+          cp /tmp/wasms.txt $A/wasm-names.txt
+          m=0
+          while read -r w; do
+            m=$((m+1)); [ $m -gt 4 ] && break
+            curl -sS --max-time 300 "$B/assets/$w" -o /tmp/$w
+          done < /tmp/wasms.txt
+          ls -l /tmp/*.wasm >> $A/report.txt
+          { for f in /tmp/*.wasm; do echo "=== $f"; strings -n 4 "$f"; done; } > /tmp/str.txt
+          wc -l /tmp/str.txt >> $A/report.txt
+          grep -E '/v3/|/api/|wss?://|https://|calls\.wb|calls-n|turn|relay|iceServers|tokenProvider|carriers' /tmp/str.txt \
+            | grep -vE 'rustc/|^\s*$' | sort -u | head -4000 > $A/endpoints.txt
+          wc -l $A/endpoints.txt >> $A/report.txt
+          # адреса из js тоже пригодятся
+          grep -oE '(wss?|https?)://[A-Za-z0-9._/-]+' /tmp/js.txt | sort | uniq -c | sort -rn | head -200 > $A/js-urls.txt
+          rm -f $A/*.wasm
+
+      - name: Проба канала звонков
+        run: |
+          set +e
+          {
+            echo "== dns"
+            getent hosts calls.wb.ru calls-n1.wb.ru chat.wb.ru
+            echo "== https calls.wb.ru"
+            curl -sS -o /dev/null -w 'code=%{http_code} connect=%{time_connect} t=%{time_total}\n' --max-time 25 https://calls.wb.ru/
+            echo "== рукопожатие wss://calls.wb.ru/v1/connect"
+            curl -sS -i --max-time 25 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+              -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+              https://calls.wb.ru/v1/connect 2>&1 | head -25
+            echo "== узел медиа calls-n1.wb.ru:4443"
+            curl -sS -o /dev/null -w 'code=%{http_code} connect=%{time_connect}\n' --max-time 25 https://calls-n1.wb.ru:4443/v1/media
+            echo "== ссылка звонков chat.wb.ru/v3/calls"
+            curl -sS -o /dev/null -w 'code=%{http_code}\n' --max-time 25 https://chat.wb.ru/v3/calls
+          } > wb-analysis/probe.txt 2>&1
+          cat wb-analysis/probe.txt
+
+      - name: Положить в ветку
+        run: |
+          git config user.name "wb-assets"
+          git config user.email "actions@users.noreply.github.com"
+          git add -f wb-analysis
+          git commit -m "Служебный коммит: файлы страницы WB для разбора"
+          git push origin HEAD:refs/heads/${{ github.ref_name }}
