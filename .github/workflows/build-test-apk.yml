@@ -4,7 +4,18 @@ on:
   push:
     branches: [dev, main, stable, MRTT-V2, mrtt-v2, 'arena/**']
     # Снимки экранов новую сборку не выпускают.
-    paths-ignore: ['.github/workflows/ui-screens.yml', '.github/workflows/wb-assets.yml', 'wb-assets-request.txt', 'wb-analysis/**', 'MRTT-2.6-AdBlock/scripts/ui_screens.py', 'MRTT-2.6-AdBlock/scripts/ui_load.py', '*.md']
+    # Документация APK не собирает: описания, шаблоны issue и docs/ — отдельная работа.
+    paths-ignore:
+      - '.github/workflows/ui-screens.yml'
+      - '.github/workflows/wb-assets.yml'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - 'wb-assets-request.txt'
+      - 'wb-analysis/**'
+      - 'MRTT-2.6-AdBlock/scripts/ui_screens.py'
+      - 'MRTT-2.6-AdBlock/scripts/ui_load.py'
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
 
 permissions:
